@@ -1,0 +1,29 @@
+name: Ошибка
+description: Что-то работает не так
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: Что произошло
+      description: Что делали, что ожидали, что вышло. Без ключей, токенов и личных данных.
+    validations: { required: true }
+  - type: checkboxes
+    id: subs
+    attributes:
+      label: Какие подписки включены в Jarvis
+      options:
+        - label: Claude
+        - label: ChatGPT
+        - label: Gemini
+  - type: input
+    id: versions
+    attributes:
+      label: Версии
+      description: "Jarvis, Node, программа подписки: Настройки → Обновления"
+    validations: { required: true }
+  - type: textarea
+    id: log
+    attributes:
+      label: Журнал ядра
+      description: "Последние строки %LOCALAPPDATA%\\Jarvis\\core.log. Проверьте, что в них нет личного."
+      render: text

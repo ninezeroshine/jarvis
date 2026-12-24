@@ -1,0 +1,13 @@
+name: Идея
+description: Чего не хватает
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Какую задачу решаете
+      description: Что пытались сделать и где Jarvis не помог.
+    validations: { required: true }
+  - type: textarea
+    id: idea
+    attributes:
+      label: Как это могло бы работать

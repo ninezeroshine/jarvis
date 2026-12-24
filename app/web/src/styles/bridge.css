@@ -1,0 +1,740 @@
+/* Мостик */
+.headline {
+  font-size: clamp(22px, 2.3vw, 30px);
+  font-weight: 550;
+  letter-spacing: -0.025em;
+  line-height: 1.25;
+  margin: 8px 0 26px;
+  max-width: 1100px;
+}
+.headline-sep {
+  color: var(--fg-4);
+  margin: 0 0.45em;
+}
+.btn-sm {
+  height: 28px;
+  padding: 0 11px;
+  font-size: var(--t-12);
+}
+.btn-sm svg {
+  width: 13px;
+  height: 13px;
+}
+/* Малая кнопка-значок — квадрат без полей: поля .btn-sm сжимали значок до точки. */
+.btn-icon.btn-sm {
+  width: 28px;
+  padding: 0;
+  flex: none;
+}
+.link {
+  transition: color var(--hover-out) var(--ease);
+}
+.link:hover {
+  color: var(--fg-1);
+  transition-duration: var(--hover-in);
+}
+
+/* ---------- Пульс ---------- */
+.pulse-card {
+  min-height: 100%;
+  display: flex;
+  flex-direction: column;
+}
+.pulse-legend {
+  display: flex;
+  gap: 14px;
+  font-size: var(--t-12);
+  color: var(--fg-3);
+}
+.pulse-legend span {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.pulse-legend i {
+  display: inline-block;
+}
+.lg-reply {
+  width: 2px;
+  height: 12px;
+  border-radius: 2px;
+  background: var(--lime);
+}
+.lg-tool {
+  width: 2px;
+  height: 7px;
+  border-radius: 2px;
+  background: var(--fg-3);
+}
+.lg-prompt {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--amber);
+}
+.pulse-scale {
+  position: relative;
+  height: 16px;
+  margin-left: 232px;
+  font-size: 11px;
+  color: var(--fg-3);
+  font-variant-numeric: tabular-nums;
+}
+.pulse-scale span {
+  position: absolute;
+  transform: translateX(-50%);
+}
+.pulse-scale span:first-child {
+  transform: none;
+}
+.pulse-scale span:last-child {
+  transform: translateX(-100%);
+}
+.lanes {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.lane {
+  display: grid;
+  grid-template-columns: 220px 1fr;
+  gap: 12px;
+  align-items: center;
+  padding: 10px 12px 10px 10px;
+  margin: 0 -10px;
+  border-radius: var(--r-inner);
+  transition: background-color var(--hover-out) var(--ease);
+}
+.lane:hover {
+  background: var(--bg-2);
+  transition-duration: var(--hover-in);
+}
+.lane-label {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.lane-project {
+  font-size: var(--t-12);
+}
+.lane-name {
+  font-weight: 550;
+  letter-spacing: -0.01em;
+}
+.lane-doing {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--t-12);
+  min-width: 0;
+  margin-top: 3px;
+}
+.lane-doing .dot {
+  width: 6px;
+  height: 6px;
+}
+.lane-track {
+  position: relative;
+  height: 44px;
+  border-radius: 10px;
+  background: var(--bg-2);
+  overflow: hidden;
+}
+.lane:hover .lane-track {
+  background: var(--bg-3);
+}
+.lane-grid {
+  position: absolute;
+  top: 8px;
+  bottom: 8px;
+  width: 1px;
+  background: var(--edge);
+}
+.tick {
+  position: absolute;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  border-radius: 2px;
+  transition: left 1s linear;
+}
+.tick-tool {
+  width: 2px;
+  height: 12px;
+  background: var(--fg-3);
+}
+.tick-reply {
+  width: 2px;
+  height: 26px;
+  background: var(--lime);
+}
+.tick-prompt {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--amber);
+  z-index: 1;
+}
+.tick[data-tip]:hover::after {
+  bottom: auto;
+  top: calc(100% + 4px);
+}
+.lane-track {
+  overflow: visible;
+}
+.lane-now {
+  position: absolute;
+  right: 6px;
+  top: 50%;
+  width: 6px;
+  height: 6px;
+  margin-top: -3px;
+  border-radius: 50%;
+  background: var(--fg-4);
+}
+.lane-now.is-working {
+  background: var(--lime);
+  box-shadow: 0 0 0 0 var(--lime);
+  animation: now-pulse 1.8s var(--ease) infinite;
+}
+@keyframes now-pulse {
+  0% {
+    box-shadow: 0 0 0 0 rgba(203, 242, 107, 0.55);
+  }
+  80%,
+  100% {
+    box-shadow: 0 0 0 8px rgba(203, 242, 107, 0);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .tick {
+    transition: none;
+  }
+  .lane-now.is-working {
+    animation: none;
+  }
+}
+.pulse-quiet {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 18px;
+  padding: 24px 0 8px;
+}
+.pulse-quiet p {
+  color: var(--fg-2);
+  max-width: 560px;
+}
+.pulse-quiet b {
+  color: var(--fg-1);
+  font-weight: 550;
+}
+.pulse-flat {
+  height: 1px;
+  background: linear-gradient(90deg, transparent, var(--edge-2) 12%, var(--edge-2) 88%, transparent);
+}
+
+/* ---------- Ритм дня ---------- */
+.rhythm {
+  margin-top: auto;
+  padding-top: 22px;
+}
+.rhythm-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  margin-bottom: 12px;
+}
+.rhythm-head .card-title {
+  font-size: var(--t-13);
+  color: var(--fg-2);
+  font-weight: 500;
+}
+.rhythm-bars {
+  display: grid;
+  grid-template-columns: repeat(24, 1fr);
+  gap: 4px;
+  height: 72px;
+}
+.rhythm-col {
+  position: relative;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  border-radius: 4px;
+}
+.rhythm-col:hover {
+  background: var(--bg-2);
+}
+.rhythm-ghost {
+  position: absolute;
+  bottom: 0;
+  left: 0;
+  right: 0;
+  border-radius: 3px;
+  box-shadow: inset 0 0 0 1px var(--edge-2);
+}
+.rhythm-bar {
+  position: relative;
+  width: 100%;
+  border-radius: 3px;
+  background: var(--fg-2);
+  animation: bar-in var(--d-3) var(--ease) both;
+}
+.rhythm-col.is-now .rhythm-bar {
+  background: var(--lime);
+}
+.rhythm-col.is-future .rhythm-ghost {
+  box-shadow: inset 0 0 0 1px var(--edge);
+}
+@keyframes bar-in {
+  from {
+    transform: scaleY(0);
+  }
+}
+.rhythm-bar {
+  transform-origin: bottom;
+}
+.rhythm-axis {
+  display: flex;
+  justify-content: space-between;
+  font-size: 11px;
+  margin-top: 6px;
+}
+
+/* ---------- Лимиты подписок (ui/SubscriptionFuel.tsx) ---------- */
+.fuel-subs {
+  display: flex;
+  flex-direction: column;
+}
+.fuel-subs.is-compact {
+  padding: 16px 16px 14px;
+}
+.fs-head {
+  margin-bottom: 10px;
+}
+.fs-head .card-title {
+  margin-right: auto;
+}
+.fs-more {
+  padding-inline: 6px;
+}
+/* Окно ближе всех к краю — одной фразой над списком */
+.fs-alarm {
+  margin: 0 0 10px;
+  font-size: var(--t-13);
+  line-height: 1.4;
+}
+.fs-list {
+  display: flex;
+  flex-direction: column;
+}
+.fs-sub {
+  padding: 10px 0 8px;
+  border-top: 1px solid var(--edge);
+}
+.fs-sub:first-child {
+  border-top: 0;
+  padding-top: 2px;
+}
+.fs-sub-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  margin-bottom: 6px;
+}
+.fs-mark {
+  flex: none;
+  width: 22px;
+  height: 22px;
+  border-radius: 7px;
+  display: grid;
+  place-items: center;
+  background: var(--bg-3);
+  color: var(--fg-1);
+  box-shadow: var(--edge-top);
+}
+.fs-mark-letter {
+  font-size: 11px;
+  font-weight: 650;
+}
+.fs-name {
+  font-size: var(--t-14);
+  font-weight: 600;
+  color: var(--fg-1);
+  flex: none;
+}
+.fs-program {
+  font-size: var(--t-12);
+}
+.fs-sub-meta {
+  margin-left: auto;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--t-12);
+}
+.fs-sub-meta svg {
+  vertical-align: -1px;
+}
+.fs-group {
+  font-size: 11px;
+  margin: 4px 0 2px 2px;
+}
+/* Строка окна: подпись — шкала — процент — до сброса */
+.fs-row {
+  display: grid;
+  grid-template-columns: 58px minmax(0, 1fr) 44px 62px;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 28px;
+  padding: 2px 6px;
+  margin: 0 -6px;
+  box-sizing: content-box;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: none;
+  font: inherit;
+  color: var(--fg-2);
+  text-align: left;
+  font-size: var(--t-13);
+}
+button.fs-row {
+  cursor: pointer;
+  transition: background-color var(--hover-out) var(--ease);
+}
+button.fs-row:hover {
+  background: var(--bg-2);
+  transition-duration: var(--hover-in);
+}
+button.fs-row:focus-visible {
+  outline: 2px solid var(--edge-2);
+  outline-offset: -2px;
+}
+.fs-row.is-selected {
+  background: var(--bg-2);
+  box-shadow: inset 2px 0 0 var(--fg-3);
+}
+/* Самое тревожное окно: подложка и кромка цвета тревоги */
+.fs-row.is-worst {
+  background: var(--coral-dim);
+}
+.fs-row.is-worst.is-fast {
+  background: var(--amber-dim);
+}
+.fs-row.is-worst.is-selected {
+  box-shadow: inset 2px 0 0 var(--coral);
+}
+.fs-row.is-worst.is-fast.is-selected {
+  box-shadow: inset 2px 0 0 var(--amber);
+}
+.fs-label {
+  color: var(--fg-1);
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.fs-row.is-quiet .fs-label {
+  color: var(--fg-2);
+}
+.fs-row-note {
+  grid-column: 2 / 4;
+  font-size: var(--t-12);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.fs-row > .fs-row-note:first-child {
+  grid-column: 1 / -1;
+}
+.fs-pct {
+  justify-self: end;
+  display: inline-flex;
+  align-items: baseline;
+  font-size: var(--t-16);
+  font-weight: 550;
+  letter-spacing: -0.03em;
+  color: var(--fg-1);
+}
+.fs-pct.coral {
+  color: var(--coral);
+}
+.fs-pct.amber {
+  color: var(--amber);
+}
+.fs-pct-unit {
+  font-size: 11px;
+  color: var(--fg-3);
+  margin-left: 1px;
+}
+.fs-reset {
+  justify-self: end;
+  font-size: var(--t-12);
+  color: var(--fg-3);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.fs-error {
+  margin: 4px 0 0;
+  font-size: var(--t-12);
+}
+/* Подробности выбранного окна на «Мониторе» */
+.fs-detail {
+  margin-top: 12px;
+  padding-top: 14px;
+  border-top: 1px solid var(--edge);
+}
+.fs-detail-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 12px;
+  min-width: 0;
+}
+.fs-detail-title {
+  font-size: var(--t-14);
+  font-weight: 600;
+  color: var(--fg-1);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.fs-detail-pct {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: baseline;
+  gap: 1px;
+  font-size: var(--t-28);
+  font-weight: 550;
+  letter-spacing: -0.03em;
+}
+.fs-facts {
+  display: grid;
+  grid-template-columns: 64px minmax(0, 1fr);
+  gap: 5px 10px;
+  margin: 12px 0 0;
+  font-size: var(--t-13);
+  color: var(--fg-2);
+}
+.fs-facts dt {
+  color: var(--fg-3);
+}
+.fs-facts dd {
+  margin: 0;
+  min-width: 0;
+}
+.fs-facts b {
+  color: var(--fg-1);
+  font-weight: 600;
+}
+.fs-history-empty {
+  margin: 14px 0 0;
+  font-size: var(--t-12);
+}
+.fh-guard {
+  stroke: var(--coral);
+  stroke-width: 1;
+  stroke-dasharray: 3 3;
+  opacity: 0.6;
+}
+@media (max-width: 420px) {
+  .fs-row {
+    grid-template-columns: 50px minmax(0, 1fr) 40px 54px;
+    gap: 6px;
+  }
+  .fs-program {
+    display: none;
+  }
+}
+.fuel-scale {
+  position: relative;
+  display: flex;
+  justify-content: space-between;
+  font-size: 11px;
+  margin-top: 6px;
+  height: 14px;
+}
+.fuel-pace-label {
+  position: absolute;
+  transform: translateX(-50%);
+  color: var(--fg-2);
+}
+.fuel-forecast {
+  margin-top: 16px;
+  color: var(--fg-1);
+  font-size: var(--t-14);
+  line-height: 1.5;
+}
+.fuel-history {
+  margin-top: auto;
+  padding-top: 18px;
+}
+.fuel-history svg {
+  width: 100%;
+  height: 54px;
+  display: block;
+}
+.fh-line {
+  fill: none;
+  stroke: var(--fg-2);
+  stroke-width: 1.5;
+}
+.fh-area {
+  fill: rgba(255, 255, 255, 0.04);
+}
+.fh-reset {
+  stroke: var(--edge-2);
+  stroke-width: 0.3;
+  stroke-dasharray: 1 1;
+}
+.fuel-history-axis {
+  display: flex;
+  justify-content: space-between;
+  font-size: 11px;
+  margin-top: 6px;
+}
+
+/* ---------- Твой ход ---------- */
+.turn-card,
+.recent-card,
+.activity-card {
+  display: flex;
+  flex-direction: column;
+}
+.turn-list,
+.recent-list {
+  list-style: none;
+  margin: 0 -10px;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.turn-row,
+.recent-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 9px 10px;
+  border-radius: 12px;
+  transition: background-color var(--hover-out) var(--ease);
+}
+.turn-row:hover,
+.recent-row:hover {
+  background: var(--bg-2);
+  transition-duration: var(--hover-in);
+}
+.turn-main,
+.recent-main {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1;
+  gap: 1px;
+}
+.turn-main .faint,
+.recent-main .faint {
+  font-size: var(--t-12);
+}
+.turn-more {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: auto;
+  padding-top: 14px;
+  font-size: var(--t-12);
+  transition: color var(--hover-out) var(--ease);
+}
+.turn-more:hover {
+  color: var(--fg-1);
+}
+
+/* ---------- Где ты был ---------- */
+.recent-name {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  font-weight: 500;
+}
+.recent-side {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 4px;
+  font-size: var(--t-12);
+  white-space: nowrap;
+}
+
+/* ---------- Активность ---------- */
+.act-grid {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: 1fr;
+  gap: 3px;
+}
+.act-col {
+  display: grid;
+  grid-template-rows: repeat(7, 1fr);
+  gap: 3px;
+}
+.act-cell {
+  aspect-ratio: 1;
+  border-radius: 3px;
+  background: var(--bg-2);
+}
+.act-cell.l1 { background: rgba(241, 241, 242, 0.16); }
+.act-cell.l2 { background: rgba(241, 241, 242, 0.34); }
+.act-cell.l3 { background: rgba(241, 241, 242, 0.6); }
+.act-cell.l4 { background: var(--fg-1); }
+.act-cell.future {
+  background: transparent;
+  box-shadow: inset 0 0 0 1px var(--edge);
+}
+.act-cell.today {
+  box-shadow: 0 0 0 1.5px var(--lime);
+}
+.act-stats {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 12px;
+  margin: auto 0 0;
+  padding-top: 18px;
+}
+.act-stats div {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.act-stats dt {
+  font-size: var(--t-12);
+  color: var(--fg-3);
+}
+.act-stats dd {
+  margin: 0;
+  font-size: var(--t-20);
+  font-weight: 550;
+  letter-spacing: -0.02em;
+}
+@media (max-width: 760px) {
+  .pulse-legend,
+  .pulse-card .card-title .card-meta {
+    display: none;
+  }
+  .rhythm-head {
+    flex-direction: column;
+    gap: 2px;
+  }
+  .lane {
+    grid-template-columns: 1fr;
+  }
+  .pulse-scale {
+    margin-left: 0;
+  }
+}

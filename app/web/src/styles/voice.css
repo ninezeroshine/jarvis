@@ -1,0 +1,102 @@
+/* Диктовка в поле ввода (ui/Dictation.tsx): кнопка микрофона и панель записи.
+   Янтарь — говорит человек, лайм — запись читает модель, коралл — не получилось. */
+
+/* Панель записи при выходе снимается с потока (AnimatePresence popLayout) и гаснет поверх вернувшейся строки. */
+.composer {
+  position: relative;
+}
+/* Идёт диктовка: набранный текст остаётся над панелью приглушённым и на своём месте — кнопки строки скрыты,
+   но место держат, поэтому текст не переносится заново. Пустая строка уходит целиком. */
+.composer-row.is-voice textarea {
+  color: var(--fg-2);
+  cursor: default;
+}
+.composer-row.is-voice > button {
+  visibility: hidden;
+}
+.composer-row.is-voice.is-empty {
+  display: none;
+}
+/* Скрепка, микрофон, отправка и текст возвращаются после диктовки мягко, а не щелчком. */
+.composer-row.is-return > button,
+.composer-row.is-return > textarea {
+  animation: voiceBack var(--d-2) var(--ease) both;
+}
+@keyframes voiceBack {
+  from {
+    opacity: 0;
+  }
+}
+
+.voice-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 38px;
+  min-width: 0;
+}
+.voice-wave {
+  flex: 1;
+  min-width: 0;
+  height: 38px;
+  display: block;
+}
+/* Без анимаций дорожка не едет: уровень показывает прозрачность одной точки. */
+.voice-still {
+  display: flex;
+  align-items: center;
+  padding-left: 6px;
+}
+.voice-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--amber);
+  opacity: 0.25;
+}
+.voice-dot:not([data-mode="live"]) {
+  background: var(--fg-3);
+}
+.voice-state {
+  flex: none;
+  padding: 0 4px;
+  font-size: var(--t-13);
+  line-height: 38px;
+  white-space: nowrap;
+}
+/* Главная кнопка панели во время распознавания: фокус остаётся на ней, но нажимать нечего. */
+.voice-bar .composer-btn[aria-disabled="true"] {
+  color: var(--fg-3);
+  cursor: default;
+}
+.voice-bar .composer-btn[aria-disabled="true"]:active {
+  transform: none;
+}
+
+/* Подпись под полем с действием: ссылка на «Ключи», «Распознать» отменённую запись. */
+.voice-hint {
+  flex-wrap: wrap;
+  row-gap: 2px;
+  line-height: 1.45;
+}
+.voice-link {
+  color: var(--fg-1);
+  text-decoration: underline;
+  text-decoration-color: var(--fg-3);
+  text-underline-offset: 3px;
+  border-radius: 4px;
+  transition:
+    color var(--hover-out) var(--ease),
+    text-decoration-color var(--hover-out) var(--ease);
+}
+.voice-link:hover {
+  text-decoration-color: var(--fg-1);
+  transition-duration: var(--hover-in);
+}
+.voice-link.is-quiet {
+  color: var(--fg-3);
+  text-decoration: none;
+}
+.voice-link.is-quiet:hover {
+  color: var(--fg-1);
+}

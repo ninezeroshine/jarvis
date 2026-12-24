@@ -1,0 +1,577 @@
+/* Остров, палитра, раскладка страницы и приборы. */
+
+/* ---------- Остров ---------- */
+/* Место под стоячую строку острова (высота .island-row и поле под ней): содержимое, липкие колонки и высоты во весь экран
+   прибавляют его к своим отступам, иначе строка ложится на кнопки шапки. Объявлена длиной, чтобы сдвиг шёл вместе с островом. */
+@property --island-row {
+  syntax: "<length>";
+  inherits: true;
+  initial-value: 0px;
+}
+main {
+  transition: --island-row var(--d-3) var(--ease);
+}
+.island-wrap.has-row,
+.island-wrap.has-row ~ main {
+  --island-row: 48px;
+}
+.island-wrap {
+  position: fixed;
+  top: 14px;
+  left: 0;
+  right: 0;
+  display: flex;
+  justify-content: center;
+  z-index: 50;
+  pointer-events: none;
+  padding: 0 16px;
+}
+/* Затемнение под островом: текст при прокрутке уходит в фон, а не налезает на навигацию. */
+.island-wrap::before {
+  content: "";
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: calc(92px + var(--island-row));
+  background: linear-gradient(to bottom, var(--bg-0) 30%, rgba(9, 9, 10, 0));
+  z-index: -1;
+}
+.island {
+  pointer-events: auto;
+  background: var(--bg-1);
+  border-radius: 26px;
+  box-shadow:
+    var(--edge-top),
+    0 0 0 1px var(--edge),
+    0 18px 40px -12px rgba(0, 0, 0, 0.7);
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  transition: box-shadow var(--d-2) var(--ease);
+}
+.island.is-down {
+  box-shadow:
+    var(--edge-top),
+    0 0 0 1px rgba(255, 107, 94, 0.35),
+    0 18px 40px -12px rgba(0, 0, 0, 0.7);
+}
+.island-bar {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  height: 52px;
+  padding: 0 6px 0 8px;
+}
+.island-mark {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 0 12px 0 10px;
+  height: 36px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  font-size: var(--t-14);
+}
+.island-nav {
+  display: flex;
+  gap: 2px;
+}
+.island-link {
+  position: relative;
+  height: 36px;
+  padding: 0 13px;
+  border-radius: var(--r-pill);
+  display: flex;
+  align-items: center;
+  color: var(--fg-2);
+  font-size: var(--t-13);
+  font-weight: 500;
+  transition: color var(--hover-out) var(--ease);
+}
+.island-link:hover {
+  color: var(--fg-1);
+  transition-duration: var(--hover-in);
+}
+.island-link.is-on {
+  color: var(--fg-1);
+}
+.island-link > span:last-child {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+.island-pill {
+  position: absolute;
+  inset: 0;
+  border-radius: var(--r-pill);
+  background: var(--bg-3);
+}
+.island-count {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  height: 36px;
+  padding: 0 12px;
+  margin-left: 6px;
+  border-radius: var(--r-pill);
+  background: var(--bg-2);
+  font-size: var(--t-13);
+  font-weight: 550;
+  transition: background-color var(--hover-out) var(--ease);
+}
+.island-count:hover {
+  background: var(--bg-3);
+  transition-duration: var(--hover-in);
+}
+.island-sep {
+  width: 1px;
+  height: 14px;
+  background: var(--edge-2);
+  margin: 0 3px;
+}
+.island-power {
+  position: relative;
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  color: var(--fg-3);
+  transition:
+    background-color var(--hover-out) var(--ease),
+    color var(--hover-out) var(--ease);
+}
+.island-power:hover,
+.island-power.is-open {
+  background: var(--bg-2);
+  color: var(--fg-1);
+}
+.island-power.is-outdated {
+  color: var(--amber);
+}
+.power-dot {
+  position: absolute;
+  top: 7px;
+  right: 7px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--amber);
+}
+.island-act {
+  margin-left: auto;
+  height: 24px;
+  padding: 0 10px;
+  font-size: 11px;
+}
+.sys-pop {
+  padding: 8px;
+  gap: 8px;
+}
+.sys-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--edge);
+}
+.sys-title {
+  font-size: var(--t-13);
+  font-weight: 550;
+}
+.sys-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.smenu-action.is-danger {
+  background: var(--coral-dim);
+  color: var(--coral);
+}
+.island-search {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 36px;
+  padding: 0 8px 0 12px;
+  border-radius: var(--r-pill);
+  color: var(--fg-2);
+  transition:
+    background-color var(--hover-out) var(--ease),
+    color var(--hover-out) var(--ease);
+}
+.island-search:hover {
+  background: var(--bg-2);
+  color: var(--fg-1);
+  transition-duration: var(--hover-in);
+}
+.island-row-wrap {
+  overflow: hidden;
+}
+.island-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 0 8px 8px;
+  padding: 0 14px;
+  height: 40px;
+  border-radius: 18px;
+  background: var(--bg-2);
+  font-size: var(--t-13);
+  font-weight: 500;
+  min-width: 0;
+}
+button.island-row {
+  width: calc(100% - 16px);
+  text-align: left;
+}
+.island-row code {
+  color: var(--fg-1);
+}
+.island-row.tone-coral {
+  background: var(--coral-dim);
+}
+.island-row.tone-coral svg {
+  color: var(--coral);
+}
+.island-row.tone-amber .island-ann-title {
+  color: var(--amber);
+}
+.island-row.tone-lime .island-ann-title {
+  color: var(--lime);
+}
+.island-progress {
+  flex: 1;
+  height: 4px;
+  min-width: 80px;
+  border-radius: 4px;
+  background: var(--bg-4);
+  overflow: hidden;
+}
+.island-progress span {
+  display: block;
+  height: 100%;
+  background: var(--lime);
+  border-radius: 4px;
+  transition: width var(--d-3) var(--ease);
+}
+
+/* ---------- Палитра ---------- */
+.palette-back {
+  position: fixed;
+  inset: 0;
+  background: rgba(5, 5, 6, 0.6);
+  z-index: 60;
+  display: flex;
+  justify-content: center;
+  padding-top: 14vh;
+}
+.palette {
+  width: min(640px, calc(100vw - 32px));
+  max-height: 64vh;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-1);
+  border-radius: 22px;
+  box-shadow:
+    var(--edge-top),
+    0 0 0 1px var(--edge-2),
+    0 30px 80px -20px rgba(0, 0, 0, 0.8);
+  overflow: hidden;
+}
+.palette-input {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  height: 58px;
+  padding: 0 18px;
+  color: var(--fg-3);
+  border-bottom: 1px solid var(--edge);
+}
+.palette-input input {
+  flex: 1;
+  background: none;
+  border: 0;
+  outline: none;
+  font-size: var(--t-16);
+  color: var(--fg-1);
+}
+.palette-input input::placeholder {
+  color: var(--fg-3);
+}
+.palette-list {
+  overflow-y: auto;
+  padding: 6px;
+}
+.palette-hit {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 9px 12px;
+  border-radius: 12px;
+  text-align: left;
+}
+.palette-hit.is-sel {
+  background: var(--bg-3);
+}
+.palette-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1;
+  font-size: var(--t-14);
+}
+.palette-text .faint {
+  font-size: var(--t-12);
+}
+
+/* ---------- Страница ---------- */
+.page {
+  max-width: var(--max);
+  margin: 0 auto;
+  padding: calc(104px + var(--island-row)) var(--gutter) 64px;
+}
+.page-head {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 20px;
+  margin-bottom: 24px;
+  flex-wrap: wrap;
+}
+.page-title {
+  font-size: var(--t-28);
+  font-weight: 600;
+  letter-spacing: -0.025em;
+  line-height: 1.15;
+}
+.page-sub {
+  color: var(--fg-2);
+  margin-top: 6px;
+}
+.crumbs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--fg-3);
+  font-size: var(--t-13);
+  margin-bottom: 10px;
+}
+.crumbs a:hover {
+  color: var(--fg-1);
+}
+.grid {
+  display: grid;
+  grid-template-columns: repeat(12, minmax(0, 1fr));
+  gap: 16px;
+}
+.span-4 { grid-column: span 4; }
+.span-5 { grid-column: span 5; }
+.span-7 { grid-column: span 7; }
+.span-8 { grid-column: span 8; }
+.span-12 { grid-column: span 12; }
+@media (max-width: 1100px) {
+  .span-4, .span-5 { grid-column: span 6; }
+  .span-7, .span-8 { grid-column: span 12; }
+}
+@media (max-width: 760px) {
+  :root { --gutter: 16px; }
+  .grid > * { grid-column: span 12; }
+  .island-nav .island-link > span:last-child { font-size: 0; gap: 0; }
+  .island-mark span:last-child, .island-search kbd { display: none; }
+}
+/* Уже телефона разделы прокручиваются, а поиск, настройки и питание остаются на месте; счёт есть на «Мониторе» */
+@media (max-width: 520px) {
+  .island-count, .island-wide { display: none; }
+  .island-nav { min-width: 0; overflow-x: auto; scrollbar-width: none; }
+  .island-nav .island-link { flex: none; }
+}
+
+/* ---------- Смена текста и катящиеся цифры ---------- */
+.swap {
+  display: inline-grid;
+  min-width: 0;
+}
+.swap > span {
+  grid-area: 1 / 1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.roll {
+  display: inline-flex;
+  line-height: 1;
+}
+.roll-col {
+  display: inline-block;
+  height: 1em;
+  overflow: hidden;
+  position: relative;
+}
+.roll-strip {
+  display: flex;
+  flex-direction: column;
+  transition: transform var(--d-3) var(--ease);
+}
+.roll-strip > span,
+.roll-static {
+  height: 1em;
+  line-height: 1;
+  display: block;
+}
+
+/* ---------- Поле контекста ---------- */
+.cfield {
+  --cell: 7px;
+  --gap: 4px;
+  display: inline-flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.cfield-grid {
+  display: grid;
+  grid-template-columns: repeat(10, var(--cell));
+  gap: var(--gap);
+}
+.cfield-grid span {
+  width: var(--cell);
+  height: var(--cell);
+  border-radius: 2px;
+  background: var(--bg-3);
+}
+.cfield-grid span.on {
+  background: var(--fg-1);
+  animation: dot-on var(--d-3) var(--ease) both;
+}
+.cfield[data-tone="warn"] .cfield-grid span.on {
+  background: var(--amber);
+}
+.cfield[data-tone="hot"] .cfield-grid span.on {
+  background: var(--coral);
+}
+@keyframes dot-on {
+  from {
+    background: var(--bg-3);
+    transform: scale(0.4);
+  }
+}
+.cfield-label {
+  display: flex;
+  gap: 6px;
+  font-size: var(--t-12);
+  align-items: baseline;
+}
+.cfield-label .num {
+  font-size: var(--t-14);
+  font-weight: 600;
+}
+
+.cbar {
+  display: inline-block;
+  width: 56px;
+  height: 4px;
+  border-radius: 4px;
+  background: var(--bg-3);
+  overflow: hidden;
+  flex: none;
+}
+.cbar > span {
+  display: block;
+  height: 100%;
+  border-radius: 4px;
+  background: var(--fg-2);
+}
+.cbar[data-tone="warn"] > span {
+  background: var(--amber);
+}
+.cbar[data-tone="hot"] > span {
+  background: var(--coral);
+}
+.cbar-empty {
+  opacity: 0.4;
+}
+
+/* ---------- Шкала рисок ---------- */
+.ticks {
+  position: relative;
+  display: flex;
+  align-items: flex-end;
+  gap: 3px;
+  height: 34px;
+}
+/* :not со списком весит как один класс: риски .on/.over/.hot ниже перекрывают фон */
+.ticks > span:not(.ticks-pace, .ticks-guard) {
+  flex: 1;
+  height: 22px;
+  border-radius: 2px;
+  background: var(--bg-3);
+  transition:
+    background-color var(--d-3) var(--ease),
+    height var(--d-3) var(--ease);
+}
+.ticks > span.on {
+  background: var(--fg-1);
+}
+.ticks > span.over {
+  background: var(--amber);
+}
+.ticks > span.hot {
+  background: var(--coral);
+}
+.ticks > span.pace {
+  height: 34px;
+}
+.ticks-pace {
+  position: absolute;
+  top: -2px;
+  width: 0;
+  height: 0;
+}
+/* Порог: тонкая коралловая черта поверх шкалы, чуть выше рисок */
+.ticks-guard {
+  position: absolute;
+  bottom: -3px;
+  width: 2px;
+  height: calc(100% + 3px);
+  border-radius: 1px;
+  background: var(--coral);
+  opacity: 0.75;
+  pointer-events: none;
+}
+/* Порог будильника ведущего (ui/AlarmChip.tsx): та же черта янтарём — это поручение владельца, а не запрет ядра */
+.ticks-alarm {
+  background: var(--amber);
+  opacity: 0.9;
+}
+/* Строка прибора в узкой колонке: те же риски, ниже и плотнее */
+.ticks.is-sm {
+  gap: 2px;
+  height: 16px;
+}
+.ticks.is-sm > span:not(.ticks-pace, .ticks-guard) {
+  height: 10px;
+  border-radius: 1.5px;
+}
+.ticks.is-sm > span.pace {
+  height: 16px;
+}
+
+/* ---------- Недели проекта ---------- */
+.weeks {
+  display: inline-flex;
+  align-items: flex-end;
+  gap: 2px;
+  height: 18px;
+}
+.weeks span {
+  width: 4px;
+  border-radius: 2px;
+  background: var(--bg-4);
+}
+.weeks span.on {
+  background: var(--fg-2);
+}

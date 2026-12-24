@@ -1,0 +1,470 @@
+/* Поле ввода (ui/Composer.tsx) и вложения: лоток, чипы, миниатюры в ленте, просмотр изображения.
+   Вложение — ход человека: нейтральные поверхности, янтарь только у предупреждения, коралл у ошибки. */
+
+.cmp {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+.composer-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 6px;
+}
+/* Без скрепки или без кнопки отправки текст держит тот же отступ от края, что и со значком. */
+.composer-row > textarea:first-child {
+  padding-left: 10px;
+}
+.composer-row > textarea:last-child {
+  padding-right: 10px;
+}
+.composer-clip {
+  width: 38px;
+  height: 38px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  flex: none;
+  color: var(--fg-3);
+  transition:
+    background-color var(--hover-out) var(--ease),
+    color var(--hover-out) var(--ease),
+    transform var(--d-1) var(--ease);
+}
+.composer-clip:hover {
+  background: var(--bg-4);
+  color: var(--fg-1);
+  transition-duration: var(--hover-in);
+}
+.composer-clip:active {
+  transform: scale(0.94);
+}
+.composer.is-drag {
+  box-shadow: inset 0 0 0 1px var(--edge-2);
+}
+/* Над окном тащат файл: вся карточка чата показывает, что его можно бросить сюда. */
+.is-dropping {
+  outline: 1.5px dashed var(--edge-2);
+  outline-offset: -7px;
+}
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/* ---------- чип ---------- */
+.att-tray,
+.att-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.att-tray {
+  padding: 2px 2px 0;
+}
+.att {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  max-width: min(330px, 100%);
+  min-width: 0;
+  padding: 4px;
+  border-radius: 12px;
+  background: var(--bg-3);
+  overflow: hidden;
+  animation: attIn var(--d-2) var(--ease) both;
+  transition:
+    box-shadow var(--d-2) var(--ease),
+    opacity var(--d-2) var(--ease);
+}
+.composer:focus-within .att {
+  background: var(--bg-4);
+}
+@keyframes attIn {
+  from {
+    opacity: 0;
+    transform: scale(0.97);
+  }
+}
+.att.is-error {
+  box-shadow: inset 0 0 0 1px var(--coral);
+}
+.att.is-dim {
+  opacity: 0.5;
+}
+.att-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 0 6px 0 0;
+  border-radius: 9px;
+  text-align: left;
+  color: inherit;
+}
+button.att-main {
+  transition: opacity var(--hover-out) var(--ease);
+}
+button.att-main:hover {
+  opacity: 0.82;
+  transition-duration: var(--hover-in);
+}
+.att-thumb,
+.att-icon {
+  width: 34px;
+  height: 34px;
+  border-radius: 8px;
+  flex: none;
+}
+.att-thumb {
+  object-fit: cover;
+  background: var(--bg-2);
+}
+.att-icon {
+  display: grid;
+  place-items: center;
+  background: var(--bg-2);
+  color: var(--fg-2);
+}
+.att.is-error .att-icon {
+  color: var(--coral);
+}
+.att-body {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  line-height: 1.3;
+}
+.att-name {
+  font-size: var(--t-13);
+  color: var(--fg-1);
+  max-width: 200px;
+}
+.att-sub {
+  font-size: 11px;
+  color: var(--fg-3);
+  font-variant-numeric: tabular-nums;
+}
+.att-warn {
+  color: var(--amber);
+}
+.att-err {
+  color: var(--coral);
+  white-space: normal;
+  max-width: 240px;
+}
+.att-bar {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 2px;
+  background: var(--bg-2);
+}
+.att-bar i {
+  display: block;
+  height: 100%;
+  background: var(--fg-2);
+  transform-origin: left;
+  transition: transform var(--d-2) var(--ease);
+}
+.att-act,
+.att-x {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  height: 26px;
+  border-radius: 8px;
+  color: var(--fg-3);
+  font-size: 11px;
+  transition:
+    background-color var(--hover-out) var(--ease),
+    color var(--hover-out) var(--ease);
+}
+.att-act {
+  padding: 0 7px;
+}
+.att-x {
+  width: 26px;
+  justify-content: center;
+}
+.att-act:hover,
+.att-x:hover {
+  background: var(--bg-2);
+  color: var(--fg-1);
+  transition-duration: var(--hover-in);
+}
+
+/* ---------- в ленте: вложения под репликой владельца, изображения — миниатюрами до 220 px ---------- */
+.th-files {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  align-items: flex-end;
+  gap: 6px;
+  max-width: 88%;
+}
+.att-shot {
+  display: block;
+  border-radius: 14px;
+  overflow: hidden;
+  background: var(--bg-3);
+  box-shadow: inset 0 0 0 1px var(--edge);
+  transition:
+    transform var(--d-1) var(--ease),
+    opacity var(--hover-out) var(--ease);
+}
+.att-shot:hover {
+  opacity: 0.88;
+  transition-duration: var(--hover-in);
+}
+.att-shot:active {
+  transform: scale(0.97);
+}
+/* Ширина и высота auto: пределы ниже уменьшают обе стороны вместе, размер — собственный у загруженной картинки */
+.att-shot img {
+  display: block;
+  width: auto;
+  height: auto;
+  max-width: 220px;
+  max-height: 220px;
+  min-width: 48px;
+  min-height: 48px;
+  object-fit: cover;
+  object-position: top;
+}
+.th-user-tools {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.th-user-btn {
+  width: 24px;
+  height: 24px;
+  border-radius: 8px;
+  display: grid;
+  place-items: center;
+  color: var(--fg-3);
+  opacity: 0;
+  transition:
+    opacity var(--d-1) var(--ease),
+    background-color var(--d-1) var(--ease),
+    color var(--d-1) var(--ease);
+}
+.th-user:hover .th-user-btn,
+.th-user-btn:focus-visible,
+.th-user-btn.is-copied {
+  opacity: 1;
+}
+.th-user-btn:hover {
+  background: var(--bg-3);
+  color: var(--fg-1);
+}
+.th-user-btn.is-copied {
+  color: var(--fg-1);
+}
+
+/* ---------- просмотр изображения: нативный dialog в верхнем слое браузера ---------- */
+.lightbox {
+  border: 0;
+  padding: 0;
+  background: none;
+  color: var(--fg-1);
+  max-width: 94vw;
+  max-height: 94vh;
+  overflow: visible;
+}
+.lightbox[open] {
+  animation: attIn var(--d-2) var(--ease) both;
+}
+/* Плотное затемнение: сквозь более прозрачное текст ленты читался под подписью изображения. */
+.lightbox::backdrop {
+  background: rgba(5, 5, 6, 0.93);
+}
+.lightbox-fig {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  align-items: center;
+}
+/* Размер картинки — только её собственный, вписанный в экран: ширина и высота auto, чтобы max-width и max-height
+   уменьшали обе стороны вместе. Длинная картинка (is-tall) идёт по ширине и прокручивается внутри рамки. */
+.lightbox-img {
+  max-width: 94vw;
+  max-height: calc(94vh - 52px);
+  border-radius: 14px;
+  overflow: hidden;
+  background: var(--bg-2);
+  box-shadow: 0 0 0 1px var(--edge-2);
+}
+.lightbox-img img {
+  display: block;
+  width: auto;
+  height: auto;
+  max-width: 94vw;
+  max-height: calc(94vh - 52px);
+}
+.lightbox-img.is-tall {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.lightbox-img.is-tall img {
+  max-width: min(94vw, 1100px);
+  max-height: none;
+}
+.lightbox-fig figcaption {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 94vw;
+  font-size: var(--t-13);
+  color: var(--fg-2);
+}
+.lightbox-fig figcaption .clip {
+  margin-right: 8px;
+}
+/* Картинка в просмотре проявляется, когда загрузилась; до этого под ней стоит «Загружаю…» */
+.lightbox-fig img {
+  opacity: 0;
+  transition: opacity var(--d-2) var(--ease);
+}
+.lightbox-fig img.is-ready {
+  opacity: 1;
+}
+.lightbox-wait {
+  font-size: var(--t-13);
+}
+.lightbox-miss {
+  display: grid;
+  justify-items: center;
+  gap: 8px;
+  width: min(420px, 86vw);
+  padding: 40px 24px;
+  border-radius: 14px;
+  background: var(--bg-2);
+  box-shadow: 0 0 0 1px var(--edge-2);
+  text-align: center;
+  font-size: var(--t-13);
+  color: var(--fg-2);
+}
+.lightbox-miss b {
+  color: var(--fg-1);
+  font-size: var(--t-14);
+  font-weight: 550;
+}
+.lightbox-cap {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  margin-right: 8px;
+}
+.seen-origin {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: var(--t-12);
+  color: var(--fg-2);
+}
+.seen-origin svg,
+.seen-origin .faint {
+  flex: none;
+}
+.seen-origin-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+/* ---------- в ленте: картинки, которые увидел агент, — миниатюрами под строкой шага ---------- */
+.th-shots {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin: 3px 0 7px 30px;
+  padding: 0;
+  list-style: none;
+}
+/* Миниатюра — высотой 66 px, ширина по пропорциям картинки в пределах 44–176 px; что шире или уже —
+   обрезается, а не растягивается, у длинного снимка остаётся верх. Пока грузится — заглушка 104 px. */
+.th-shot {
+  display: block;
+  height: 66px;
+  min-width: 44px;
+  max-width: 176px;
+  border-radius: 10px;
+  overflow: hidden;
+  background-color: var(--bg-3);
+  box-shadow: inset 0 0 0 1px var(--edge);
+  transition:
+    transform var(--d-1) var(--ease),
+    opacity var(--hover-out) var(--ease);
+}
+button.th-shot:hover {
+  opacity: 0.86;
+  transition-duration: var(--hover-in);
+}
+button.th-shot:active {
+  transform: scale(0.97);
+}
+.th-shot.skel,
+.th-shot.is-miss {
+  width: 104px;
+}
+.th-shot img {
+  display: block;
+  width: auto;
+  height: 100%;
+  min-width: 44px;
+  max-width: 176px;
+  object-fit: cover;
+  object-position: top;
+  opacity: 0;
+  transition: opacity var(--d-2) var(--ease);
+}
+.th-shot.is-ready img {
+  opacity: 1;
+}
+.th-shot.is-miss {
+  display: grid;
+  place-items: center;
+  padding: 0 8px;
+  text-align: center;
+  font-size: 11px;
+  line-height: 1.3;
+  color: var(--fg-3);
+}
+.th-shot-lost {
+  font-size: var(--t-12);
+  color: var(--fg-3);
+}
+
+/* ---------- поле «Задача» в окне новой сессии: то же поле ввода, выше и без кнопки отправки ---------- */
+.field .cmp {
+  align-self: stretch;
+}
+.field .composer {
+  border-radius: var(--r-inner);
+}
+.field .composer textarea {
+  width: auto;
+  resize: none;
+  background: none;
+  border-radius: 0;
+  padding: 8px 10px 8px 0;
+  min-height: 104px;
+  max-height: none;
+}

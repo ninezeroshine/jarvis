@@ -1,0 +1,608 @@
+/* Настройки (#/settings) и первый запуск (#/setup). Строка — название с пояснением слева, контрол справа, ответ на
+   сохранение под ними. Цвета, кнопки и движение — общие, из tokens.css и base.css. */
+.set-page {
+  max-width: 1080px;
+}
+.sub-wins,
+.folders ul,
+.upd-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.setup-page {
+  max-width: 860px;
+  padding-bottom: 80px;
+}
+.set-search {
+  max-width: 420px;
+  margin-bottom: 20px;
+}
+.set-search input::-webkit-search-cancel-button {
+  display: none;
+}
+.set-grid {
+  display: grid;
+  grid-template-columns: 208px minmax(0, 1fr);
+  gap: 24px;
+  align-items: start;
+}
+.set-nav {
+  position: sticky;
+  top: calc(84px + var(--island-row));
+  display: grid;
+  gap: 2px;
+}
+.set-link {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 36px;
+  padding: 0 14px;
+  border-radius: var(--r-pill);
+  font-size: var(--t-13);
+  color: var(--fg-2);
+  white-space: nowrap;
+  transition:
+    background-color var(--hover-out) var(--ease),
+    color var(--hover-out) var(--ease);
+}
+.set-link:hover,
+.set-link.is-on {
+  background: var(--bg-2);
+  color: var(--fg-1);
+}
+.set-main {
+  min-width: 0;
+}
+.set-card {
+  padding: 18px 0 10px;
+  margin-bottom: 16px;
+}
+.set-head {
+  padding: 0 22px 14px;
+  border-bottom: 1px solid var(--edge);
+}
+.set-head p {
+  font-size: var(--t-13);
+  margin-top: 4px;
+}
+.set-calm {
+  padding: 14px 22px;
+  font-size: var(--t-13);
+  color: var(--fg-2);
+}
+.set-calm a {
+  color: var(--fg-1);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+/* ---------- Строка ---------- */
+.set-row,
+.role-row,
+.upd-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) fit-content(58%);
+  align-items: center;
+  gap: 4px 24px;
+  padding: 14px 22px;
+  font-size: var(--t-13);
+}
+.set-row + .set-row,
+.role-row + .role-row,
+.upd-row + .upd-row,
+.upd-list + .set-row {
+  border-top: 1px solid var(--edge);
+}
+.set-row-wide {
+  grid-template-columns: minmax(0, 1fr);
+}
+.set-row-wide .set-controls {
+  justify-content: flex-start;
+  margin-top: 6px;
+}
+.set-text {
+  min-width: 0;
+  max-width: 56ch;
+}
+.set-name {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: var(--t-14);
+  font-weight: 500;
+  color: var(--fg-1);
+}
+.set-about {
+  margin-top: 2px;
+  font-size: var(--t-12);
+  line-height: 1.5;
+  color: var(--fg-2);
+  overflow-wrap: anywhere;
+}
+.set-controls {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+  font-size: var(--t-12);
+}
+/* внешние советчики рисуют свои строки той же разметкой, что в шапке Джарвиса */
+.set-controls .jbar-sub {
+  width: 100%;
+  padding: 2px 0;
+}
+.set-row.is-idle .set-name,
+.set-row.is-idle .set-about,
+.set-row.is-idle .set-controls,
+.jbar-sub.is-idle > :not(.set-only) {
+  opacity: 0.5;
+}
+/* Ждёт ответа ядра. aria-disabled, а не disabled: у выключенной кнопки пропадает фокус клавиатуры */
+.set-page [aria-disabled="true"],
+.setup-page [aria-disabled="true"] {
+  opacity: 0.55;
+  cursor: default;
+}
+.set-only {
+  margin-top: 4px;
+  font-size: var(--t-12);
+  color: var(--amber);
+}
+/* не лайм: он значит «работает» */
+.set-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--fg-1);
+}
+.set-back {
+  font-size: var(--t-12);
+  font-weight: 400;
+  color: var(--fg-2);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.set-back:hover {
+  color: var(--fg-1);
+}
+/* ответ строки. «Сохранено» встаёт в нижнее поле строки и ничего не двигает; отказ длиннее и занимает своё место */
+.set-row,
+.role-row,
+.sub-card {
+  position: relative;
+}
+.set-row > .set-said:not(.is-bad),
+.role-row > .set-said:not(.is-bad),
+.sub-card > .set-said:not(.is-bad) {
+  position: absolute;
+  right: 22px;
+  bottom: 1px;
+  font-size: 11px;
+  line-height: 13px;
+}
+.set-said {
+  grid-column: 1 / -1;
+  justify-self: end;
+  font-size: var(--t-12);
+  color: var(--fg-2);
+}
+.set-said.is-ok {
+  color: var(--lime);
+}
+.set-said.is-bad {
+  justify-self: stretch;
+  color: var(--coral);
+  overflow-wrap: anywhere;
+}
+.set-check {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: var(--t-13);
+  color: var(--fg-1);
+  cursor: pointer;
+}
+.set-check:has(input:disabled) {
+  color: var(--fg-3);
+  cursor: default;
+}
+.set-check input {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  flex: none;
+  accent-color: var(--lime);
+}
+.set-check .faint {
+  font-size: var(--t-12);
+}
+.set-input {
+  flex: 1 1 260px;
+  min-width: 0;
+  height: 32px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: var(--bg-2);
+  box-shadow: inset 0 0 0 1px var(--edge-2);
+  color: var(--fg-1);
+  font-size: var(--t-12);
+}
+.set-input::placeholder {
+  color: var(--fg-3);
+}
+.set-cmd {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+.set-cmd code,
+.folders code {
+  padding: 5px 10px;
+  border-radius: var(--r-sm);
+  background: var(--bg-2);
+  font-family: var(--mono);
+  font-size: var(--t-12);
+  color: var(--fg-1);
+  overflow-wrap: anywhere;
+}
+
+/* ---------- Подписки ---------- */
+.sub-list {
+  display: grid;
+}
+.sub-card {
+  display: grid;
+  gap: 12px;
+  padding: 18px 22px;
+}
+.sub-card + .sub-card {
+  border-top: 1px solid var(--edge);
+}
+.sub-head {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 12px;
+}
+.sub-title h3 {
+  font-size: var(--t-16);
+  font-weight: 600;
+}
+.sub-state {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 2px;
+  font-size: var(--t-13);
+  color: var(--fg-2);
+  overflow-wrap: anywhere;
+}
+.sub-state .dot {
+  flex: none;
+}
+.sub-state.is-amber {
+  color: var(--amber);
+}
+.sub-state.is-coral {
+  color: var(--coral);
+}
+.sub-card.is-off .sub-title,
+.sub-card.is-off .fs-mark {
+  opacity: 0.55;
+}
+.sub-help {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: var(--t-12);
+}
+.sub-note {
+  font-size: var(--t-12);
+}
+.sub-ask {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: var(--r-inner);
+  background: var(--amber-dim);
+  font-size: var(--t-13);
+}
+.sub-ask p {
+  flex: 1 1 280px;
+}
+.sub-wins {
+  display: grid;
+  gap: 6px;
+  font-size: var(--t-12);
+  font-variant-numeric: tabular-nums;
+}
+.sub-wins li {
+  display: grid;
+  grid-template-columns: 132px minmax(80px, 260px) 128px minmax(0, 1fr);
+  align-items: center;
+  gap: 12px;
+}
+.sub-win-label {
+  color: var(--fg-2);
+}
+.sub-more summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 28px;
+  font-size: var(--t-12);
+  color: var(--fg-2);
+  cursor: pointer;
+}
+.sub-more summary:hover {
+  color: var(--fg-1);
+}
+.sub-more summary svg {
+  transition: transform var(--d-2) var(--ease);
+}
+.sub-more[open] summary svg {
+  transform: rotate(180deg);
+}
+.sub-more > p {
+  font-size: var(--t-12);
+  margin: 4px 0 10px;
+}
+.sub-more dl,
+.sub-tier {
+  display: grid;
+  grid-template-columns: 132px minmax(0, 1fr);
+  align-items: center;
+  gap: 8px 12px;
+  font-size: var(--t-12);
+}
+.sub-tier {
+  grid-column: 1 / -1;
+}
+.sub-more dt {
+  color: var(--fg-2);
+}
+.sub-more dd {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 0;
+  min-width: 0;
+}
+.sub-more .sub-help {
+  margin-top: 12px;
+}
+
+/* ---------- Роли ---------- */
+.roles-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 14px 22px;
+  border-bottom: 1px solid var(--edge);
+  font-size: var(--t-13);
+}
+.roles-head .set-said {
+  margin-left: auto;
+}
+.role-menus {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.role-now {
+  grid-column: 2;
+  justify-self: end;
+  font-size: var(--t-12);
+  text-align: right;
+}
+.role-more svg {
+  transition: transform var(--d-2) var(--ease);
+}
+.role-more.is-open svg {
+  transform: rotate(180deg);
+}
+.role-spare,
+.role-problem {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 6px;
+  font-size: var(--t-12);
+}
+.role-change {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  text-align: right;
+}
+.role-change b {
+  font-weight: 600;
+}
+.role-change .faint:last-child:not(:first-child) {
+  flex-basis: 100%;
+  font-size: var(--t-12);
+}
+.smenu-group {
+  padding: 10px 10px 4px;
+  font-size: 11px;
+  color: var(--fg-3);
+}
+
+/* ---------- Папки и обновления ---------- */
+.folders {
+  display: grid;
+  gap: 10px;
+  width: 100%;
+  font-size: var(--t-12);
+}
+.folders li,
+.folder-add {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.folders li + li {
+  margin-top: 6px;
+}
+.folder-add {
+  max-width: 640px;
+}
+
+/* ---------- Первый запуск ---------- */
+.setup-main {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 24px;
+  padding: 16px 22px 8px;
+}
+.setup-split {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: flex-start;
+  padding: 8px 22px 12px;
+}
+.setup-split .faint {
+  display: block;
+  margin-top: 2px;
+}
+.setup-folders {
+  display: grid;
+  gap: 10px;
+  padding: 16px 22px 8px;
+}
+.setup-folders h3 {
+  margin-top: 10px;
+  font-size: var(--t-14);
+  font-weight: 500;
+}
+.setup-foot {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 8px 0;
+  font-size: var(--t-13);
+}
+.setup-foot p {
+  flex: 1 1 100%;
+}
+
+/* Узкий экран: разделы — рядом сверху, строка — в столбик, цель нажатия не меньше 44 px */
+@media (max-width: 860px) {
+  .set-grid {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 14px;
+  }
+  .set-nav {
+    top: 0;
+    display: flex;
+    gap: 6px;
+    margin: 0 calc(var(--gutter) * -1);
+    padding: 2px var(--gutter);
+    position: relative;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .set-link {
+    flex: none;
+    min-height: 44px;
+    background: var(--bg-1);
+  }
+  .set-search {
+    max-width: none;
+    height: 44px;
+  }
+  .set-row,
+  .role-row,
+  .upd-row {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+    padding: 14px 16px;
+  }
+  .set-head,
+  .set-calm,
+  .roles-head,
+  .sub-card {
+    padding-left: 16px;
+    padding-right: 16px;
+  }
+  .set-controls,
+  .role-menus,
+  .role-change {
+    justify-content: flex-start;
+    text-align: left;
+  }
+  .role-now {
+    grid-column: 1;
+    justify-self: start;
+    text-align: left;
+  }
+  .set-said,
+  .roles-head .set-said {
+    justify-self: start;
+    margin-left: 0;
+  }
+  .set-row > .set-said:not(.is-bad),
+  .role-row > .set-said:not(.is-bad),
+  .sub-card > .set-said:not(.is-bad) {
+    right: 16px;
+  }
+  .sub-wins li {
+    grid-template-columns: minmax(0, 1fr) auto auto;
+    gap: 4px 12px;
+  }
+  .sub-wins .ticks {
+    grid-column: 1 / -1;
+    grid-row: 2;
+  }
+  .sub-more dl,
+  .sub-tier {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .setup-main,
+  .setup-split,
+  .setup-folders {
+    padding-left: 16px;
+    padding-right: 16px;
+  }
+  .set-page .btn,
+  .set-page .smenu-btn,
+  .set-page .switch-btn,
+  .set-page .set-back,
+  .set-page .site-chip,
+  .set-page .set-check,
+  .set-page .set-input,
+  .set-page summary,
+  .setup-page .btn,
+  .setup-page .set-check,
+  .setup-page .set-input {
+    min-height: 44px;
+  }
+  .set-page .btn-icon,
+  .setup-page .btn-icon {
+    min-width: 44px;
+    min-height: 44px;
+  }
+}

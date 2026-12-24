@@ -1,0 +1,64 @@
+/* Токены Jarvis. Смысл цветов и движения — в DESIGN.md. Светлая тема ляжет сюда же через [data-theme]. */
+:root {
+  /* поверхности */
+  --bg-0: #09090a;
+  --bg-1: #111113;
+  --bg-2: #18181b;
+  --bg-3: #212125;
+  --bg-4: #2a2a2f;
+  --edge: rgba(255, 255, 255, 0.055);
+  --edge-2: rgba(255, 255, 255, 0.09);
+  --edge-top: inset 0 1px 0 rgba(255, 255, 255, 0.045);
+
+  /* текст */
+  --fg-1: #f1f1f2;
+  --fg-2: #a3a3ab;
+  --fg-3: #67676f;
+  --fg-4: #3d3d44;
+
+  /* смыслы */
+  --lime: #cbf26b;
+  --lime-dim: rgba(203, 242, 107, 0.14);
+  --lime-ink: #0b0d05;
+  --amber: #f5b14c;
+  --amber-dim: rgba(245, 177, 76, 0.14);
+  --coral: #ff6b5e;
+  --coral-dim: rgba(255, 107, 94, 0.14);
+
+  /* шрифт */
+  --font: "Geist Variable", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --mono: "Geist Mono Variable", ui-monospace, "Cascadia Code", Consolas, monospace;
+  --t-12: 12px;
+  --t-13: 13px;
+  --t-14: 14px;
+  --t-16: 16px;
+  --t-20: 20px;
+  --t-28: 28px;
+
+  /* форма */
+  --r-card: 22px;
+  --r-inner: 14px;
+  --r-sm: 10px;
+  --r-pill: 999px;
+  --gutter: 28px;
+  --max: 1440px;
+
+  /* движение */
+  --ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-io: cubic-bezier(0.65, 0, 0.35, 1);
+  --d-1: 120ms;
+  --d-2: 220ms;
+  --d-3: 420ms;
+  --hover-in: 90ms;
+  --hover-out: 180ms;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --d-1: 0ms;
+    --d-2: 0ms;
+    --d-3: 0ms;
+    --hover-in: 0ms;
+    --hover-out: 0ms;
+  }
+}

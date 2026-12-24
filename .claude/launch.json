@@ -1,0 +1,17 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "jarvis-core",
+      "runtimeExecutable": "node",
+      "runtimeArgs": ["--watch-path=app/core", "app/core/main.ts"],
+      "port": 4780
+    },
+    {
+      "name": "jarvis-web",
+      "runtimeExecutable": "npm",
+      "runtimeArgs": ["--prefix", "app", "run", "dev:web"],
+      "port": 4781
+    }
+  ]
+}
