@@ -7,6 +7,20 @@ import path from "node:path";
 import { fail } from "./errors.ts";
 import { readJson } from "./files.ts";
 
+/**
+ * Длинному имени пользователя или имени с пробелом Windows записывает TEMP коротко: C:\Users\RUNNER~1\… Правила сравнивают
+ * пути как текст и не узнали бы временную папку, а тильда в команде — повод для карточки. Полное имя получают и ядро, и его программы.
+ */
+export function longPath(p: string): string {
+  if (!/~\d/.test(p)) return p;
+  try {
+    return fs.realpathSync.native(p);
+  } catch {
+    return p;
+  }
+}
+for (const n of ["TEMP", "TMP"]) if (process.env[n]) process.env[n] = longPath(process.env[n]!);
+
 const home = os.homedir();
 const appData = process.env.APPDATA ?? path.join(home, "AppData", "Roaming");
 const localAppData = process.env.LOCALAPPDATA ?? path.join(home, "AppData", "Local");

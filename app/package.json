@@ -1,6 +1,6 @@
 {
   "name": "jarvis-app",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Local control panel for AI agents on your Claude, ChatGPT or Gemini subscription",
   "license": "MIT",
   "repository": {

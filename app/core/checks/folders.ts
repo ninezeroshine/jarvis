@@ -160,7 +160,7 @@ async function namesakes(dir: (...p: string[]) => string) {
   });
   const scan = await scanFolders();
   ok("обход: недоступная папка — строка с причиной, остальные показаны; скрытые и служебные папки не проекты; сам Jarvis в списке всегда", () => {
-    assert.deepEqual(scan.dirs.map((d) => path.relative(root(dir), d)).filter((d) => !d.startsWith("..")).sort(), ["A\\Shop", "B\\Blog", "B\\Shop", "Solo\\Shop"]);
+    assert.deepEqual(scan.dirs.map((d) => path.relative(root(dir), d)).filter((d) => !d.startsWith("..") && !path.isAbsolute(d)).sort(), ["A\\Shop", "B\\Blog", "B\\Shop", "Solo\\Shop"]);
     assert.ok(scan.dirs.includes(paths.code));
     assert.deepEqual(foldersView(scan, "память не заведена"), {
       code: paths.code, memory: paths.memory, memoryFrom, memoryProblem: "память не заведена",
