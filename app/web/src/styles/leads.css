@@ -1,0 +1,283 @@
+/* Джарвис и помощники (ui/LeadList.tsx): столбец слева от разговора и имя-меню в шапке там, где столбцу нет места.
+   Сетка главной с этим столбцом — в control.css, .page.jhome. */
+.lead-col {
+  display: flex;
+  flex-direction: column;
+  height: var(--jh);
+  padding: 8px;
+  min-width: 0;
+  /* колонка фокуса ушла под разговор и страница прокручивается — список остаётся на виду */
+  position: sticky;
+  top: calc(84px + var(--island-row));
+}
+.lead-col-head {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  /* высота одна и та же, есть счётчики или нет: строки под курсором не сдвигаются */
+  height: 40px;
+  flex: none;
+  padding: 0 2px 0 10px;
+  margin-top: 4px;
+}
+.lead-col-title {
+  font-size: var(--t-12);
+  color: var(--fg-3);
+}
+.lead-fold {
+  margin-left: auto;
+  flex: none;
+}
+.lead-col-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden auto;
+  overscroll-behavior: contain;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.lead-row {
+  position: relative;
+  isolation: isolate;
+  width: 100%;
+  height: 44px;
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0 8px 0 11px;
+  border-radius: 12px;
+  text-align: left;
+  color: var(--fg-2);
+  transition:
+    background-color var(--hover-out) var(--ease),
+    color var(--hover-out) var(--ease);
+}
+.lead-row:hover {
+  background: var(--bg-2);
+  color: var(--fg-1);
+  transition-duration: var(--hover-in);
+}
+.lead-row:focus-visible,
+.lead-new:focus-visible {
+  outline-offset: -2px;
+}
+.lead-row.is-senior {
+  height: 52px;
+  background: var(--bg-2);
+}
+.lead-row.is-senior .lead-row-name {
+  font-size: var(--t-14);
+  font-weight: 600;
+  letter-spacing: -0.015em;
+}
+.lead-row.is-on {
+  color: var(--fg-1);
+  cursor: default;
+}
+/* Тон строки говорит о состоянии раньше, чем прочитаны слова, и места не меняет */
+.lead-row.is-waiting {
+  background: var(--amber-dim);
+  color: var(--fg-1);
+}
+.lead-row.is-error {
+  background: var(--coral-dim);
+  color: var(--fg-1);
+}
+.lead-row-pill {
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  border-radius: inherit;
+  background: var(--bg-4);
+}
+/* Открытый и ждущий сразу: подложка лежит под тоном состояния, поэтому янтарь и коралл остаются видны */
+.lead-row.is-waiting .lead-row-pill,
+.lead-row.is-error .lead-row-pill {
+  background: transparent;
+  box-shadow: inset 0 0 0 1.5px var(--fg-3);
+}
+.lead-row-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.lead-row-top {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+.lead-row-name {
+  font-size: var(--t-13);
+  font-weight: 500;
+  line-height: 17px;
+}
+.lead-row-line {
+  font-size: 11px;
+  line-height: 14px;
+  color: var(--fg-3);
+}
+.lead-row.is-waiting .lead-row-line {
+  color: var(--amber);
+}
+.lead-row.is-error .lead-row-line {
+  color: var(--coral);
+}
+/* Ответил, а ответ не открыт — как непрочитанное письмо: имя ярче и жирнее */
+.lead-row.is-done .lead-row-name {
+  color: var(--fg-1);
+  font-weight: 650;
+}
+.lead-row.is-done .lead-row-line {
+  color: var(--lime);
+}
+.lead-mark {
+  flex: none;
+  color: var(--fg-3);
+}
+.lead-mark.is-amber {
+  color: var(--amber);
+}
+.lead-mark.is-coral {
+  color: var(--coral);
+}
+.lead-call {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: var(--r-pill);
+  font-size: var(--t-12);
+  font-weight: 550;
+  flex: none;
+  transition: background-color var(--hover-out) var(--ease);
+}
+.lead-call .dot {
+  width: 6px;
+  height: 6px;
+}
+.lead-call.is-waiting {
+  background: var(--amber-dim);
+  color: var(--amber);
+}
+.lead-call.is-error {
+  background: var(--coral-dim);
+  color: var(--coral);
+}
+.lead-call:hover:not(:disabled) {
+  background: var(--bg-4);
+  transition-duration: var(--hover-in);
+}
+.lead-new {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  height: 38px;
+  margin-top: 6px;
+  padding: 0 10px;
+  border-radius: 12px;
+  font-size: var(--t-13);
+  font-weight: 500;
+  color: var(--fg-2);
+  transition:
+    background-color var(--hover-out) var(--ease),
+    color var(--hover-out) var(--ease);
+}
+.lead-new:hover {
+  background: var(--bg-2);
+  color: var(--fg-1);
+  transition-duration: var(--hover-in);
+}
+
+/* Узкий столбец: две буквы имени, состояние точкой в углу и тоном плитки, слова — в подсказке */
+.lead-col.is-narrow .lead-row {
+  justify-content: center;
+  height: 40px;
+  padding: 0;
+}
+.lead-col.is-narrow .lead-row.is-senior {
+  height: 46px;
+}
+.lead-row-initials {
+  font-size: var(--t-13);
+  font-weight: 600;
+}
+/* Слов здесь нет, а точка у «работает» и «ответил» одного цвета: ответивший виден плиткой */
+.lead-col.is-narrow .lead-row.is-done {
+  background: var(--lime-dim);
+  color: var(--fg-1);
+}
+.lead-col.is-narrow {
+  padding: 8px 7px;
+}
+/* Полосе прокрутки здесь нет места: что список длиннее, говорит гаснущий край */
+.lead-col.is-narrow .lead-col-list {
+  scrollbar-width: none;
+  padding-bottom: 16px;
+  mask-image: linear-gradient(to top, transparent, #000 20px);
+}
+.lead-col.is-narrow .lead-row .dot {
+  position: absolute;
+  top: 5px;
+  right: 5px;
+  width: 7px;
+  height: 7px;
+}
+.lead-row-mail {
+  position: absolute;
+  right: 3px;
+  bottom: 3px;
+}
+.lead-col.is-narrow .lead-col-head {
+  flex-direction: column;
+  height: auto;
+  padding: 0;
+  margin: 6px 0;
+}
+.lead-col.is-narrow .lead-call {
+  padding: 0 6px;
+}
+.lead-col.is-narrow .lead-fold {
+  margin: 0;
+}
+.lead-col.is-narrow .lead-new {
+  justify-content: center;
+  padding: 0;
+}
+
+/* Имя в шапке разговора, которое открывает список (телефон и боковая панель) */
+.lead-switch {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.lead-switch .smenu-btn {
+  height: 26px;
+  margin-left: -8px;
+  padding: 0 6px 0 8px;
+  min-width: 0;
+  max-width: 100%;
+  flex: 0 1 auto;
+  background: none;
+  box-shadow: none;
+  font-size: var(--t-14);
+  font-weight: 600;
+  letter-spacing: -0.015em;
+}
+.lead-switch .smenu-btn:hover,
+.lead-switch .smenu-btn.is-open {
+  background: var(--bg-3);
+}
+.lead-switch .smenu-lead {
+  display: none;
+}

@@ -10,12 +10,13 @@ import type { PermissionResult } from "@anthropic-ai/claude-agent-sdk";
 import { ACCESS, NORMAL_DEFAULT, type Access, type NormalBase } from "./access.ts";
 import { isBrowserTool, UPLOAD_RULE, type BrowserVerdict } from "./browser.ts";
 import {
-  classifyCommand, CORE_RULE, coreOnly, DATA_PATH, DATA_RULE, DB_RULE, DELETE_RULE, deletionTargetsOf, DEPLOY_RULE, DPAPI_RULE, expandEnvDirs, GITHUB_RULE, HISTORY_RULE, MCP_KEYS_RULE,
-  ownerReasons, PUSH_RULE, runGrantTools, SSH_RULE, sshReadOnly, TOKEN_RULE, VAULT_RULE, type DeleteCtx, type Shell,
+  classifyCommand, projectCommand, CORE_RULE, coreOnly, DATA_PATH, DATA_RULE, DB_RULE, DELETE_RULE, deletionTargetsOf, DEPLOY_RULE, DPAPI_RULE, expandEnvDirs, GITHUB_RULE, HISTORY_RULE, MCP_KEYS_RULE,
+  ownerReasons, paidMode, PUSH_RULE, runGrantTools, SSH_RULE, sshReadOnly, TAILSCALE_RULE, TOKEN_RULE, VAULT_RULE, type DeleteCtx, type Shell,
 } from "./commands.ts";
 import type { EngineGuard } from "./engines/types.ts";
 import { deletionCheck, DROP_MAX, findLinks, linkAbove, repoRoots, SCAN_MS, trackedLinks } from "./owned.ts";
-import { AGENTS_NAMES, insideDir, isJarvisCode, normPath, paths, placeKey } from "./paths.ts";
+import { commandTemp } from "./run-temp.ts";
+import { AGENTS_NAMES, insideDir, isJarvisCode, normPath, ownDisk, paths, placeKey } from "./paths.ts";
 import { SECRET_EXCLUDE, secretGlob, secretName } from "./secrets.ts";
 import { JARVIS_MCP } from "./mcp.ts";
 import { skillRead } from "./skills.ts";
@@ -68,8 +69,8 @@ const OWNER = T("card", "card", "card");
  * Уровни допуска (решение владельца 12.12): правило → исход на уровнях Обычный, Авто, Турбо. Один источник для decide
  * и preGate. Обычный — карточка, как было; что Обычный пропускает сам (белый список, ssh на чтение, доверие владельца,
  * разрешения «до конца запуска»), решает прежний порядок в decide. Авто держит карточкой опасное и необратимое,
- * остальное пропускает строкой в ленте. Турбо пропускает всё, кроме трёх предохранителей (FUSE): хранилище и токен,
- * ядро Jarvis и его настройки, настройки программ. Полномочия ведущих (ключи, автономность, модель, продолжение
+ * остальное пропускает строкой в ленте. Турбо пропускает всё, кроме предохранителей (FUSE): хранилище и токен, ядро
+ * Jarvis и его настройки, настройки программ, связь Tailscale. Полномочия ведущих (ключи, автономность, модель, продолжение
  * исполнителя по режиму автономности) — карточка на любом уровне. Правило не из таблицы — карточка.
  */
 export const TIERS: Record<string, Record<Access, TierOut>> = {
@@ -87,6 +88,7 @@ export const TIERS: Record<string, Record<Access, TierOut>> = {
   [MCP_KEYS_RULE]: FUSE,
   [DATA_RULE]: FUSE,
   [DPAPI_RULE]: FUSE,
+  [TAILSCALE_RULE]: FUSE,
   [CARD_RULE.claudeSettings]: FUSE,
   [CARD_RULE.jarvisCode]: FUSE,
   [CARD_RULE.mode]: ROUTINE,
@@ -102,6 +104,23 @@ export const TIERS: Record<string, Record<Access, TierOut>> = {
   [CARD_RULE.alarm]: OWNER,
   [GUARD_RULE]: FUSE,
 };
+
+/**
+ * Карточки, которые разрешает только домашний компьютер: выдача и отзыв ключа и всё, чем агент дошёл бы до хранилища
+ * сам (файлы и токены, домашний API, папка данных) или открыл бы панель в интернет без входа (Tailscale). Отклонить
+ * издалека можно (docs/boundaries/remote.md).
+ */
+const HOME_RULES: readonly string[] = [CARD_RULE.keyGrant, CARD_RULE.keyRevoke, VAULT_RULE, TOKEN_RULE, MCP_KEYS_RULE, DPAPI_RULE, CORE_RULE, DATA_RULE, TAILSCALE_RULE];
+/**
+ * Издалека — с отпечатком на эту самую карточку: остальные предохранители (настройки программ, код самого Jarvis) и то,
+ * что в настройках просит отпечаток: повышение автономности и новый сайт.
+ */
+const PROOF_RULES: readonly string[] = [CARD_RULE.raise, CARD_RULE.webSite, ...Object.keys(TIERS).filter((r) => TIERS[r] === FUSE && !HOME_RULES.includes(r))];
+/**
+ * Как карточку разрешают издалека: home — никак, proof — отпечатком или Face ID, open — как дома.
+ * rules — как на карточке: одно правило или несколько через запятую, решает самое строгое.
+ */
+export const awayAllow = (rules: string): "home" | "proof" | "open" => (HOME_RULES.some((r) => rules.includes(r)) ? "home" : PROOF_RULES.some((r) => rules.includes(r)) ? "proof" : "open");
 
 const WORST: readonly TierOut[] = ["allow", "card", "deny"];
 /** Исход правил вызова (через запятую, как в заголовке карточки) на уровне: самый строгий. */
@@ -134,6 +153,7 @@ export function fuseDeny(rules: string): string {
     return "Ядро Jarvis: значения ключей из хранилища и настроек MCP и токен подписки исполнителю не читаются ни на каком уровне допуска — запрос отклонён без вопроса владельцу. Нужен ключ — напиши в отчёте, какой и зачем: выдаёт его владелец.";
   if (r.some((x) => x === CORE_RULE || x === DATA_RULE || x === CARD_RULE.claudeSettings || x === GUARD_RULE))
     return "Ядро Jarvis: обращение к ядру, запись в его папку данных и в настройки Claude Code или программы-исполнителя закрыты — уровень допуска и настройки Jarvis меняет только владелец в панели. Запрос отклонён без вопроса; продолжай работу без этого шага и назови его в отчёте. Своё ядро на проверку поднимай с JARVIS_PORT (не порт ядра), LOCALAPPDATA и JARVIS_MEMORY в той же команде, обе папки — временные.";
+  if (r.includes(TAILSCALE_RULE)) return "Ядро Jarvis: связью Tailscale на этом компьютере управляет только владелец — одна команда открыла бы его программы в интернет. Запрос отклонён без вопроса; нужна такая команда — напиши её в отчёте. Посмотреть состояние можно: tailscale status, tailscale funnel status.";
   if (r.includes(CARD_RULE.jarvisCode)) return "Ядро Jarvis: код самого Jarvis (app/, docs/boundaries/, CLAUDE.md) ведущий в Турбо не правит — это делает исполнитель на отдельной ветке. Предложи правку через propose_self_upgrade или dispatch_worker в проекте Jarvis.";
   return `Ядро Jarvis: действие закрыто (${rules}).`;
 }
@@ -168,7 +188,10 @@ export function deletionFuse(c: ToolCall): { deny: string } | { targets: string[
   if (!d) return null;
   if (d.unresolved) return { deny: UNRESOLVED_DELETE };
   const linked: string[] = [];
-  for (const t of d.targets) {
+  // Если запуск поднял Git Bash первым, /tmp у него — своя папка: то же имя там сверяется тоже
+  const own = commandTemp.getStore();
+  const twins = own && c.input.command.includes("/tmp") ? d.targets.filter((t) => insideDir(t, os.tmpdir()) && !insideDir(t, own)).map((t) => path.join(own, path.relative(os.tmpdir(), t))) : [];
+  for (const t of [...d.targets, ...twins.filter((t) => fs.existsSync(t))]) {
     const l = findLinks(t);
     if (l.via) return { deny: viaLinkDeny(t, l.via) };
     if (l.over) return { deny: overDeny(t) };
@@ -190,7 +213,7 @@ export function deletionFuse(c: ToolCall): { deny: string } | { targets: string[
  * в запуске несёт «Разрешить до конца этого запуска», дальше такие действия идут без карточки со строкой в журнале.
  * На Обычном «серверы» идут без карточки и по прежнему доверию владельца (NormalBase.servers). Категория срабатывает,
  * только когда правило у вызова одно: рядом с любым правилом жёсткого списка (push, удаление чужого, ядро) — карточка
- * без такой кнопки. tool — ключ разрешения в Run.grants и подпись на странице запуска.
+ * без такой кнопки. tool — ключ разрешения в RunCards.grants и подпись на странице запуска.
  */
 export interface Category {
   rule: string;
@@ -243,8 +266,13 @@ export interface PolicyFacts {
   ownerProblem?: boolean;
   /** Запуску дан будильник для себя (wake_me того же сервера). Нет поля — не дан. */
   ownerWake?: boolean;
+  /** Показ файлов владельцу (show_files) дало само ядро. */
+  ownerFiles?: boolean;
+  ownerJob?: boolean;
   /** Действующие разрешения владельца «до конца запуска». */
   grants: readonly Grant[];
+  /** Субагенты этого запуска — адресаты SendMessage: имена, которые дал им исполнитель, и id от программы. После перезапуска ядра имён нет, id остаются. */
+  ownAgents?: readonly string[];
   /** Вердикт на вызов браузера по состоянию запуска (вкладки, выключатель). */
   browser: (name: string, input: Record<string, unknown>) => BrowserVerdict;
   /**
@@ -262,6 +290,45 @@ export interface PolicyFacts {
    * закрыта (потолок, выключено, лимит старшей модели) или null. Нет поля — у запуска консультанта нет.
    */
   consult?: { call: (name: string, input: Record<string, unknown>) => boolean; refusal: () => string | null };
+}
+
+/**
+ * Инструменты Claude Code, которые действуют на claude.ai от имени владельца: страницы (Artifact и его семья), облачные
+ * агенты (RemoteTrigger), облачные проекты, плагины. by — поле с названием действия, reads — действия, которые только
+ * смотрят. Действие, которого здесь нет, считается изменением: новое слово в новой версии Claude Code придёт карточкой.
+ */
+const CLOUD_TOOLS: { name: RegExp; by?: string; reads?: readonly string[]; title: string }[] = [
+  { name: /^Artifact/, by: "action", reads: ["list", "read", "get", "list_types", "status", "list_assets", "read_asset"], title: "Страница на claude.ai" },
+  { name: /^RemoteTrigger$/, by: "action", reads: ["list", "get", "list_runs", "get_run_log"], title: "Облачный агент на claude.ai" },
+  { name: /^Projects$/, by: "method", reads: ["project_info", "project_read", "project_search", "project_memory_list", "project_memory_read"], title: "Проект на claude.ai" },
+  { name: /^SendToProject$/, title: "Проект на claude.ai" },
+  { name: /^SavePlugin$/, title: "Плагин в твоём аккаунте claude.ai" },
+];
+
+/** Действие на claude.ai: change — меняет что-то снаружи, false — только чтение. null — инструмент не из этого списка. */
+export function cloudCall(name: string, input: Record<string, unknown>): { change: boolean; title: string } | null {
+  const t = CLOUD_TOOLS.find((x) => x.name.test(name));
+  if (!t) return null;
+  const act = t.by && typeof input[t.by] === "string" ? (input[t.by] as string) : "";
+  // Artifact без action — публикация: так он описан у Claude Code
+  return { change: !t.reads?.includes(act), title: `${t.title}: ${act || (t.by ? "публикация" : "отправка")}` };
+}
+
+/**
+ * Таймеры и пуш Claude Code у исполнителя: таймер живёт в памяти процесса, а процесс ядро закрывает после простоя, и
+ * отчёт уходит раньше; пуш без терминала и Remote Control не доходит никуда (проба 2026-12-25, Claude Code 2.1.357).
+ * Отказ со словами вместо «поставлено», которое ничего не сделает. null — вызов не про это.
+ */
+export function lostCall(name: string, input: Record<string, unknown>, f: Pick<PolicyFacts, "kind" | "ownerWake">): string | null {
+  if (f.kind !== "worker") return null;
+  if (name === "PushNotification")
+    return "Ядро Jarvis: уведомление Claude Code отсюда до владельца не доходит — терминала у запуска нет. О конце хода, карточке и вопросе владельцу сообщает сама панель; важное напиши в ответе.";
+  if (name !== "CronCreate" && (name !== "ScheduleWakeup" || input.stop === true)) return null;
+  return `Ядро Jarvis: таймер Claude Code здесь не сработает — он живёт в процессе, а процесс после конца хода закрывается. ${
+    f.ownerWake
+      ? "Чтобы проснуться позже, поставь будильник ядра: mcp__owner__wake_me (сам исполнитель, не субагент)."
+      : "Будильника у этой сессии нет: дождись фоновой команды в этом же ходе или напиши владельцу, когда вернуться."
+  }`;
 }
 
 /** Отказ на вызов в ходе-отчёте: ядро ждёт текста «что сделано, что осталось», а не новой работы. */
@@ -332,6 +399,17 @@ export function ownWake(name: string, f: Pick<PolicyFacts, "kind" | "ownerWake">
   return name === OWNER_WAKE && f.kind === "worker" && !!f.ownerWake;
 }
 
+/**
+ * Показ файлов владельцу: тот же сервер ядра owner (core/tools/files.ts). Файл не читается моделью и никуда не уходит —
+ * в ленте запуска появляется карточка; секреты и служебные места закрывает сам инструмент (Viewer.toShow).
+ */
+export const OWNER_FILES = "mcp__owner__show_files";
+
+/** Показ файлов, который этому запуску дало само ядро: без карточки в любой роли; сервер проекта с тем же именем — по общим правилам. */
+export function ownFiles(name: string, f: Pick<PolicyFacts, "kind" | "ownerFiles">): boolean {
+  return name === OWNER_FILES && f.kind === "worker" && !!f.ownerFiles;
+}
+
 /** Ответ исполнителю роли «план» на ExitPlanMode: план принят, режим plan остаётся. */
 export const PLAN_ACCEPTED =
   "План принят: его прочитает Джарвис, владелец увидит план в ленте запуска. Режим плана остаётся, ExitPlanMode не повторяй и правок не начинай — " +
@@ -347,6 +425,21 @@ function grantTools(c: ToolCall, f: PolicyFacts): string[] | null {
   return runGrantTools(c.input.command, f.cwd, c.name === "PowerShell" ? "powershell" : "bash", deleteCtx(f));
 }
 
+function paidCommand({ name, input }: ToolCall): string | null {
+  if (name === "Skill" && /^(?:.*:)?\/?code-review\s+ultra\b/i.test([input.skill, input.args].join(" ").trim())) return "Платная проверка Claude закрыта для агентов.";
+  if (["Write", "Edit", "MultiEdit", "NotebookEdit"].includes(name)) {
+    const file = path.normalize(String(input.file_path ?? input.path ?? input.notebook_path ?? "")).replace(/\\/g, "/").toLowerCase();
+    const value = inputStrings(input).join("\n");
+    if (/(?:^|\/)\.claude\/settings(?:\.local)?\.json$/.test(file) && /fastMode\b/i.test(value)) return "Платный режим Claude закрыт для агентов.";
+    if (/(?:^|\/)\.codex\/config\.toml$/.test(file) && /service_tier|(?:ultra)?fast_mode/i.test(value)) return "Быстрые тарифы Codex включает только владелец.";
+    if (/antigravity.*(?:settings|config)\.json$/.test(file) && /use(?:G1|Ai)Credits/i.test(value)) return "Расход кредитов Google закрыт для агентов.";
+  }
+  if (typeof input.command !== "string") return null;
+  if (name === "Bash" || name === "Monitor") return paidMode(input.command, "bash");
+  if (name === "PowerShell" || name === "CodexCommand") return paidMode(input.command, "powershell");
+  return null;
+}
+
 /**
  * Перехват до инструмента (PreToolUse), когда движок его поддерживает: что отправить на решение ядра, что закрыть сразу.
  * Исполнитель: вызов из жёсткого списка и правил ядра идёт на запрос разрешения, даже когда режим одобрил бы его сам.
@@ -355,7 +448,9 @@ function grantTools(c: ToolCall, f: PolicyFacts): string[] | null {
  * null — перехвату нечего сказать.
  */
 export function preGate(call: ToolCall, f: PolicyFacts, sub: boolean): { decision: "ask" | "deny"; reason: string } | null {
-  const c = fromHome(call);
+  const paid = paidCommand(call);
+  if (paid) return { decision: "deny", reason: paid };
+  const c = plainPaths(call);
   const card = (what: string) =>
     sub
       ? { decision: "deny" as const, reason: `Внутри субагента это действие закрыто (${what}). Верни его исполнителю в отчёте: он выполнит его сам, после клика владельца.` }
@@ -373,7 +468,10 @@ export function preGate(call: ToolCall, f: PolicyFacts, sub: boolean): { decisio
   // по делу бывают имена ключей и адреса), субагенту закрыто — счёт сообщений и пункт «Жду» ведутся на запуск
   if (ownProblem(c.name, f)) return sub ? { decision: "deny", reason: "О проблеме среды сообщает сам исполнитель. Верни её исполнителю в отчёте субагента." } : null;
   // Будильник будит исполнителя, а не субагента: субагенту закрыт
+  if (c.name === "mcp__owner__job" && f.ownerJob) return sub ? { decision: "deny", reason: "Итог передаёт основной исполнитель." } : null;
   if (ownWake(c.name, f)) return sub ? { decision: "deny", reason: "Будильник для себя ставит сам исполнитель. Верни ему в отчёте субагента, чего ждать." } : null;
+  // Файлы владельцу показывает исполнитель: карточка встаёт к его ответу и отчёту, а субагент их не пишет
+  if (ownFiles(c.name, f)) return sub ? { decision: "deny", reason: "Файлы владельцу показывает сам исполнитель. Верни ему в отчёте субагента полные пути." } : null;
   // Консультация старшей модели (решение владельца 06.12): в пределах потолка на запуск и ниже порога её лимита — без
   // карточки; иначе отказ со словами, и работа идёт дальше на рабочей модели. Зов из субагента — отказ: консультацию
   // просит сам исполнитель, иначе счёт ушёл бы мимо него.
@@ -383,6 +481,8 @@ export function preGate(call: ToolCall, f: PolicyFacts, sub: boolean): { decisio
     if (no) return { decision: "deny", reason: no };
   }
   if (f.kind !== "worker") return null;
+  const lost = lostCall(c.name, c.input, f);
+  if (lost) return { decision: "deny", reason: lost };
   // Предохранитель удаления — раньше правил: нераскрытая цель, путь сквозь ссылку и слишком большая папка — отказ на любом уровне
   const fuse = deletionFuse(c);
   if (fuse && "deny" in fuse) return { decision: "deny", reason: fuse.deny };
@@ -396,7 +496,7 @@ export function preGate(call: ToolCall, f: PolicyFacts, sub: boolean): { decisio
     return card(why);
   }
   // Предохранитель ссылок (на любом уровне): удаление, в цели которого есть ссылка на папку или которое удаляет саму
-  // ссылку, идёт на решение ядра — ссылки снимаются перед ним (Run.decideTool), даже когда режим пропустил бы его сам
+  // ссылку, идёт на решение ядра — ссылки снимаются перед ним (RunCards.decideTool), даже когда режим пропустил бы его сам
   if (fuse) return { decision: "ask", reason: "Ядро Jarvis снимет ссылки на папки перед этим удалением" };
   return null;
 }
@@ -429,18 +529,24 @@ export const TRUSTED_LABEL = "доверено владельцем";
 export const RUN_GRANT_LABEL = "разрешено на запуск";
 
 /**
- * Путь файлового инструмента от «~» — полным: программа может раскрыть его сама, а правила путей сочли бы «~/.claude»
- * папкой внутри проекта и пропустили бы поиск по ней.
+ * Путь файлового инструмента обычной записью. От «~» — полным: программа может раскрыть его сама, а правила путей сочли бы
+ * «~/.claude» папкой внутри проекта и пропустили бы поиск по ней. Сетевой путь к своему диску — буквой диска (ownDisk).
  */
-function fromHome(c: ToolCall): ToolCall {
+function plainPaths(c: ToolCall): ToolCall {
   if (!FILE_TOOLS.has(c.name)) return c;
-  const tilde = ["file_path", "notebook_path", "path"].filter((k) => typeof c.input[k] === "string" && /^~(?=[\\/]|$)/.test(c.input[k] as string));
-  return tilde.length ? { ...c, input: { ...c.input, ...Object.fromEntries(tilde.map((k) => [k, path.join(paths.home, (c.input[k] as string).slice(1))])) } } : c;
+  const plain = (p: string) => (/^~(?=[\\/]|$)/.test(p) ? path.join(paths.home, p.slice(1)) : ownDisk(p));
+  const other = ["file_path", "notebook_path", "path"].flatMap((k) => {
+    const v = c.input[k];
+    return typeof v === "string" && plain(v) !== v ? [[k, plain(v)] as const] : [];
+  });
+  return other.length ? { ...c, input: { ...c.input, ...Object.fromEntries(other) } } : c;
 }
 
 /** Решение по вызову, который дошёл до ядра запросом разрешения. */
 export function decide(call: ToolCall, f: PolicyFacts): Verdict {
-  const c = fromHome(call);
+  const paid = paidCommand(call);
+  if (paid) return deny(paid);
+  const c = plainPaths(call);
   const { name, input } = c;
   // Ход-отчёт: программа без своего слоя одобрения (Antigravity) присылает сюда каждый вызов — отказ, как в перехвате
   if (f.wrapUp) return deny(WRAP_DENY);
@@ -459,7 +565,8 @@ export function decide(call: ToolCall, f: PolicyFacts): Verdict {
   // Лист опроса исполнителя ход не держит и ничего не делает, кроме листа в ленте: карточки на него нет ни в каком режиме.
   // Сообщение о проблеме среды — тоже: заметка ведущему и пункт «Жду», в проекте ничего не меняется
   // Будильник для себя — запись ядра и сообщение ядра этому же исполнителю: в проекте ничего не меняется
-  if (ownSheet(name, f) || ownProblem(name, f) || ownWake(name, f)) return allow(input);
+  // Показ файлов — карточка в ленте этого запуска
+  if ((name === "mcp__owner__job" && f.kind === "worker" && f.ownerJob) || ownSheet(name, f) || ownProblem(name, f) || ownWake(name, f) || ownFiles(name, f)) return allow(input);
   if (name === "AskUserQuestion") return { do: "ask", questions: Array.isArray(input.questions) ? input.questions : [] };
   // Планировщик, которого Джарвис запустил сам (dispatch_worker, роль «план»): его план читает Джарвис, клик владельца
   // тут ничего не решает. План виден в ленте, а запуск остаётся в режиме plan — отказ на выход из него и есть граница:
@@ -486,6 +593,8 @@ export function decide(call: ToolCall, f: PolicyFacts): Verdict {
   // Джарвис: точечная правка файла вне agent/ — через карточку подтверждения с диффом прямо в чате. Код самого Jarvis
   // и настройки Claude Code — своими правилами: на Турбо они отказ, а не «можно»
   if (f.kind === "jarvis") return card(fileRule(name, input) ?? CARD_RULE.jarvisEdit);
+  const lost = lostCall(name, input, f);
+  if (lost) return deny(lost);
   // Предохранитель удаления — раньше правил и карточки (вызов программы без перехвата приходит сюда сразу): отказ со словами
   const fuse = deletionFuse(c);
   if (fuse && "deny" in fuse) return deny(fuse.deny);
@@ -517,6 +626,8 @@ export function decide(call: ToolCall, f: PolicyFacts): Verdict {
     const offer = tools ? { grant: tools.map((tool) => ({ rule: DEPLOY_RULE, tool })) } : routine && f.runGrants ? { grant: [{ rule: routine.rule, tool: routine.tool }], grantWhat: routine.what } : {};
     return { do: "card", title: `${permissionTitle(name, input)} · ${why}`, detail: permissionDetail(name, input), rule: why, ...offer, ...(hint ? { hint } : {}) };
   }
+  // Чтение и списки на claude.ai — без карточки в любом режиме; изменения уже ушли по правилу публикации выше
+  if (cloudCall(name, input)?.change === false) return allow(input);
   // Программа без своего слоя одобрения: место её классификатора занимает ядро. Раньше файла плана: у её ролей без
   // правок запись не проходит нигде, в том числе в ~/.claude/plans (план у неё — итоговый текст хода).
   if (f.engine && !f.engine.classifier) {
@@ -526,7 +637,7 @@ export function decide(call: ToolCall, f: PolicyFacts): Verdict {
   // Файл плана в ~/.claude/plans пишет сам режим plan: это заметка вне проекта, а не правка кода.
   if (planFile(name, input)) return allow(input);
   // Список файлов папки данных Jarvis (Glob) — без карточки на любом уровне: имена, а не содержимое
-  if (name === "Glob" && vaultFileTarget(input) && !vaultKeyTarget(input)) return allow(input);
+  if (name === "Glob" && vaultFileTarget(input) && !vaultKeyTarget(name, input)) return allow(input);
   if (autoOn(f)) {
     const command = (name === "Bash" || name === "PowerShell") && typeof input.command === "string" ? input.command : null;
     // Безопасная команда (белый список в commands.ts, каждая часть составной) идёт без клика и пишется в журнал.
@@ -637,7 +748,9 @@ function readOnlyVerdict(c: ToolCall, f: PolicyFacts): Verdict | null {
   const { name, input } = c;
   if (READ_TOOLS.has(name)) return freeRead(name, input, f) ? allow(input) : readOutside(c, f);
   if ((name === "Bash" || name === "PowerShell") && typeof input.command === "string") {
-    const v = classifyCommand(input.command, f.cwd, name === "PowerShell" ? "powershell" : "bash", { readOnly: true, reads: skillReads(f) });
+    const v = name === "PowerShell" && typeof input.readCwd === "string"
+      ? projectCommand(input.command, f.cwd, input.readCwd)
+      : classifyCommand(input.command, f.cwd, name === "PowerShell" ? "powershell" : "bash", { readOnly: true, reads: skillReads(f) });
     if (!v.safe) return deny(`${READ_ONLY_DENY} Эта команда отклонена: ${v.reason}.`);
     return autoOn(f) ? allow(input, { command: input.command, label: `${READ_ONLY_LABEL} · ${v.reason}` }) : null;
   }
@@ -699,6 +812,9 @@ function permissionTitle(name: string, input: Record<string, unknown>): string {
   if (name === "WebFetch") return "Открыть страницу";
   if (name === "WebSearch") return "Поиск в интернете";
   if (name === "Agent" || name === "Task") return "Запустить субагента";
+  if (name === "Workflow") return "Запустить Workflow: сценарий, где работают несколько агентов";
+  const cloud = cloudCall(name, input);
+  if (cloud) return cloud.title;
   return `Инструмент ${n}`;
 }
 
@@ -706,6 +822,7 @@ function permissionDetail(name: string, input: Record<string, unknown>): string 
   if (typeof input.command === "string") return input.command.slice(0, 2000);
   if (name === "Edit" && typeof input.old_string === "string") return `${input.file_path}\n— ${String(input.old_string).slice(0, 400)}\n+ ${String(input.new_string ?? "").slice(0, 400)}`;
   if (name === "Write") return `${input.file_path}\n${String(input.content ?? "").slice(0, 600)}`;
+  if (name === "Workflow" && typeof input.script === "string") return input.script.slice(0, 4000);
   // Вопрос ядру от самого движка (настройки программы в папке проекта): что это и содержимое, которое владелец должен увидеть
   if (typeof input.what === "string" && typeof input.content === "string") return `${input.what}\n\n${input.content.slice(0, 4000)}`;
   return JSON.stringify(input, null, 1).slice(0, 1500);
@@ -730,8 +847,9 @@ export function isSecretPath(p: string): boolean {
 /** Встроенные файловые инструменты: у них проверяется только путь, содержимое правки — нет. */
 const FILE_TOOLS = new Set(["Read", "Edit", "Write", "MultiEdit", "NotebookEdit", "Grep", "Glob"]);
 const READ_TOOLS = new Set(["Read", "Glob", "Grep"]);
-const TEXT_TOOLS = new Set(["ExitPlanMode", "AskUserQuestion", "TodoWrite", "WebSearch"]);
-const PLANS_DIR = path.join(paths.claudeDir, "plans");
+// Инструменты плана (TaskCreate и TaskUpdate — нынешний TodoWrite) ничего не выполняют: в них только текст пунктов
+const TEXT_TOOLS = new Set(["ExitPlanMode", "AskUserQuestion", "TodoWrite", "TaskCreate", "TaskUpdate", "WebSearch"]);
+export const PLANS_DIR = path.join(paths.claudeDir, "plans");
 
 /** Запись файла плана: markdown в ~/.claude/plans. */
 function planFile(tool: string, input: Record<string, unknown>): boolean {
@@ -819,13 +937,13 @@ export function ownerGateReason(tool: string, input: Record<string, unknown>, de
     if (i !== -1) {
       const use = dataUse(input.command, shell);
       if (use === "list") reasons.splice(i, 1);
-      else if (use === "read") reasons[i] = CARD_RULE.dataRead;
+      else if (use === "read" && !readsWhole(input.command)) reasons[i] = CARD_RULE.dataRead;
     }
     return reasons.join(", ") || null;
   }
   if (FILE_TOOLS.has(tool)) {
     const target = ["file_path", "notebook_path", "path"].map((k) => input[k]).find((v): v is string => typeof v === "string" && v !== "");
-    if (vaultKeyTarget(input)) return VAULT_RULE;
+    if (vaultKeyTarget(tool, input)) return VAULT_RULE;
     if (target && isTokenPath(target)) return TOKEN_RULE;
     if (target && isJarvisMcp(target)) return MCP_KEYS_RULE;
     if (vaultFileTarget(input)) return tool === "Glob" ? null : READ_TOOLS.has(tool) ? CARD_RULE.dataRead : DATA_RULE;
@@ -841,7 +959,8 @@ export function ownerGateReason(tool: string, input: Record<string, unknown>, de
     const why = coreOnly(s);
     if (why) return why;
   }
-  return null;
+  // Публикация страницы, облачный агент, отправка в проект claude.ai — то же правило, что у деплоя командой
+  return cloudCall(tool, input)?.change ? DEPLOY_RULE : null;
 }
 
 /** Список программ, которые только перечисляют файлы, а не читают их содержимое. */
@@ -858,6 +977,14 @@ export function dataUse(command: string, shell: Shell): "list" | "read" | "other
   return v.reason.split(", ").every((l) => LIST_LABELS.has(l.split(" ")[0]!.toLowerCase())) ? "list" : "read";
 }
 
+/** Чтение всей папки данных разом (`grep -r … Jarvis`, `cat Jarvis/*`) захватило бы хранилище и вход издалека. */
+function readsWhole(command: string): boolean {
+  // «"$LOCALAPPDATA"/Jarvis/r*» и «"$LOCALAPPDATA/Jarvis/r*"» для оболочки — один путь
+  const text = expandEnvDirs(command.replace(/["']/g, ""));
+  const after = [...text.matchAll(new RegExp(DATA_PATH, "gi"))].map((m) => /^[\\/]*([^\\/\s"'`;|&)]*)/.exec(text.slice(m.index + m[0].length))![1]!);
+  return after.some((s) => /[*?[{$]/.test(s) || (!s && /\s-(?:\w*[rR]\w*|-recursive)(?![\w-])|(?:^|[\s;&|(])rg(?:\.exe)?\s|[*?]/.test(text)));
+}
+
 const isJarvisMcp = (p: string) => normPath(path.resolve(p)) === normPath(JARVIS_MCP);
 
 /** Токен подписки и учётка Claude Code: ~/.claude/.credentials.json, ~/.claude.json. */
@@ -866,14 +993,33 @@ export function isTokenPath(p: string): boolean {
   return base === ".credentials.json" || base === ".claude.json";
 }
 
-/** Файловый вызов целит в само хранилище ключей или его копии (не во всю папку данных). */
-function vaultKeyTarget(input: Record<string, unknown>): boolean {
+/** Папка входа издалека: ключи связи и сертификата, секрет кодов, журнал входов. */
+const REMOTE_DIR = path.join(paths.data, "remote");
+
+/** Файловый вызов целит в само хранилище ключей, его копии или папку входа издалека (не во всю папку данных). */
+function vaultKeyTarget(tool: string, input: Record<string, unknown>): boolean {
   for (const k of ["file_path", "notebook_path", "path"]) {
     const v = input[k];
-    if (typeof v === "string" && /^(?:vault[\w.-]*\.json(?:\.tmp)?|jarvis-keys-.*\.json)$/i.test(path.basename(v))) return true;
+    if (typeof v !== "string" || !v) continue;
+    if (isVaultName(v)) return true;
+    // Поиск по содержимому от папки данных или выше неё прочёл бы и то и другое; назван один файл — не прочтёт
+    const whole = tool === "Grep" && !/^[\w.-]+$/.test(String(input.glob ?? ""));
+    // Сетевой путь судится по тексту: placeKey пошёл бы за ним в сеть и держал бы ядро, пока узел не ответит
+    if (netData(v)) {
+      if (whole || REMOTE_NAME.test(v)) return true;
+      continue;
+    }
+    const key = placeKey(v);
+    if (isVaultName(key) || insideDir(path.resolve(v), REMOTE_DIR) || insideDir(key, placeKey(REMOTE_DIR)) || (whole && insideDir(placeKey(REMOTE_DIR), key))) return true;
   }
-  return ["pattern", "glob"].some((k) => typeof input[k] === "string" && /vault[^/\\]*\.json|jarvis-keys-/i.test(input[k] as string));
+  return ["pattern", "glob"].some((k) => {
+    const v = input[k];
+    return typeof v === "string" && (/vault[^/\\]*\.json|jarvis-keys-/i.test(v) || (DATA_PATH.test(v) && REMOTE_NAME.test(v)));
+  });
 }
+const REMOTE_NAME = /[\\/]remote(?![\w-])/i;
+/** Папка данных сетевым путём, который к букве диска не привести (общая папка Users, том по номеру): узнаётся по тексту. */
+const netData = (p: string) => /^[\\/]{2}/.test(ownDisk(p)) && DATA_PATH.test(p);
 
 /**
  * Своё правило у правки файла, которое строже обычной правки: код Jarvis (у ведущего), настройки Claude Code, папка
@@ -890,11 +1036,12 @@ function fileRule(name: string, input: Record<string, unknown>): string | null {
   return null;
 }
 
+/** Имя файла хранилища ключей, где бы он ни лежал. */
+export const isVaultName = (p: string): boolean => /^(?:vault[\w.-]*\.json(?:\.tmp)?|jarvis-keys-.*\.json)$/i.test(path.basename(p));
 /** Хранилище ключей, его резервные копии и вся папка данных Jarvis (журналы запусков, настройки). */
 export function isVaultPath(p: string): boolean {
   if (!p) return false;
-  const base = path.basename(p).toLowerCase();
-  if (/^vault[\w.-]*\.json(\.tmp)?$/.test(base) || /^jarvis-keys-.*\.json$/.test(base)) return true;
+  if (isVaultName(p) || netData(p)) return true;
   return insideDir(path.resolve(p), paths.data) || insideDir(placeKey(p), placeKey(paths.data));
 }
 

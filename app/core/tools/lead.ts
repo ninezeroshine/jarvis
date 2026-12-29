@@ -17,10 +17,12 @@ import { ROLES, ROLE_DEFS } from "../roles.ts";
 import { canEdit, roleLabel, specCopy, stopWords, type Run } from "../runner.ts";
 import type { SuggestedAction } from "../run-types.ts";
 import { EFFORTS, type Effort } from "../effort.ts";
+import { RUN_SWITCHES } from "../engines/modes.ts";
 import { AUTONOMY_MODES, AUTO_CHAIN_MAX, PROJECT_STATUSES, type ProjectStatus } from "../schedule.ts";
 import { SPEC, normalizeQuestions } from "../survey.ts";
 import * as tasks from "../tasks.ts";
 import { grantTicket } from "../vault.ts";
+import { showFiles } from "./files.ts";
 import { memoryTool } from "./memory.ts";
 import { defineTool, done, no, type JarvisTool, type LeadCtx, type Shape } from "./types.ts";
 import { SURVEY_HOW, SURVEY_QUESTION, SURVEY_SHAPE } from "./worker.ts";
@@ -55,7 +57,9 @@ const dispatchWorker = defineTool({
     task: z.string().min(10).describe("бриф: цель и что считается готовым; что уже найдено (файлы, строки, причина) и что исключено — без этого исполнитель тратит десятки шагов на повтор твоей разведки"),
     title: z.string().max(80).optional(),
     model: z.string().max(60).optional().describe("модель исполнителя; обычно не называй: без параметра ядро берёт модель роли из настроек владельца (live_state, поле roles), а у порога лимита — легче. Называешь — ссылкой на уровень, а не именем: ссылка переживает новую версию модели. Ссылки основной программы — в live_state, поле modelTiers (ref), остальных включённых владельцем — в поле workerModels"),
-    effort: z.enum(EFFORTS).optional().describe("уровень мышления под задачу; без параметра — уровень из настроек владельца. Выше уровень — глубже и дороже по лимиту"),
+    effort: z.enum([...EFFORTS, "ultra", "persistent"]).optional().describe("уровень мышления под задачу; без параметра — уровень из настроек владельца. Выше уровень — глубже и дороже по лимиту; ultra и persistent (долгая работа) — всегда карточка владельцу"),
+    speed: z.literal("fast").optional().describe("ускорение ответа на первый ход; всегда карточка владельцу"),
+    modes: z.array(z.enum(RUN_SWITCHES)).max(RUN_SWITCHES.length).optional().describe("ultracode — исполнитель (role work) раздаёт крупную работу агентам; быстро тратит лимит, поэтому всегда карточка владельцу"),
     mode: z.enum(["plan", "default", "acceptEdits", "auto"]).optional(),
     why: z.string().optional(),
     writeFiles: z.array(z.string().min(1).max(512)).max(64).optional().describe("Если файлы правок известны, укажи пути от корня проекта. При параллельной работе ядро поставит пересекающиеся правки в очередь."),
@@ -124,10 +128,10 @@ const listWorkers = defineTool({
 const messageWorker = defineTool({
   name: "message_worker",
   description: "Отправить уточнение, поправку или продолжение задачи существующему агенту-исполнителю (по runId без #/r/). Занятому исполнителю сообщение дописывается к идущему ходу: он увидит его после текущего шага. Не обходит карточки разрешений.",
-  shape: { runId: z.string().min(4).max(40), text: z.string().min(3) },
+  shape: { runId: z.string().min(4).max(40), speed: z.literal("fast").optional().describe("ускорение ответа на один новый ход, каждый раз через карточку владельца"), text: z.string().min(3) },
   scope: "lead",
   morning: true,
-  run: async ({ runId, text: msg }, ctx) => {
+  run: async ({ runId, speed, text: msg }, ctx) => {
     const { lead, morning, host } = ctx;
     const cleanId = cleanRunId(runId);
     const w = findRun(ctx, cleanId);
@@ -151,7 +155,7 @@ const messageWorker = defineTool({
       return no("Достигнут лимит автоматической цепочки без реплики владельца: продолжение исполнителя ждёт его ответа. Коротко скажи, что предлагаешь; кнопку «Продолжить» ядро покажет владельцу само.");
     // Состояние — до отправки: по нему ответ говорит Джарвису правду, когда исполнитель увидит сообщение.
     const was = { status: w.status, busy: w.isActive, doing: w.doing, paused: w.retryPending, resuming: w.resumePending, wrapping: w.wrapPending, wait: w.pendingSummary(), bg: w.bgWaiting };
-    host.sendWorker(w, msg, [], [], undefined, "lead");
+    host.sendWorker(w, msg, [], [], undefined, "lead", msg, speed ? { speed } : undefined);
     // Поправка идущему ходу глубину его цепочки не уменьшает: ход мог начаться глубже, чем нынешний ход Джарвиса.
     lead.touch(w.id, was.busy);
     if (was.resuming) return done(`Исполнитель #/r/${w.id} стоял на паузе перед автопродолжением после лимита ходов: пауза снята, вместо продолжения от ядра новый ход начало твоё сообщение. Его итог придёт тебе автоматически.`);
@@ -374,7 +378,8 @@ const proposeSession = defineTool({
     task: z.string().min(10),
     title: z.string().max(80).optional(),
     model: z.string().max(60).optional().describe("модель запуска: ссылка на уровень из live_state (modelTiers, workerModels) или имя; без параметра — модель роли из настроек владельца"),
-    effort: z.enum(EFFORTS).optional().describe("уровень мышления под задачу; без параметра — уровень из настроек владельца"),
+    effort: z.enum([...EFFORTS, "ultra"]).optional().describe("уровень мышления под задачу; без параметра — уровень из настроек владельца"),
+    speed: z.literal("fast").optional().describe("ускорение ответа на первый ход. Как и Ultra, требует карточки владельца"),
     mode: z.enum(["plan", "default", "acceptEdits", "auto"]).optional(),
     why: z.string(),
     attachments: z.array(z.string()).max(10).optional().describe("id вложений владельца, которые исполнитель должен увидеть"),
@@ -406,6 +411,10 @@ const proposeSession = defineTool({
       host.checked([...(a.attachments ?? []), ...(a.files ?? [])], run);
       if (a.browser) host.browserFor(role);
       effort = host.roles.effort(role, offer.model, a.effort);
+      if (a.speed) {
+        const why = host.catalog.turnRefusal(offer.model, { speed: a.speed }, role);
+        if (why) return no(why);
+      }
     } catch (e) {
       return no(`Карточку не положил: ${(e as Error).message}`);
     }
@@ -420,6 +429,7 @@ const proposeSession = defineTool({
       task: a.task,
       title: a.title ?? a.task.slice(0, 60),
       model: offer.card,
+      ...(a.speed ? { speed: a.speed } : {}),
       own: true,
       ...(effort ? { effort } : {}),
       mode: a.mode ?? "plan",
@@ -822,6 +832,7 @@ const LEAD_TOOLS = [
   draft,
   tell,
   show,
+  showFiles,
   selfConfig,
   manageProjects,
   proposeSelfUpgrade,

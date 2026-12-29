@@ -10,7 +10,7 @@ import { coreOnly, DEPLOY_RULE, ownerReasons } from "../commands.ts";
 import { CARD_RULE, GUARD_RULE, inspectPolicy, UNRESOLVED_DELETE } from "../policy.ts";
 import { paths } from "../paths.ts";
 import path from "node:path";
-import { endTurn, type FakeSession, fakeSettings, init, jarvisTools, multiSdk, ok, reply, say, snap, tick } from "./kit.ts";
+import { emptyServices, endTurn, type FakeSession, fakeSettings, init, jarvisTools, multiSdk, ok, reply, say, snap, tick } from "./kit.ts";
 
 export async function commandsGrants() {
   // ---------- Границы доверия: жёсткий список у исполнителей, повышение автономности, новые сайты ----------
@@ -22,10 +22,7 @@ export async function commandsGrants() {
     const c = new Control({
       emit: () => undefined,
       projects: () => projs,
-      liveState: () => ({}),
-      searchSessions: () => "",
-      buildPages: async () => "",
-      onRateLimit: () => undefined,
+      ...emptyServices,
       settings: () => cur,
       allowDomain: (host) => void (cur = { ...cur, webDomains: [...cur.webDomains, host] }),
       query: q,
@@ -100,12 +97,15 @@ export async function commandsGrants() {
     });
     c.decide(w.id, readCard.id, { kind: "permission", allow: false });
     await readAsk;
-    const prevPort = process.env.JARVIS_PORT;
-    process.env.JARVIS_PORT = "4780";
-    const env = cleanEnv();
-    if (prevPort === undefined) delete process.env.JARVIS_PORT;
-    else process.env.JARVIS_PORT = prevPort;
-    ok("окружение исполнителя без JARVIS_*: порт ядра в переменной до него не доходит", () => assert.ok(!Object.keys(env).some((k) => k.startsWith("JARVIS_"))));
+    ok("окружение исполнителя скрывает порт ядра и ключи входа", () => {
+      const prev = process.env;
+      try {
+        process.env = { JARVIS_PORT: "4780", ANTHROPIC_API_KEY: "fake", ANTHROPIC_AUTH_TOKEN: "fake", PATH: "bin" };
+        const env = cleanEnv();
+        assert.equal(env.PATH, "bin");
+        assert.deepEqual(Object.keys(env).filter(k => /^(JARVIS_|ANTHROPIC_)/.test(k)), []);
+      } finally { process.env = prev; }
+    });
     const relative = await ws.options.canUseTool("Bash", { command: "rm -rf dist" }, opts());
     const rm = ws.options.canUseTool("Bash", { command: 'rm -rf "C:/jarvis-check-nowhere/dist"' }, opts());
     await tick();
@@ -292,7 +292,7 @@ export async function commandsGrants() {
       { id: "doc:jarvis", name: "Jarvis", path: paths.code, kind: "documents", status: "pinned" },
     ] as any[];
     const deps = (query: any) =>
-      ({ emit: () => undefined, projects: () => projs, liveState: () => ({}), searchSessions: () => "", buildPages: async () => "", onRateLimit: () => undefined, settings: () => fakeSettings({ webDomains: [] }), allowDomain: () => undefined, query, persist: false, reportGapMs: 0 }) as any;
+      ({ emit: () => undefined, projects: () => projs, ...emptyServices, settings: () => fakeSettings({ webDomains: [] }), allowDomain: () => undefined, query, persist: false, reportGapMs: 0 }) as any;
     const { sessions, q } = multiSdk();
     const c = new Control(deps(q));
     const opts = () => ({ signal: new AbortController().signal });
@@ -466,9 +466,20 @@ export async function commandsGrants() {
       assert.deepEqual([againCard.state, againCard.runGrant, againCard.hint], ["open", ["netlify"], undefined]);
     });
 
-    // Отзыв на странице запуска
-    forRun(w.id, againCard.id);
+    c.decide(w.id, againCard.id, { kind: "permission", allow: true });
     await again;
+    const another = bash(ws, "netlify deploy --prod");
+    await tick();
+    const anotherCard = lastCard(w);
+    ok("после разового разрешения второй деплой в том же ходу снова требует клика", () => {
+      assert.deepEqual(w.view().grants, []);
+      assert.notEqual(anotherCard.id, againCard.id);
+      assert.equal(anotherCard.state, "open");
+    });
+
+    // Отзыв на странице запуска
+    forRun(w.id, anotherCard.id);
+    await another;
     const beforeRevoke = w.view().grants;
     c.revokeGrant(w.id, "netlify");
     const revoked = bash(ws, "netlify deploy --prod");

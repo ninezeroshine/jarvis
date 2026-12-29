@@ -25,16 +25,18 @@ export const pageMark = (text: string) => createHash("sha256").update(text).dige
  * INCLUDE_DEPTH, файл вне папки памяти и секреты не вставляются). Нет файла — пустая строка.
  * ponytail: вставкой считается только строка целиком из «@путь» — так пишет agent/CLAUDE.md; @ посреди текста Claude Code
  * тоже раскрывает, понадобится — разбор по словам вне блоков кода.
+ * used — каждый взятый файл и тот, что его вставил: этим «Что знает разговор» показывает набор ведущего.
  */
-export function leadRules(agentDir: string): string {
+export function leadRules(agentDir: string, used?: (file: string, via: string | null) => void): string {
   const root = path.resolve(agentDir);
-  const expand = (file: string, depth: number, seen: Set<string>): string => {
+  const expand = (file: string, depth: number, seen: Set<string>, via: string | null = null): string => {
     let text: string;
     try {
       text = fs.readFileSync(file, "utf8");
     } catch {
       return "";
     }
+    used?.(file, via);
     return text
       .split(/\r?\n/)
       .map((line) => {
@@ -42,7 +44,7 @@ export function leadRules(agentDir: string): string {
         if (!m || depth >= INCLUDE_DEPTH) return line;
         const inc = path.resolve(path.dirname(file), m[1]!);
         if (seen.has(inc) || !insideDir(inc, root) || isSecretPath(inc) || !fs.existsSync(inc)) return line;
-        return expand(inc, depth + 1, new Set([...seen, inc])).trimEnd();
+        return expand(inc, depth + 1, new Set([...seen, inc]), file).trimEnd();
       })
       .join("\n");
   };
@@ -75,7 +77,7 @@ function pageOf(agentDir: string, raw: string): { file: string; rel: string } | 
 }
 
 /** Страницы, которые собирает ядро, а не ведущий: их правила памяти руками не правят. */
-const kernelPage = (rel: string) => /^INDEX\.md$/i.test(rel) || /^archive\//i.test(rel);
+export const kernelPage = (rel: string) => /^INDEX\.md$/i.test(rel) || /^archive\//i.test(rel);
 
 const read = (file: string): string | null => {
   try {

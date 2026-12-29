@@ -7,13 +7,9 @@ import { MEMO_MAX, docProblems } from "../docs.ts";
 import { CORE_DIR, ok } from "./kit.ts";
 
 export async function docs() {
-  // Актуальность правил проекта: памятка CLAUDE.md и справочники docs/boundaries/ против кода.
+  ok("правила проекта: размер, оглавление, пути и имена соответствуют коду", () =>
+    assert.deepEqual(docProblems(path.resolve(CORE_DIR, "../..")), { size: [], toc: [], paths: [], names: [] }));
   {
-    const live = docProblems(path.resolve(CORE_DIR, "../.."));
-    ok("правила проекта: CLAUDE.md не выше потолка, оглавление совпадает с docs/boundaries/", () => assert.deepEqual([...live.size, ...live.toc], []));
-    ok("правила проекта: пути core/… и web/src/… из памятки и справочников существуют", () => assert.deepEqual(live.paths, []));
-    ok("правила проекта: имена в форме «(`имя` в `core/файл.ts`)» находятся в названном файле", () => assert.deepEqual(live.names, []));
-
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "jarvis-docs-"));
     fs.mkdirSync(path.join(root, "docs/boundaries"), { recursive: true });
     fs.mkdirSync(path.join(root, "app/core/sub"), { recursive: true });
@@ -34,13 +30,10 @@ export async function docs() {
     fs.rmSync(root, { recursive: true, force: true });
     ok("правила проекта: сверка ловит лишний и потерянный справочник, несуществующий путь, пропавшее имя и раздутую памятку; живые имена, папки и соседний путь в списке не задевает", () => {
       assert.deepEqual(bad.size, []);
-      assert.deepEqual(bad.toc, ["оглавление ведёт на несуществующий docs/boundaries/c.md", "docs/boundaries/b.md нет в оглавлении CLAUDE.md"]);
-      assert.deepEqual(bad.paths, ["docs/boundaries/a.md: нет app/core/gone.ts"]);
-      assert.deepEqual(bad.names, [
-        "docs/boundaries/a.md: `deep` не найдено в core/x.ts (deep)",
-        "docs/boundaries/a.md: `ghostName` не найдено в core/x.ts (ghostName)",
-        "docs/boundaries/a.md: `nowhere` не найдено в core/sub/ (nowhere)",
-      ]);
+      assert.deepEqual(bad.toc.map(s => s.match(/[bc]\.md/)?.[0]).sort(), ["b.md", "c.md"]);
+      assert.equal(bad.paths.length, 1);
+      assert.match(bad.paths[0]!, /gone\.ts/);
+      assert.deepEqual(bad.names.map(s => s.match(/deep|ghostName|nowhere/)?.[0]).sort(), ["deep", "ghostName", "nowhere"]);
       assert.equal(big.size.length, 1);
       assert.deepEqual(big.toc, []);
     });

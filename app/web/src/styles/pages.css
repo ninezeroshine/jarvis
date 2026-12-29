@@ -99,6 +99,44 @@
 }
 
 /* ---------- Список сессий ---------- */
+.sessions-program, .session-fold, .session-pin, .session-line {
+  display: flex;
+  align-items: center;
+}
+.sessions-program {
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 12px;
+  font-size: var(--t-12);
+}
+.session-group + .session-group {
+  border-top: 1px solid var(--edge);
+  margin-top: 10px;
+}
+.session-fold {
+  width: 100%;
+  gap: 8px;
+  padding: 14px 0;
+  color: var(--fg-2);
+  font-weight: 600;
+}
+.session-fold[aria-expanded="true"] svg { transform: rotate(90deg); }
+.session-fold .num { font-weight: 400; }
+.session-pin {
+  flex: none;
+  width: 32px;
+  height: 32px;
+  justify-content: center;
+  border-radius: 9px;
+  color: var(--fg-3);
+}
+.session-pin[aria-pressed="true"] { color: var(--lime); }
+@media (hover: hover) and (pointer: fine) {
+  .session-pin:hover { background: var(--bg-3); color: var(--fg-1); }
+  .session-fold:hover { color: var(--fg-1); }
+}
+.session-line .srow { min-width: 0; flex: 1; }
 .srows {
   list-style: none;
   margin: -6px -10px;
@@ -110,7 +148,7 @@
 }
 .srow {
   display: grid;
-  grid-template-columns: 8px minmax(0, 1fr) 80px 56px 92px;
+  grid-template-columns: 8px minmax(0, 1fr) 132px 56px 92px;
   align-items: center;
   gap: 14px;
   padding: 10px;
@@ -139,6 +177,10 @@
   text-align: right;
   white-space: nowrap;
 }
+.srow-model {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .srows.compact .srow {
   grid-template-columns: 8px minmax(0, 1fr) 56px 84px;
 }
@@ -147,7 +189,7 @@
 }
 @media (max-width: 760px) {
   .srow {
-    grid-template-columns: 8px minmax(0, 1fr) 70px;
+    grid-template-columns: 8px minmax(0, 1fr) 78px;
   }
   .srow-model,
   .srow .cbar {
@@ -353,6 +395,49 @@
 .tr-reply {
   padding: 2px 4px;
 }
+.tr-who-menu {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 24px;
+}
+.tr-reply:hover .more-btn,
+.tr-reply:focus-within .more-btn {
+  opacity: 1;
+}
+
+/* ---------- Продолжение сессии из истории (views/ResumeSession.tsx) ---------- */
+.resume-why {
+  max-width: 340px;
+  font-size: var(--t-13);
+  line-height: 1.5;
+}
+.resume-facts {
+  display: grid;
+  gap: 6px;
+  list-style: none;
+  margin: 0;
+  padding: 12px 14px;
+  border-radius: 14px;
+  background: var(--bg-2);
+  font-size: var(--t-13);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.run-origin {
+  display: grid;
+  gap: 8px;
+  padding-bottom: 14px;
+  margin-bottom: 14px;
+  border-bottom: 1px solid var(--edge);
+  font-size: var(--t-13);
+  overflow-wrap: anywhere;
+}
+.run-origin a {
+  color: var(--fg-1);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
 .tr-compact {
   display: flex;
   align-items: center;
@@ -390,11 +475,11 @@
   min-width: 0;
   transition: background-color var(--hover-out) var(--ease);
 }
-button.tr-step:not(:disabled):hover {
+button.tr-step:not([aria-disabled="true"]):hover {
   background: var(--bg-2);
   transition-duration: var(--hover-in);
 }
-.tr-step:disabled {
+.tr-step[aria-disabled="true"] {
   cursor: default;
 }
 .tr-step svg {
@@ -466,7 +551,7 @@ button.tr-step:not(:disabled):hover {
   margin-top: 0.3em;
 }
 .prose li::marker {
-  color: var(--fg-4);
+  color: var(--fg-3);
 }
 .prose code {
   font-family: var(--mono);
@@ -481,6 +566,10 @@ button.tr-step:not(:disabled):hover {
   border-radius: 12px;
   padding: 12px 14px;
   overflow-x: auto;
+}
+.prose .md-asis {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 .prose pre code {
   background: none;
@@ -497,35 +586,52 @@ button.tr-step:not(:disabled):hover {
 .prose .md-ref {
   color: var(--fg-1);
 }
+/* Ссылка внутри панели — капсула; длинная переносится внутри себя */
 .prose a.md-int {
-  display: inline-flex;
-  align-items: center;
+  display: inline-block;
+  max-width: 100%;
   padding: 0 7px;
-  border-radius: var(--r-pill);
+  border-radius: 10px;
   background: var(--bg-3);
   color: var(--fg-1);
   text-decoration: none;
   font-size: 0.86em;
   line-height: 1.6;
-  white-space: nowrap;
   transition: background-color var(--hover-out) var(--ease);
+}
+.prose a.md-int code {
+  padding: 0;
+  background: none;
 }
 .prose a.md-int:hover {
   background: var(--bg-4);
+}
+/* Таблица с длинным текстом листается вбок внутри себя: сжатая до экрана, она давала строки в шесть этажей */
+.prose .md-table {
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
 }
 .prose table {
   border-collapse: collapse;
   width: 100%;
   font-size: var(--t-13);
-  display: block;
-  overflow-x: auto;
+}
+.prose .is-wide table {
+  width: max-content;
+  min-width: 100%;
 }
 .prose th,
 .prose td {
+  max-width: min(320px, 62vw);
   text-align: left;
+  vertical-align: top;
   padding: 7px 10px;
   border-bottom: 1px solid var(--edge);
   color: var(--fg-2);
+  overflow-wrap: break-word;
+}
+.prose :is(th, td):first-child {
+  padding-left: 0;
 }
 .prose th {
   color: var(--fg-1);
@@ -700,15 +806,15 @@ button.tr-step:not(:disabled):hover {
   list-style: none;
   margin: 0;
   padding: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
+  display: grid;
+  grid-template-columns: minmax(120px, 1fr) minmax(0, 1.4fr) auto auto;
+  gap: 4px 12px;
 }
 .kgrant {
   display: grid;
-  grid-template-columns: minmax(120px, 1fr) minmax(0, 1.4fr) auto auto;
+  grid-column: 1 / -1;
+  grid-template-columns: subgrid;
   align-items: center;
-  gap: 12px;
   padding: 8px 12px;
   border-radius: var(--r-inner);
   background: var(--bg-2);
@@ -718,6 +824,7 @@ button.tr-step:not(:disabled):hover {
   font-weight: 500;
   min-width: 0;
 }
+.kgrant > .chip,
 .kgrant-end {
   justify-self: end;
 }
@@ -791,7 +898,7 @@ button.tr-step:not(:disabled):hover {
   box-shadow: inset 0 0 0 1px rgba(203, 242, 107, 0.3);
 }
 .kinput::placeholder {
-  color: var(--fg-4);
+  color: var(--fg-3);
 }
 .kpanel {
   display: flex;
@@ -867,7 +974,11 @@ button.tr-step:not(:disabled):hover {
   margin-top: 12px;
 }
 @media (max-width: 720px) {
+  .kgrants {
+    grid-template-columns: minmax(0, 1fr);
+  }
   .kgrant {
+    gap: 4px 12px;
     grid-template-columns: 1fr auto;
   }
   .kcard-meta {

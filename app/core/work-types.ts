@@ -20,6 +20,8 @@ export interface WorkResult {
   evidence: Evidence[];
   revision: string;
   accepted?: number;
+  /** Последняя перекрёстная проверка именно этого результата. */
+  reviewId?: string;
 }
 
 export interface Tokens {

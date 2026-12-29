@@ -1,5 +1,12 @@
 node_modules/
+node_modules.next/
+app/.install*/
+node_modules.prev/
+node_modules.failed-*/
+node_modules.pending
 dist/
+# панель, которая ждёт перезапуска ядра, и прежняя (core/panel-build.ts)
+app/web/dist-*/
 *.log
 *.lnk
 .env

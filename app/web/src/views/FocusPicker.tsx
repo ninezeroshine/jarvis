@@ -5,6 +5,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { ProjectStatus } from "../lib/types.ts";
 import { setProjectStatuses, setUi, useUi } from "../lib/control.ts";
 import { popOpen } from "../lib/layers.ts";
+import { touch } from "../lib/phone.ts";
 import { announce, useStore } from "../lib/store.ts";
 import { ago, plural } from "../lib/format.ts";
 import { ease, useNow } from "../ui/primitives.tsx";
@@ -30,7 +31,7 @@ export function FocusPicker() {
     for (const p of docs) init[p.id] = p.status;
     setDraft(init);
     setQ("");
-    requestAnimationFrame(() => searchRef.current?.focus());
+    if (!touch()) requestAnimationFrame(() => searchRef.current?.focus());
     const onKey = (e: KeyboardEvent) => e.key === "Escape" && !popOpen() && setUi({ focusPicker: false });
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);

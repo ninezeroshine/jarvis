@@ -14,6 +14,8 @@ const NAMES = new RegExp(
       "\\.credentials.*", "\\.claude\\.json.*", "credentials(\\.(json|ya?ml|toml|ini|txt|csv|xml|db))?", "client_secret.*\\.json",
       "service[-_]?account.*\\.json", ".*firebase-adminsdk.*\\.json", "secrets?\\.(json|ya?ml|toml|env|txt)",
       "vault(\\..+)?\\.json(\\.tmp)?", "jarvis-keys-.*\\.json",
+      // Пароли, выгруженные из браузера («Chrome Passwords.csv», второй раз — «… (1).csv») или записанные владельцем
+      ".*passwords( \\(\\d+\\))?\\.csv", "пароли( \\(\\d+\\))?\\..*",
     ].join("|") +
     ")$",
 );
@@ -38,6 +40,7 @@ export const SECRET_EXCLUDE = [
   "**/credentials.{json,yaml,yml,toml,ini,txt,csv,xml,db}", "**/client_secret*.json",
   "**/service{-,_}account*.json", "**/serviceaccount*.json", "**/*firebase-adminsdk*.json",
   "**/{secret,secrets}.{json,yaml,yml,toml,env,txt}", "**/vault.json*", "**/vault.*.json*", "**/jarvis-keys-*.json",
+  "**/*{passwords,Passwords}.csv", "**/*{passwords,Passwords}?(*).csv", "**/{пароли,Пароли}.*", "**/{пароли,Пароли}?(*).*",
 ].map((g) => `!${g}`).join(" ");
 
 /** Больше стольких вариантов фигурные скобки не раскрываются: такой шаблон считается целящим в секреты. */

@@ -3,8 +3,8 @@ import { AnimatePresence, motion } from "motion/react";
 import { ArrowUpRight, Check, ChevronDown, Plus } from "lucide-react";
 import { useMemo, useState } from "react";
 import type { Live, MachineView, ProjectSummary, RunView, Snapshot, TaskLine } from "../lib/types.ts";
-import { SENIOR, activityGrid, desktopLink, leadName, leadOf, liveGroups, sessionWindow, worstWindow } from "../lib/derive.ts";
-import { showLead, useLeads } from "../lib/leads.ts";
+import { activityGrid, decisionText, desktopLink, leadName, leadOf, liveGroups, questionText, sessionWindow, waitsOwner, worstWindow } from "../lib/derive.ts";
+import { useLeads } from "../lib/leads.ts";
 import { addTask, completeTask, sendFromField } from "../lib/control.ts";
 import { ease } from "../ui/primitives.tsx";
 import { ago, dayMonth, hhmm, num, plural, whenShort } from "../lib/format.ts";
@@ -15,6 +15,7 @@ import { Reveal, SwapText, useNow } from "../ui/primitives.tsx";
 import { SnapshotWait } from "../ui/SnapshotWait.tsx";
 import { SubscriptionFuel, useSubscriptions } from "../ui/SubscriptionFuel.tsx";
 import { MenuButton, menuProps } from "../ui/ContextMenu.tsx";
+import { DecisionRow, QuestionRow } from "../ui/Decisions.tsx";
 import { PauseHeavyButton } from "../ui/PauseHeavy.tsx";
 
 const PULSE_WINDOW = 20 * 60e3;
@@ -38,7 +39,7 @@ export function Bridge() {
           <SubscriptionFuel limits={snap.limits} now={now} />
         </Reveal>
         <Reveal i={3} className="span-4">
-          <TurnCard waiting={groups.waiting} decisions={groups.decisions} resting={groups.resting.length} snap={snap} now={now} />
+          <TurnCard questions={groups.questions} finished={groups.finished} decisions={groups.decisions} resting={groups.resting.length} snap={snap} now={now} />
         </Reveal>
         <Reveal i={4} className="span-4">
           <TasksCard tasks={snap.tasks} projects={snap.projects} />
@@ -61,7 +62,8 @@ export function Bridge() {
 
 /** worst — окно лимита ближе всех к краю среди включённых подписок, то же, что в карточке «Лимиты подписок». */
 function Headline({ groups, worst }: { groups: ReturnType<typeof liveGroups>; worst: ReturnType<typeof worstWindow> }) {
-  const w = groups.working.length, q = groups.waiting.length + groups.decisions.length;
+  const w = groups.working, q = groups.waiting;
+  const toCard = () => document.getElementById("turn")?.scrollIntoView({ block: "center", behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
   return (
     <h1 className="headline">
       {w ? (
@@ -73,11 +75,11 @@ function Headline({ groups, worst }: { groups: ReturnType<typeof liveGroups>; wo
       )}
       <span className="headline-sep">·</span>
       {q ? (
-        <>
-          <span className="amber num">{q}</span> {plural(q, ["ждёт", "ждут", "ждут"])} твоего ответа
-        </>
+        <button type="button" className="headline-link" onClick={toCard}>
+          <span className="amber num">{q}</span> {plural(q, ["ждёт", "ждут", "ждут"])} твоего решения
+        </button>
       ) : (
-        <span className="muted">никто не ждёт ответа</span>
+        <span className="muted">никто не ждёт решения</span>
       )}
       {worst && (
         <>
@@ -93,13 +95,21 @@ function Headline({ groups, worst }: { groups: ReturnType<typeof liveGroups>; wo
 // ---------- Дорожки пульса ----------
 
 function PulseCard({ live, projects, rhythm, now }: { live: Live[]; projects: ProjectSummary[]; rhythm: Snapshot["rhythm"]; now: number }) {
-  const lanes = live.filter((l) => l.state === "working" || l.pulses.some((p) => now - p.t < PULSE_WINDOW));
+  const lanes = live.filter((l) => l.state !== "turn" || l.pulses.some((p) => now - p.t < PULSE_WINDOW));
   const pname = (id: string) => projects.find((p) => p.id === id)?.name ?? "—";
   const runs = useStore((s) => s.snap?.runs);
   const leads = useLeads();
   // У SDK-сессий в реестре служебное имя — показываем название запуска из панели.
+  const runOf = (l: Live) => (l.runId ? runs?.find((x) => x.id === l.runId) : undefined);
+  // Ход, который стоит на карточке или опросе, для реестра сессий «завершён» или «работает»: правду о нём знает запуск
+  const laneState = (l: Live) => {
+    const r = runOf(l);
+    if (r && waitsOwner(r)) return { dot: "dot-amber", text: `ждёт: ${decisionText(r)}` };
+    if (l.state === "waiting") return { dot: "dot-amber", text: questionText(l) };
+    return l.state === "working" ? { dot: "dot-lime is-live", text: l.doing ?? "думает…" } : { dot: "", text: `ход завершён ${ago(l.lastAt ?? l.since, now)}` };
+  };
   const laneName = (l: Live) => {
-    const r = l.runId ? runs?.find((x) => x.id === l.runId) : undefined;
+    const r = runOf(l);
     return r ? (r.kind === "jarvis" ? `${leadName(leadOf(r), leads)} · панель` : r.title) : (l.name ?? l.title ?? "Сессия");
   };
   const last = [...live].sort((a, b) => (b.lastAt ?? 0) - (a.lastAt ?? 0))[0];
@@ -141,8 +151,8 @@ function PulseCard({ live, projects, rhythm, now }: { live: Live[]; projects: Pr
                 <span className="lane-project faint clip">{pname(l.project)}</span>
                 <span className="lane-name clip">{laneName(l)}</span>
                 <span className="lane-doing">
-                  <span className={`dot ${l.state === "working" ? "dot-lime is-live" : "dot-amber"}`} />
-                  <SwapText className="muted" text={l.state === "working" ? (l.doing ?? "думает…") : `ход завершён ${ago(l.lastAt ?? l.since, now)}`} />
+                  <span className={`dot ${laneState(l).dot}`} />
+                  <SwapText className="muted" text={laneState(l).text} />
                 </span>
               </div>
               <div className="lane-track">
@@ -200,47 +210,40 @@ function Rhythm({ rhythm, now }: { rhythm: Snapshot["rhythm"]; now: number }) {
 
 // ---------- Твой ход ----------
 
-function TurnCard({ waiting, decisions, resting, snap, now }: { waiting: Live[]; decisions: RunView[]; resting: number; snap: Snapshot; now: number }) {
+function TurnCard({ questions, finished, decisions, resting, snap, now }: { questions: Live[]; finished: Live[]; decisions: RunView[]; resting: number; snap: Snapshot; now: number }) {
   const pname = (id: string | null) => (id ? snap.projects.find((p) => p.id === id)?.name : null) ?? "—";
-  const total = waiting.length + decisions.length;
-  // Карточка в разговоре ведущего подписана его именем и открывает его разговор
-  const lname = (r: RunView) => leadName(leadOf(r), snap.leads ?? []);
-  // Решения видны все, ждущие сессии — пока в карточке есть место; остаток раскрывается по нажатию
+  const n = decisions.length + questions.length;
+  // Решения видны все, законченные сессии — пока в карточке есть место; остаток раскрывается по нажатию
   const [all, setAll] = useState(false);
-  const room = Math.max(0, 6 - decisions.length);
-  const hidden = Math.max(0, waiting.length - room);
+  const room = Math.max(2, 6 - n);
+  const hidden = Math.max(0, finished.length - room);
   return (
-    <section className="card turn-card">
+    <section className="card turn-card" id="turn">
       <div className="card-head">
         <div className="card-title">
-          <span className="dot dot-amber" />
+          <span className={`dot ${n ? "dot-amber" : ""}`} />
           Твой ход
         </div>
-        <span className="card-meta">{total ? `${total} ждут тебя` : ""}</span>
+        <span className="card-meta">{n ? `${n} ${plural(n, ["ждёт", "ждут", "ждут"])} решения` : ""}</span>
       </div>
-      {total === 0 ? (
-        <div className="empty">
-          <b>Никто не ждёт</b>
-          Все свежие сессии в работе или закрыты.
+      {n === 0 && (
+        <div className={`empty ${finished.length ? "is-tight" : ""}`}>
+          <b>Никто не ждёт решения</b>
+          {finished.length ? "Ниже — сессии, которые закончили ход." : "Все свежие сессии в работе или закрыты."}
         </div>
-      ) : (
-        <ul className="turn-list">
+      )}
+      {n > 0 && (
+        <ul className="jside-list">
+          {questions.map((session) => <QuestionRow key={session.sessionId} session={session} />)}
           {decisions.map((r) => (
-            <li key={r.id} className="menu-host" {...menuProps("run", r)}>
-              <a href={r.kind === "jarvis" ? undefined : href.run(r.id)} onClick={r.kind === "jarvis" ? () => showLead(leadOf(r), false) : undefined} className="turn-row is-decision">
-                <span className="turn-main">
-                  <span className="clip">{r.kind === "jarvis" ? `${lname(r)} спрашивает` : r.title}</span>
-                  <span className="amber clip">
-                    {r.pending > 0 ? `нужно решение${r.pending > 1 ? ` · ${r.pending}` : ""}` : `ждёт ответов на опрос «${r.survey?.title ?? ""}»`} · {r.kind === "jarvis" ? (leadOf(r) === SENIOR ? "разговор" : "помощник") : pname(r.projectId)}
-                    {r.kind === "worker" && leadOf(r) !== SENIOR ? ` · ${lname(r)}` : ""}
-                  </span>
-                </span>
-                <ArrowUpRight size={15} className="faint" />
-              </a>
-              <MenuButton kind="run" subject={r} label={r.kind === "jarvis" ? lname(r) : r.title} />
-            </li>
+            <DecisionRow key={r.id} r={r} />
           ))}
-          {(all ? waiting : waiting.slice(0, room)).map((l) => (
+        </ul>
+      )}
+      {finished.length > 0 && <div className="turn-sub faint">Закончили ход · {finished.length}</div>}
+      {finished.length > 0 && (
+        <ul className="turn-list">
+          {(all ? finished : finished.slice(0, room)).map((l) => (
             <li key={l.sessionId} className="turn-item">
               <a href={l.runId ? href.run(l.runId) : href.session(l.sessionId)} className="turn-row">
                 <span className="turn-main">
@@ -249,7 +252,7 @@ function TurnCard({ waiting, decisions, resting, snap, now }: { waiting: Live[];
                     {pname(l.project)} · {ago(l.lastAt ?? l.since, now)}
                   </span>
                 </span>
-                <ContextBar tokens={l.context} window={sessionWindow(l.sessionId, snap)} />
+                <ContextBar tokens={l.context} window={l.program ? l.window ?? null : sessionWindow(l.sessionId, snap)} />
               </a>
               {l.hostSessionId && (
                 <a className="turn-open" href={desktopLink(l.hostSessionId)} data-tip="Открыть эту сессию в десктопе Claude и ответить">
@@ -262,7 +265,7 @@ function TurnCard({ waiting, decisions, resting, snap, now }: { waiting: Live[];
       )}
       {hidden > 0 && (
         <button type="button" className="turn-more faint" onClick={() => setAll(!all)} aria-expanded={all}>
-          {all ? "Свернуть" : `Ещё ${hidden} ${plural(hidden, ["ждёт", "ждут", "ждут"])} тебя`}
+          {all ? "Свернуть" : `Ещё ${hidden} ${plural(hidden, ["закончила", "закончили", "закончили"])} ход`}
           <ChevronDown size={13} style={all ? { transform: "rotate(180deg)" } : undefined} />
         </button>
       )}

@@ -13,6 +13,8 @@ import { CATALOG, families, familyTier, freshest, programModels, type Family } f
 import { lastWords, PROGRAM, programEnv, programReady, service, troubleOf, type ProgramDeps } from "../../antigravity/program.ts";
 import { onUsage, usageAnswer, type UsageGroup } from "../../antigravity/usage.ts";
 import { writeAtomic } from "../../files.ts";
+import type { Capture } from "../../capabilities.ts";
+import { deepMode, levelModes } from "../modes.ts";
 import { SignInError, signInText } from "../signin.ts";
 import type { Engine, EngineLimit, EngineStatus } from "../types.ts";
 import { askAntigravity } from "./ask.ts";
@@ -65,6 +67,7 @@ function savedFamilies(file: string | undefined): Family[] | null {
 }
 
 export function antigravity(d: AntigravityDeps = {}): Engine {
+  let capture: Capture | undefined;
   /** at — когда программа отдала список; 0 — он с диска, и программу ещё предстоит спросить. */
   const saved = savedFamilies(d.modelsFile);
   let cache: { at: number; list: Family[] } | null = saved && { at: 0, list: saved };
@@ -135,12 +138,13 @@ export function antigravity(d: AntigravityDeps = {}): Engine {
   };
   const open: Engine["query"] = (p) =>
     openSession(p, {
-      d, dir: dir(), home: d.home?.() ?? (programEnv(d).USERPROFILE || os.homedir()), tmp: d.tmp?.() ?? os.tmpdir(), families: () => cache?.list ?? [], approved,
+      d, capture, dir: dir(), home: d.home?.() ?? (programEnv(d).USERPROFILE || os.homedir()), tmp: d.tmp?.() ?? os.tmpdir(), families: () => cache?.list ?? [], approved,
       signedIn: (yes) => (signedIn = yes), onWindow: (model, tokens) => void windows.set(model, tokens), cancelWaitMs: d.cancelWaitMs,
     });
 
   const engine: Engine = {
     id: "antigravity",
+    watchCapabilities: fn => void (capture = fn),
     title: "Antigravity CLI",
     about:
       "Исполнители на моделях Gemini через программу agy, на подписке Google. Работают в живой папке проекта с теми же карточками, что исполнители Claude. " +
@@ -149,7 +153,7 @@ export function antigravity(d: AntigravityDeps = {}): Engine {
       "Может вести вкладку Джарвиса или помощника: инструменты Jarvis приходят к нему через мост ядра, правила ведущего — системной припиской, память он меняет инструментом memory.",
     // Своего режима плана с утверждением у программы нет (её режим plan — приставка к запросу, а не запрет): роли только
     // на чтение держит политика ядра — каждый вызов программы приходит в ядро хуком force_ask
-    traits: { classifier: false, browser: false, subagents: false, transcript: false, plan: false, readOnly: true, lead: true, worker: true, ownerMcp: false, skills: "index", projectRules: false },
+    traits: { classifier: false, browser: false, subagents: false, transcript: false, plan: false, readOnly: true, lead: true, worker: true, ownerMcp: false, skills: "index", projectRules: false, live: ["supportedCommands", "mcpServerStatus"] },
     // Google советует начинать с high на рабочих моделях Gemini, xhigh — когда high не хватило. Консультанта нет: субагентов у программы ядро не ведёт
     advice: {
       lead: { effort: "high", why: "много инструментов и поручений в одном разговоре" },
@@ -198,6 +202,11 @@ export function antigravity(d: AntigravityDeps = {}): Engine {
     /** Пока список программы не пришёл, ядро про уровни не знает: допустим любой, негодный программа отклонит сама при старте. */
     efforts(model) {
       return cache ? (cache.list.find((f) => f.id === model)?.levels ?? []) : [...CATALOG.levels];
+    },
+    modes(model) {
+      if (!cache) return null;
+      const levels = cache.list.find((f) => f.id === model)?.levels ?? [];
+      return [...levelModes(levels), deepMode(levels)];
     },
     async available() {
       const ready = programReady(d);

@@ -14,7 +14,7 @@ export async function askAntigravity(o: EngineAsk, open: (p: { prompt: AsyncIter
   }
   const session = open({
     prompt: once(),
-    options: { cwd: o.cwd, model: o.model, maxTurns: 1, permissionMode: "default", systemPrompt: { type: "preset", preset: "claude_code", append: o.system }, ...(o.effort ? { effort: o.effort } : {}) },
+    options: { cwd: o.cwd, model: o.model, maxTurns: 1, permissionMode: "default", systemPrompt: { type: "preset", preset: "claude_code", append: o.system }, ...(o.effort ? { effort: o.effort as Options["effort"] } : {}) },
   });
   const stop = () => session.close();
   o.signal.addEventListener("abort", stop, { once: true });

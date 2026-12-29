@@ -149,6 +149,9 @@ export async function scanFolders(): Promise<FolderScan> {
   return { dirs: [...dirs.values()], roots, single };
 }
 
+/** Папки проектов, как их назвал владелец, и сам Jarvis: здесь панель показывает файлы (core/viewer.ts). */
+export const projectPlaces = (): string[] => [...live.roots, ...live.dirs, paths.code];
+
 /** Названные папки, которых сейчас нет на месте: перенесли, отключили диск. */
 export const missingPlaces = (): string[] => [...live.roots, ...live.dirs].filter((d) => !fs.existsSync(d));
 
@@ -252,7 +255,7 @@ export const OPEN_ID = /^doc:[^\\/:*?"<>|\u0000-\u001f]{1,120}$/u;
  * граница аргумента, % ^ & | < > — подстановки и операторы командного процессора (его здесь нет, но путь с ними
  * слишком похож на попытку). Такая папка не открывается: путь можно скопировать.
  */
-const ARG_BAD = /[",;%^&|<>\u0000-\u001f]/;
+export const ARG_BAD = /[",;%^&|<>\u0000-\u001f]/;
 
 export interface FolderProject {
   id: string;
@@ -262,20 +265,29 @@ export interface FolderProject {
 }
 
 /** Запуск программы: в ядре — настоящий, в проверках — подменённый. Ошибка запуска — исключение. */
-export type Launch = (file: string, args: string[]) => Promise<void>;
+export type Launch = (file: string, args: string[], verbatim?: boolean) => Promise<void>;
 
 export const explorerExe = () => path.join(process.env.SystemRoot || "C:\\Windows", "explorer.exe");
 
-/** Настоящий запуск: без командного процессора, один аргумент, процесс отпущен. Код выхода Проводника не смотрим: он 1 и при успехе. */
-export const launchDetached: Launch = (file, args) =>
+/** Настоящий запуск: без командного процессора, процесс отпущен; verbatim — кавычки в аргументах уже стоят. Код выхода Проводника не смотрим: он 1 и при успехе. */
+export const launchDetached: Launch = (file, args, verbatim = false) =>
   new Promise((resolve, reject) => {
-    const child = spawn(file, args, { shell: false, detached: true, stdio: "ignore", windowsHide: false });
+    const child = spawn(file, args, { shell: false, detached: true, stdio: "ignore", windowsHide: false, windowsVerbatimArguments: verbatim });
     child.once("error", reject);
     child.once("spawn", () => {
       child.unref();
       resolve();
     });
   });
+
+/** Показать в Проводнике: папку — открыть, файл — выделить (/select), а не запустить. Знаки ARG_BAD в пути отсеивает вызывающий. */
+export async function showInExplorer(target: string, what: "folder" | "file", launch: Launch = launchDetached): Promise<void> {
+  try {
+    await (what === "file" ? launch(explorerExe(), [`/select,"${target}"`], true) : launch(explorerExe(), [target]));
+  } catch (e) {
+    throw fail(`Проводник не запустился: ${(e as { code?: string }).code ?? "ошибка запуска"}`, 500);
+  }
+}
 
 /**
  * Папка проекта для Проводника по id из запроса. Путь из запроса не берётся никогда: только проект из списка ядра
@@ -295,10 +307,6 @@ export function folderToOpen(projects: FolderProject[], id: unknown): { dir: str
 /** «Открыть в Проводнике»: проверка, затем explorer.exe с папкой одним аргументом. */
 export async function openProjectFolder(projects: FolderProject[], id: unknown, launch: Launch = launchDetached): Promise<{ dir: string; name: string }> {
   const f = folderToOpen(projects, id);
-  try {
-    await launch(explorerExe(), [f.dir]);
-  } catch (e) {
-    throw fail(`Проводник не запустился: ${(e as { code?: string }).code ?? "ошибка запуска"}`, 500);
-  }
+  await showInExplorer(f.dir, "folder", launch);
   return f;
 }

@@ -1,28 +1,35 @@
+import { SessionTools } from "../ui/SessionTools.tsx";
 // Разговор ведущего на любой странице: строка внизу и боковая панель с лентой. Пишут тому ведущему (Джарвису или помощнику),
-// чья вкладка была открыта последней; в панели вкладки переключают ведущего, не уходя со страницы.
+// чей разговор был открыт последним; в панели имя в шапке — меню, оно меняет ведущего, не уходя со страницы.
 import { AnimatePresence, motion } from "motion/react";
-import { ArrowUp, Bot, Brain, CornerDownLeft, Cpu, Hourglass, ListChecks, MessageSquarePlus, Play, RotateCcw, Search, SlidersHorizontal, Sparkles, Sun, X } from "lucide-react";
+import { ArrowUp, Bot, CornerDownLeft, Cpu, Hourglass, ListChecks, MessageSquarePlus, Play, RotateCcw, Search, SlidersHorizontal, Sparkles, Sun, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { LeadView } from "../lib/types.ts";
 import { heavyTalk } from "../lib/derive.ts";
 import { useLeadPick } from "../lib/rolestart.ts";
 import { ensureThread, interruptRun, loadThread, openNewSession, setUi, statusLabel, updateSettings, useModels, useThread, useUi } from "../lib/control.ts";
 import { SENIOR, askLead, askShown, handoffLead, leadDot, leadDraft, leadStateText, markSeen, newLeadThread, setActiveLead, useActiveLead, useLead, useLeadName, useLeadRun } from "../lib/leads.ts";
+import { readDraft, writeDraft } from "../lib/draft.ts";
 import { overDrawer } from "../lib/layers.ts";
+import { atDesk, touch } from "../lib/phone.ts";
 import { useRoute } from "../lib/router.ts";
 import { useStore } from "../lib/store.ts";
 import { tok } from "../lib/format.ts";
 import { passTo } from "../lib/attachments.ts";
+import { PastCard, onlyPast } from "../ui/ReturnTalk.tsx";
 import { RunThread } from "../ui/RunThread.tsx";
 import { Composer, type ComposerHandle, type ComposerMessage } from "../ui/Composer.tsx";
 import { SavedReviewRow } from "../ui/SavedReviewRow.tsx";
 import { HandoffChip } from "../ui/HandoffChip.tsx";
 import { AlarmChip } from "../ui/AlarmChip.tsx";
+import { TurnChips } from "../ui/TurnChips.tsx";
+import { sendTurn, useLeadTurn, type Turn } from "../lib/turn.ts";
 import { JarvisPrefs } from "../ui/JarvisPrefs.tsx";
-import { AUTONOMY_MENU, changeLeadFallbacks, useEffortMenu, useModelMenu } from "../ui/settings/jarvis.tsx";
+import { AUTONOMY_MENU, LeadModes, changeLeadFallbacks, useModelMenu } from "../ui/settings/jarvis.tsx";
 import { FallbackMenu, fallbacksLabel } from "../ui/Fallbacks.tsx";
 import { useJarvisSettings } from "../ui/settings/registry.tsx";
-import { CloseLead, LeadRoute, LeadTabs, useScrollMemory } from "../ui/LeadTabs.tsx";
+import { LeadSwitch } from "../ui/LeadList.tsx";
+import { CloseLead, LeadRoute, useScrollMemory } from "../ui/LeadTools.tsx";
 import { LoadError, SelectMenu, SwapText, ease, springIsland } from "../ui/primitives.tsx";
 import { SnapshotWait } from "../ui/SnapshotWait.tsx";
 import { useReplyTarget } from "../ui/ContextMenu.tsx";
@@ -97,7 +104,15 @@ export function JarvisDock() {
   const run = useLeadRun(lead);
   const coreDown = useStore((s) => !s.snap && !!s.error);
   const ctx = usePageContext();
-  const [text, setText] = useState("");
+  // Черновик строки — у каждого ведущего свой, как у полей разговора: переход на страницу без строки его не стирает
+  const draftKey = `dock:${lead}`;
+  const [draft, setDraft] = useState(() => ({ key: draftKey, text: readDraft(draftKey).text }));
+  if (draft.key !== draftKey) setDraft({ key: draftKey, text: readDraft(draftKey).text });
+  const text = draft.text;
+  const setText = (next: string) => {
+    writeDraft(draftKey, next);
+    setDraft({ key: draftKey, text: next });
+  };
   const [focused, setFocused] = useState(false);
   const [useCtx, setUseCtx] = useState(true);
   const [sel, setSel] = useState(0);
@@ -182,9 +197,9 @@ export function JarvisDock() {
                       : run?.survey
                         ? `${name} ждёт твоих ответов на опрос — открой разговор`
                         : senior
-                          ? "Спроси Джарвиса или дай команду…  /  Ctrl J"
+                          ? `Спроси Джарвиса или дай команду…${atDesk("  /  Ctrl J")}`
                           : view
-                            ? `Сообщение помощнику ${name}…  /  Ctrl J`
+                            ? `Сообщение помощнику ${name}…${atDesk("  /  Ctrl J")}`
                             : "Загружаю разговор помощника…"
                 }
                 onChange={(e) => {
@@ -225,16 +240,14 @@ export function JarvisDock() {
 }
 
 /** Полоска помощника в боковой панели: его модель и уровень мышления. Общие настройки — у Джарвиса. */
-function HelperBar({ lead }: { lead: LeadView }) {
+function HelperBar({ lead, turn }: { lead: LeadView; turn: Turn }) {
   const menu = useModelMenu(lead.model || "default", undefined, lead);
   const models = useModels();
-  const applied = useLeadRun(lead.id)?.appliedEffort;
-  const effort = useEffortMenu(lead.model || "default", lead.effort, undefined, lead, applied);
   return (
     <div className="jarvis-bar">
       <div className="jbar-row">
         <SelectMenu value={lead.model || "default"} onChange={(v) => void menu.change(v)} options={menu.options} icon={<Cpu size={13} />} ariaLabel={`Модель помощника ${lead.name}`} width={284} footer={menu.footer} />
-        <SelectMenu value={lead.effort} onChange={(v) => void effort.change(v)} options={effort.options} icon={<Brain size={13} />} ariaLabel={`Уровень мышления помощника ${lead.name}`} width={300} />
+        <LeadModes model={lead.model || "default"} effort={lead.effort} lead={lead} turn={turn} />
         {lead.fallbacks && (
           <FallbackMenu
             models={models}
@@ -253,13 +266,11 @@ function HelperBar({ lead }: { lead: LeadView }) {
 }
 
 /** Полоска управления Джарвисом в боковой панели: модель, автономность и раскрывающиеся настройки. */
-function JarvisBar({ expanded }: { expanded: boolean }) {
+function JarvisBar({ expanded, turn }: { expanded: boolean; turn: Turn }) {
   const { settings: s, setLocal } = useJarvisSettings();
   const lead = useLead(SENIOR);
   const pick = useLeadPick(lead, true, s);
   const menu = useModelMenu(pick.model, setLocal);
-  const applied = useLeadRun(SENIOR)?.appliedEffort;
-  const effort = useEffortMenu(pick.model, pick.effort, setLocal, undefined, applied);
   const models = useModels();
 
   if (!s) return null;
@@ -267,7 +278,7 @@ function JarvisBar({ expanded }: { expanded: boolean }) {
     <div className="jarvis-bar">
       <div className="jbar-row">
         <SelectMenu value={pick.model} onChange={(v) => void menu.change(v)} options={menu.options} icon={<Cpu size={13} />} ariaLabel="Модель Джарвиса" width={284} footer={menu.footer} />
-        <SelectMenu value={pick.effort} onChange={(v) => void effort.change(v)} options={effort.options} icon={<Brain size={13} />} ariaLabel="Уровень мышления Джарвиса" width={300} />
+        <LeadModes model={pick.model} effort={pick.effort} turn={turn} onSaved={setLocal} />
         <SelectMenu
           value={s.autonomy}
           onChange={(v) => void updateSettings({ autonomy: v }).then((r) => r && setLocal(r))}
@@ -316,6 +327,7 @@ export function JarvisDrawer({ dock }: { dock: boolean }) {
   const hasSnap = useStore((s) => !!s.snap);
   const coreDown = useStore((s) => !s.snap && !!s.error);
   const heavyCtx = useStore((s) => heavyTalk(run?.ctx, s.snap));
+  const past = onlyPast(thread?.items);
   const loadingThread = !!lead?.runId && (!run || (!thread?.loaded && !thread?.error));
 
   useEffect(() => {
@@ -340,8 +352,10 @@ export function JarvisDrawer({ dock }: { dock: boolean }) {
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [open]);
+  const pick = useLeadPick(lead, senior);
+  const turn = useLeadTurn(leadId,pick.model, pick.effort, () => composer.current?.focus());
   /** Сообщение из поля ввода панели: контекст страницы здесь не добавляется. Отказ ядра — поле вернёт текст и вложения. */
-  const submit = async (m: ComposerMessage) => (await askLead(leadId, m.text, m.attachments)) !== null;
+  const submit = async (m: ComposerMessage) => (await sendTurn(leadId, turn, (t) => askLead(leadId, m.text, m.attachments, t, m.sendId))) !== null;
   useReplyTarget(open ? run?.id : null, {
     put: (t) => composer.current?.append(t),
     // «Объясни проще» с плашки: отказ ядра — текст дописывается в поле, набранное остаётся
@@ -368,7 +382,7 @@ export function JarvisDrawer({ dock }: { dock: boolean }) {
           <header className="drawer-head">
             <span className={leadDot(lead)} />
             <div className="drawer-title">
-              <span>{name}</span>
+              <LeadSwitch current={leadId} name={name} onPick={setActiveLead} />
               <SwapText className="faint" text={coreDown ? "ядро не отвечает" : leadStateText(lead, run, run ? "готов" : "новый разговор", loadingThread || !hasSnap)} />
             </div>
             {run?.ctx ? (
@@ -405,11 +419,9 @@ export function JarvisDrawer({ dock }: { dock: boolean }) {
               <X />
             </button>
           </header>
-          {/* В панели вкладка меняет ведущего, не уходя со страницы */}
-          <LeadTabs current={leadId} onPick={setActiveLead} compact />
-          {senior ? <JarvisBar expanded={prefsOpen} /> : lead && <HelperBar lead={lead} />}
+          {senior ? <JarvisBar expanded={prefsOpen} turn={turn} /> : lead && <HelperBar lead={lead} turn={turn} />}
           <div key={leadId} ref={body} className="drawer-body" data-scroll>
-            {run && thread && thread.items.length > 0 ? (
+            {run && thread && thread.items.length > 0 && !past ? (
               <RunThread runId={run.id} items={thread.items} compact working={working} doing={run.doing} quiet onReuse={(t) => composer.current?.setText(t)} />
             ) : run && thread?.error ? (
               <LoadError title="Разговор не загрузился" error={thread.error} onRetry={() => void loadThread(run.id)} />
@@ -421,6 +433,7 @@ export function JarvisDrawer({ dock }: { dock: boolean }) {
               </SnapshotWait>
             ) : (
               <div className="drawer-empty">
+                {run && past && <PastCard runId={run.id} it={past} />}
                 <div className="drawer-hello">
                   <span className="drawer-orb" />
                   <p>
@@ -449,18 +462,24 @@ export function JarvisDrawer({ dock }: { dock: boolean }) {
             )}
             <SavedReviewRow leadId={leadId} />
             <HandoffChip leadId={leadId} />
+          {run && <SessionTools key={run.id} run={run} section="lead" />}
             <AlarmChip leadId={leadId} />
+            <TurnChips turn={turn} />
             <Composer
               key={leadId}
               ref={composer}
               draftKey={leadDraft(leadId, false)}
+              history={open ? thread?.items : undefined}
+              onReturned={turn.restore}
               maxHeight={180}
               dropZone=".drawer"
               placeholder={working ? "Можно писать — сообщение уйдёт следующим" : senior ? "Сообщение Джарвису…" : lead ? `Сообщение помощнику ${name}…` : "Сообщение помощнику…"}
               hint={
-                <>
-                  <CornerDownLeft size={11} /> отправить · Shift+Enter — новая строка · Ctrl+V — скриншот · Esc — закрыть
-                </>
+                touch() ? undefined : (
+                  <>
+                    <CornerDownLeft size={11} /> отправить · Shift+Enter — новая строка · Ctrl+V — скриншот · Esc — закрыть
+                  </>
+                )
               }
               working={working}
               onStop={() => run && void interruptRun(run.id)}

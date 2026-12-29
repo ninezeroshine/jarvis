@@ -9,9 +9,9 @@ import type { Run } from "../runner.ts";
 
 /**
  * Кому инструмент: lead — любому ведущему (Джарвису и помощнику), senior — только старшему (Джарвису), worker —
- * исполнителю. Старшие инструменты помощнику не выдаются, а прямой вызов мимо списка ядро отклоняет (callTool).
+ * исполнителю, all — каждому. Старшие инструменты помощнику не выдаются, а прямой вызов мимо списка ядро отклоняет (callTool).
  */
-export type ToolScope = "lead" | "senior" | "worker";
+export type ToolScope = "lead" | "senior" | "worker" | "all";
 
 /** Часть результата инструмента в формате MCP: текст или картинка (attachment). */
 export type ToolContent = { type: "text"; text: string } | { type: "image"; data: string; mimeType: string };
@@ -120,7 +120,7 @@ export const SENIOR_ONLY =
  */
 export async function callTool<S extends Shape, C extends ToolCtx>(t: JarvisTool<S, C>, args: z.infer<z.ZodObject<S>>, ctx: C): Promise<ToolResult> {
   if (t.scope === "senior" && !ctx.lead?.senior) return { ok: false, text: SENIOR_ONLY };
-  if (t.scope === "worker" ? ctx.run?.kind === "jarvis" : !ctx.lead) return { ok: false, text: "Этот инструмент — не для твоей роли." };
+  if (t.scope !== "all" && (t.scope === "worker" ? ctx.run?.kind === "jarvis" : !ctx.lead)) return { ok: false, text: "Этот инструмент — не для твоей роли." };
   if (ctx.morning && t.morning !== true) return { ok: false, text: t.morning };
   return t.run(args, ctx);
 }

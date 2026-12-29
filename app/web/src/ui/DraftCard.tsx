@@ -10,6 +10,7 @@ import { rawUrl } from "../lib/attachments.ts";
 import { plural } from "../lib/format.ts";
 import type { DraftFileView, DraftView, RunItem } from "../lib/types.ts";
 import { CardShell, Closed } from "./cards.tsx";
+import { Diff } from "./Diff.tsx";
 import { ease } from "./primitives.tsx";
 
 type Item = Extract<RunItem, { k: "draft" }>;
@@ -17,22 +18,6 @@ type Action = "apply" | "revert" | "decline";
 
 const KIND = { create: "новый", modify: "правка", delete: "удаляется" } as const;
 const filesText = (n: number) => `${n} ${plural(n, ["файл", "файла", "файлов"])}`;
-
-function Diff({ text }: { text: string }) {
-  return (
-    <pre className="draft-diff mono">
-      {text.split("\n").map((line, i) => {
-        const head = line.startsWith("+++") || line.startsWith("---");
-        const tone = head ? "dl-head" : line.startsWith("@@") ? "dl-hunk" : line.startsWith("+") ? "dl-add" : line.startsWith("-") ? "dl-del" : "";
-        return (
-          <span key={i} className={tone}>
-            {line || " "}
-          </span>
-        );
-      })}
-    </pre>
-  );
-}
 
 /** Файлы черновика; дифф читается у ядра при первом раскрытии и дальше хранится, пока карточка на экране. */
 function Files({ id, files }: { id: string; files: DraftFileView[] }) {

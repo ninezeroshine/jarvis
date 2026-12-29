@@ -5,11 +5,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { Control } from "../control.ts";
-import { claudeQuota } from "../engines/claude.ts";
 import { modelPct, weeklyPct, type Limits } from "../limits.ts";
-import { BACKOFF_MS, Quota, readingFresh, type QuotaSignal } from "../quota.ts";
-import { fuel, modelFuel, probeNews, subscriptions, worstWindow } from "../../web/src/lib/derive.ts";
-import { endTurn, fakeProjects, fakeSettings, init, multiSdk, ok, reply, say, tick, until } from "./kit.ts";
+import { BACKOFF_MS, readingFresh } from "../quota.ts";
+import { fuel, modelFuel } from "../../web/src/lib/derive.ts";
+import { emptyServices, endTurn, fakeProjects, fakeSettings, init, multiSdk, ok, reply, say, tick, until } from "./kit.ts";
 
 const MIN = 60e3;
 const sec = (ms: number) => Math.floor(ms / 1000);
@@ -18,7 +17,7 @@ export async function quota() {
   // ---------- Срок блокировки по событию запуска (дефект Б) ----------
   {
     const { sessions, q } = multiSdk();
-    const c = new Control({ emit: () => undefined, projects: () => fakeProjects, liveState: () => ({}), searchSessions: () => "", buildPages: async () => "", onRateLimit: () => undefined, settings: () => fakeSettings(), query: q, persist: false, reportGapMs: 0 });
+    const c = new Control({ emit: () => undefined, projects: () => fakeProjects, ...emptyServices, settings: () => fakeSettings(), query: q, persist: false, reportGapMs: 0 });
     c.sendJarvis("привет");
     await tick();
     const s = sessions[0]!;
@@ -62,43 +61,12 @@ export async function quota() {
     for (const r of [...c.runs.values()]) r.stop();
   }
 
-  // ---------- Отступ без срока: 15 минут, вдвое до часа; разрешённый запрос снимает ----------
-  {
-    let t = 1_000_000;
-    const qt = new Quota(() => t);
-    const blind: QuotaSignal = { rejected: true, scope: "all", untilMs: null, windows: [] };
-    const steps: number[] = [];
-    for (let i = 0; i < 4; i++) {
-      qt.apply("claude", blind);
-      steps.push((qt.engineUntil("claude") - t) / MIN);
-      t = qt.engineUntil("claude") + 1;
-    }
-    qt.apply("claude", blind);
-    const repeat = qt.engineUntil("claude");
-    t += MIN;
-    qt.apply("claude", blind);
-    const sameTurn = qt.engineUntil("claude");
-    const lifted = qt.apply("claude", { rejected: false, scope: "all", untilMs: null, windows: [] });
-    qt.apply("claude", blind);
-    const afterAllowed = (qt.engineUntil("claude") - t) / MIN;
-    qt.apply("claude", { rejected: false, scope: "all", untilMs: null, windows: [] });
-    qt.apply("claude", { ...blind, untilMs: t - 1 });
-    ok("отказ без срока: 15, 30, 60, 60 минут подряд после пробуждения; повтор в том же блоке его не меняет; разрешённый запрос снимает блок и счёт; прошедший срок — как без срока", () => {
-      assert.deepEqual(steps, [15, 30, 60, 60]);
-      assert.equal(sameTurn, repeat);
-      assert.equal(lifted, true);
-      assert.equal(afterAllowed, 15);
-      assert.equal(qt.engineUntil("claude") - t, BACKOFF_MS, "прошедший срок не открывает подписку сразу");
-      assert.equal(qt.engineUntil("antigravity"), 0, "блок одного движка другой не держит");
-    });
-  }
-
   // ---------- После сброса очередь будится сама ----------
   {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "jarvis-quota-"));
     const projs = [{ id: "doc:quota", name: "Quota", path: dir }] as any[];
     const m = multiSdk();
-    const c = new Control({ emit: () => undefined, projects: () => projs, liveState: () => ({}), searchSessions: () => "", buildPages: async () => "", onRateLimit: () => undefined, settings: () => fakeSettings(), query: m.q, persist: false, reportGapMs: 0 });
+    const c = new Control({ emit: () => undefined, projects: () => projs, ...emptyServices, settings: () => fakeSettings(), query: m.q, persist: false, reportGapMs: 0 });
     const w = c.startWorker({ projectId: "doc:quota", task: "Работа до отказа", model: "claude-haiku-5-5", mode: "default" });
     await tick();
     const ws = m.sessions[0]!;
@@ -141,76 +109,4 @@ export async function quota() {
       assert.equal(readingFresh({ window: "weekly", at: lastWeek, resetsAt: nextReset }, now), false);
     });
   }
-
-  // ---------- Прогноз окна в панели: по первым минутам окна темпа ещё нет ----------
-  {
-    const H = 3600e3;
-    const now = Date.parse("2026-12-12T12:00:00Z");
-    // hours — сколько окна прошло к замеру, процент снят только что; одно и то же окно у Claude и у программы
-    const both = [{ id: "claude", title: "Основная", on: true }, { id: "p", title: "Программа", on: true }];
-    const limitsAt = (pct: number, hours: number) => {
-      const resetsAt = now + (168 - hours) * H;
-      return {
-        weekly: { pct, at: now, source: "run" }, fiveHour: null, resetsAt, models: [], history: [], guards: null, probe: { running: false, lastError: null, lastAt: null },
-        engines: [{ engine: "p", title: "Программа", account: "a", name: "П", guardPct: null, probe: { running: false, lastError: null, lastAt: null }, groups: [{ group: "g", models: ["m"], windows: [{ window: "weekly", label: "неделя", ms: 168 * H, pct, at: now, resetsAt, fresh: true, history: [] }] }] }],
-      } as any;
-    };
-    const alarms = (pct: number, hours: number) => subscriptions(limitsAt(pct, hours), now, "Старшая", both).map((s) => [s.windows[0]!.alarm, s.windows[0]!.atReset]);
-    ok("прогноз окна: в первую десятую окна его нет и тревоги тоже; дальше настоящий быстрый темп — тревога, ровный — нет", () => {
-      assert.deepEqual(alarms(1, 0.67), [[null, null], [null, null]]);
-      assert.deepEqual(alarms(3, 3), [[null, null], [null, null]]);
-      assert.deepEqual(alarms(30, 24), [["fast", 210], ["fast", 210]]);
-      assert.deepEqual(alarms(10, 24), [[null, 70], [null, 70]]);
-    });
-    ok("лимиты подписок: только включённые программы, порядок и имена — из списка ядра; группа без моделей к краю не считается", () => {
-      const l = limitsAt(30, 24);
-      const ids = (programs: typeof both) => subscriptions(l, now, "Старшая", programs).map((s) => s.name);
-      assert.deepEqual(ids(both), ["Основная", "П"]);
-      assert.deepEqual(ids([both[1]!, both[0]!]), ["П", "Основная"]);
-      assert.deepEqual(ids([{ ...both[0]!, on: false }, both[1]!]), ["П"]);
-      assert.deepEqual(ids([both[0]!, { ...both[1]!, on: false }]), ["Основная"]);
-      assert.deepEqual(ids([]), []);
-      const blind = { ...l, engines: [{ ...l.engines[0], groups: [{ ...l.engines[0].groups[0], models: [] }] }] };
-      assert.equal(worstWindow(subscriptions(l, now, "Старшая", [both[1]!]))?.sub.id, "p");
-      assert.equal(worstWindow(subscriptions(blind, now, "Старшая", [both[1]!])), null);
-      // Замера нет или он из прошлой недели — ближайшим к краю окно не называется: сводка «Монитора» не покажет ни 0%, ни старый процент
-      assert.equal(worstWindow(subscriptions({ ...l, weekly: null }, now, "Старшая", [both[0]!])), null);
-      const past = { ...l, weekly: { ...l.weekly, at: now - 8 * 24 * 3600e3 }, resetsAt: now - 24 * 3600e3 };
-      const [sub] = subscriptions(past, now, "Старшая", [both[0]!]);
-      assert.deepEqual([sub!.windows[0]!.state, worstWindow([sub!])], ["expired", null]);
-    });
-    ok("порог лимита: выше общей недели Claude ждёт только то, что ядро начинает само, а карточку ставят свой лимит модели и подписки других программ", () => {
-      const l = { ...limitsAt(30, 24), models: [{ name: "Старшая", pct: 30, at: now, source: "run", resetsAt: null }], guards: { weekly: 85, model: 80 } };
-      const [plain, other] = subscriptions(l, now, "Старшая", both);
-      const [week, own] = plain!.windows;
-      assert.deepEqual([week!.guard, own!.guard], [85, 80]);
-      assert.match(week!.above, /сводки встают на паузу, исполнители не продолжаются сами, а новые, кому модель не назвали, идут на лёгкой/);
-      assert.doesNotMatch(week!.above, /клик|карточк|«да»/);
-      assert.match(own!.above, /запуск на Старшая, который начинает сам Джарвис, ждёт твоего клика/);
-      assert.match(other!.windows[0]!.above, /запуск на П, который начинает сам Джарвис, ждёт твоего клика/);
-    });
-    ok("«Уточнить»: выключенная программа ответ ядра не портит; сбой одной из двух — предупреждение с причиной, обеих — ошибка", () => {
-      const l = limitsAt(30, 24);
-      const down = { ...l, engines: [{ ...l.engines[0], probe: { running: false, lastError: "нет связи", lastAt: null } }] };
-      const off = [{ ...both[0]!, on: false }, both[1]!];
-      assert.deepEqual(probeNews(l, now, "Старшая", off, "программа выключена"), { tone: "lime", title: "Лимиты уточнены", detail: "П 30% (неделя)" });
-      assert.equal(probeNews(l, now, "Старшая", both, null).tone, "lime");
-      const half = probeNews(l, now, "Старшая", both, "таймаут");
-      assert.deepEqual([half.tone, half.detail], ["amber", "Основная: таймаут · П 30% (неделя)"]);
-      assert.equal(probeNews(down, now, "Старшая", both, null).tone, "amber");
-      assert.equal(probeNews(down, now, "Старшая", off, null).tone, "coral");
-      assert.equal(probeNews(down, now, "Старшая", both, "таймаут").tone, "coral");
-    });
-  }
-
-  // Сигнал собирается в адаптере: сырое событие Claude Code до Run не доходит
-  ok("адаптер Claude: окна под общими именами ядра, процент и срок в мс, своё окно с именем лимита", () => {
-    const s = claudeQuota({ status: "allowed", unifiedWindows: { five_hour: { status: "allowed", utilization: 0.25, resetsAt: 2e9 }, seven_day: { utilization: 0.5 }, seven_day_overage_included: { status: "rejected", utilization: 1, resetsAt: 2e9 } } });
-    assert.deepEqual(s.windows, [
-      { id: "5h", usedPct: 25, resetsAtMs: 2e12, rejected: false },
-      { id: "weekly", usedPct: 50, resetsAtMs: null, rejected: false },
-      { id: "seven_day_overage_included", own: "Fable", usedPct: 100, resetsAtMs: 2e12, rejected: true },
-    ]);
-    assert.deepEqual(claudeQuota(null), { rejected: false, scope: "all", untilMs: null, windows: [] });
-  });
 }

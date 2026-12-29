@@ -3,6 +3,7 @@
 // утренний обход, автономность, порог защиты лимита, уровень допуска вкладки Джарвиса, лимит автоцепочки, статусы проектов
 // (закреплённые / на паузе / архив), разрешённые сайты, настройки консультантов и браузер владельца у агентов.
 import fs from "node:fs";
+import { ordinaryEffort } from "./effort.ts";
 import path from "node:path";
 import { paths } from "./paths.ts";
 import { DamagedFile, keepBroken, readJson, writeAtomic } from "./files.ts";
@@ -176,6 +177,8 @@ export interface Settings extends FolderSettings {
   autoChainLimit: number;
   /** Явные статусы проектов (id проекта → pinned | paused | archived). Отсутствие ключа означает «active». */
   projectStatus: Record<string, Exclude<ProjectStatus, "active">>;
+  /** Закрепления панели хранят только идентификаторы из индекса истории. */
+  pinnedSessions: string[];
   /** Сайты, страницы которых Джарвис открывает без вопроса. Домен попадает сюда кликом владельца по карточке. */
   webDomains: string[];
   /** Консультанты (core/consult.ts): id → включён ли, уровень мышления, потолок вызовов в день. Только из панели владельца. */
@@ -187,6 +190,7 @@ export interface Settings extends FolderSettings {
    * выключены); пишется только отличие от него. По умолчанию пусто. Только из панели владельца.
    */
   engines: Record<string, EnginePrefs>;
+  engineMinEffort: Record<string, string>;
   /**
    * Уровни моделей движка, которые владелец назначил сам: id движка → уровень → семья модели («sol»), null — у уровня
    * модели нет. Нет записи — назначение из реестра движка (у Codex — решение владельца 12.12: Astra, Sol, Luna).
@@ -236,6 +240,7 @@ export interface Settings extends FolderSettings {
   arsenal: ArsenalPrefs;
   /** Раз в сутки сверять версии программ с вышедшими (core/updates.ts). Только из панели владельца: в self_config этого поля нет. */
   updateCheck: boolean;
+  autoCleanup: boolean;
 }
 
 /**
@@ -284,11 +289,13 @@ export const DEFAULT_SETTINGS: Settings = {
   normal: { ...NORMAL_DEFAULT },
   autoChainLimit: 2,
   projectStatus: {},
+  pinnedSessions: [],
   webDomains: [],
   consultants: {},
   browser: { on: false },
   engines: {},
   engineTiers: {},
+  engineMinEffort: {},
   engineGuards: {},
   autoHandoff: { ...DEFAULT_AUTO_HANDOFF },
   reportWaitMin: 0,
@@ -298,6 +305,7 @@ export const DEFAULT_SETTINGS: Settings = {
   memFloorGb: MEM_FLOOR_DEFAULT,
   arsenal: structuredClone(ARSENAL_DEFAULT),
   updateCheck: true,
+  autoCleanup: true,
 };
 /**
  * С чем ядро работает, пока файл настроек не прочитан: у каждой настройки, которая что-то разрешает без владельца, —
@@ -315,6 +323,7 @@ export const SAFE_SETTINGS: Settings = {
   // Сервер каждому исполнителю — чужая программа и сеть без спроса; какие серверы владелец выключил, из битого файла не узнать
   arsenal: { ...DEFAULT_SETTINGS.arsenal, mcpAlways: [] },
   updateCheck: false,
+  autoCleanup: false,
 };
 const MAX_WEB_DOMAINS = 200;
 
@@ -502,12 +511,14 @@ export function loadSettings(o: { file?: string; migrate?: (model: string) => st
     normal: cleanNormal(raw.normal ?? { autoApprove: raw.autoApprove, ...(raw.trust && typeof raw.trust === "object" ? raw.trust : {}) }),
     autoChainLimit: validChainLimit(s.autoChainLimit) ? s.autoChainLimit : DEFAULT_SETTINGS.autoChainLimit,
     projectStatus,
+    pinnedSessions: Array.isArray(s.pinnedSessions) ? [...new Set(s.pinnedSessions.filter((id) => typeof id === "string" && /^[\w-]+$/.test(id)))] : [],
     webDomains: cleanDomains(s.webDomains),
     consultants: cleanConsultants(s.consultants),
     browser: cleanBrowser(s.browser),
     engines: cleanEngines(s.engines),
     // В старом файле этих полей нет — действует реестр движка
     engineTiers: cleanEngineTiers(raw.engineTiers),
+    engineMinEffort: Object.fromEntries(Object.entries(raw.engineMinEffort ?? {}).filter(([id, v]) => ENGINE_ID.test(id) && ordinaryEffort(v))) as Record<string, string>,
     engineGuards: cleanEngineGuards(raw.engineGuards),
     autoHandoff: cleanAutoHandoff(s.autoHandoff),
     reportWaitMin: validReportWait(s.reportWaitMin) ? s.reportWaitMin : DEFAULT_SETTINGS.reportWaitMin,
@@ -519,6 +530,7 @@ export function loadSettings(o: { file?: string; migrate?: (model: string) => st
     memFloorGb: validMemFloor(s.memFloorGb) ? s.memFloorGb : DEFAULT_SETTINGS.memFloorGb,
     arsenal: cleanArsenal(raw.arsenal),
     updateCheck: typeof s.updateCheck === "boolean" ? s.updateCheck : DEFAULT_SETTINGS.updateCheck,
+    autoCleanup: s.autoCleanup === undefined || s.autoCleanup === true,
     ...cleanFolders(raw),
   };
   if (moved || (toRoles && o.migrate)) {

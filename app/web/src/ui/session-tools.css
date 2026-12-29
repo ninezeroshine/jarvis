@@ -1,0 +1,32 @@
+.session-details > summary { cursor: pointer; font-size: var(--t-13); font-weight: 550; }
+.session-details[open] > summary { margin-bottom: 10px; }
+.session-tools {
+  display: grid;
+  gap: 10px;
+  margin-top: 16px;
+  color: var(--fg-2);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+/* Над полем ввода отступы задаёт сам подвал */
+:is(.jhome-foot, .drawer-foot) > .session-tools { margin-top: 0; font-size: var(--t-12); }
+:is(.jhome-foot, .drawer-foot) > .session-tools summary { padding: 0 4px; color: var(--fg-2); }
+:is(.jhome-foot, .drawer-foot) > .session-tools [open] summary { padding-bottom: 6px; }
+.session-tools .btn { justify-self: start; }
+.session-tools summary { cursor: pointer; color: var(--fg-1); padding: 6px 0; }
+.session-tools input {
+  display: block;
+  width: 100%;
+  margin-bottom: 10px;
+  padding: 9px;
+  color: inherit;
+  background: var(--bg-0);
+  border: 1px solid var(--edge-2);
+  border-radius: 10px;
+}
+.session-tools input:focus-visible { outline: 1px solid var(--lime); }
+.session-tools dl { margin: 0; }
+.session-tools dl div { display: flex; justify-content: space-between; gap: 8px; }
+.session-tools dd { margin: 0; }
+.session-tools [role=status]:empty { display: none; }
+.session-tools [role=alert] { color: var(--coral); }

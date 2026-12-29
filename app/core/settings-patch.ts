@@ -7,6 +7,7 @@ import type { Control, SettingsPatch } from "./control.ts";
 import type { Consultants } from "./consult.ts";
 import { quietly } from "./background.ts";
 import { fail } from "./errors.ts";
+import { ordinaryEffort } from "./effort.ts";
 import { makeMemory, planFolders } from "./folders.ts";
 import { patchAutoHandoff } from "./handoff.ts";
 import { ACCESS_KEYS, isAccess } from "./access.ts";
@@ -41,14 +42,24 @@ export interface SettingsEffects {
 
 type PatchConsultants = Pick<Consultants, "has" | "hasEffort" | "canDraft">;
 
-/** Поля правки. Тип требует назвать каждое: новое поле SettingsPatch без строки здесь не собирается, а не теряется молча. */
-const FIELDS: Record<keyof SettingsPatch, true> = {
-  morning: true, autonomy: true,
-  mainEngine: true, roles: true, rolesPreset: true, setupDone: true,
-  limitGuardPct: true, topGuardPct: true, consultCap: true, engineGuardPct: true, jarvisAccess: true, autoChainLimit: true, webDomains: true, consultants: true,
-  browser: true, engines: true, engineTiers: true, engineGuards: true, autoHandoff: true, reportWaitMin: true, workerTurns: true, workerCompactK: true,
-  leadSuggestions: true, memFloorGb: true, arsenal: true, updateCheck: true, memoryDir: true, projectRoots: true, projectDirs: true,
+/**
+ * Поля правки и как их меняют издалека: proof — с отпечатком, free — без него. Правка настройки переживает отзыв телефона,
+ * поэтому свободно только то, что не меняет прав агентов, трат и папок. Тип требует назвать каждое поле: новое поле
+ * SettingsPatch без строки здесь не собирается, а не теряется молча.
+ */
+const FIELDS: Record<keyof SettingsPatch, "proof" | "free"> = {
+  setupDone: "free", leadSuggestions: "free", reportWaitMin: "free", memFloorGb: "free", updateCheck: "free",
+  morning: "proof", autonomy: "proof", jarvisAccess: "proof", mainEngine: "proof", roles: "proof", rolesPreset: "proof",
+  limitGuardPct: "proof", topGuardPct: "proof", consultCap: "proof", engineGuardPct: "proof", autoChainLimit: "proof",
+  webDomains: "proof", consultants: "proof", browser: "proof", arsenal: "proof",
+  engines: "proof", engineTiers: "proof", engineGuards: "proof", engineMinEffort: "proof",
+  autoHandoff: "proof", workerTurns: "proof", workerCompactK: "proof", autoCleanup: "proof",
+  memoryDir: "proof", projectRoots: "proof", projectDirs: "proof",
 };
+
+/** Нужен ли издалека отпечаток на эту правку. Незнакомое поле судится строго. */
+export const patchNeedsProof = (b: Record<string, unknown>): boolean =>
+  Object.keys(b).some((k) => !Object.hasOwn(FIELDS, k) || FIELDS[k as keyof SettingsPatch] !== "free");
 
 /** Записать поля настроек: сначала диск, потом память. Сбой записи — исключение с code 500, живые настройки прежние. */
 export function storeSettings(live: Settings, patch: Partial<Settings>, save: (s: Settings) => void = saveSettings): void {
@@ -127,7 +138,7 @@ export async function applySettings(d: ApplyDeps, b: SettingsPatch): Promise<Set
   // Лимит подписки программы — вслед за включением, в фоне
   for (const id of fx.enginesOn) void d.limits(id).catch(() => undefined);
   // Общий список после включения уже пересобран (warmEngine), а молчащую программу второй раз не ждут
-  if (fx.engines && !fx.enginesOn.length) await control.models().catch(() => undefined);
+  if ((fx.engines || b.engineMinEffort) && !fx.enginesOn.length) await control.models().catch(() => undefined);
   // Список программ в карточках «Арсенала» тоже зависит от выключателей движков
   if (fx.arsenal || fx.engines) await d.arsenal().catch(() => undefined);
   // Снимок лимитов несёт включённые программы и пороги: после любой правки настроек он пересобирается (без перемен не уходит)
@@ -228,7 +239,11 @@ export function planSettings(settings: Settings, b: SettingsPatch, host: PatchHo
     if (typeof b.leadSuggestions !== "boolean") throw fail("Подсказка следующей реплики — вкл или выкл");
     next.leadSuggestions = b.leadSuggestions;
   }
-  // Проверка версий программ: только панель владельца, у self_config этого поля нет (docs/boundaries/updates.md)
+  // Уборка и проверка версий — только из панели владельца.
+  if (b.autoCleanup !== undefined) {
+    if (typeof b.autoCleanup !== "boolean") throw fail("Автоуборка — вкл или выкл");
+    next.autoCleanup = b.autoCleanup;
+  }
   if (b.updateCheck !== undefined) {
     if (typeof b.updateCheck !== "boolean") throw fail("Проверка обновлений — вкл или выкл");
     next.updateCheck = b.updateCheck;
@@ -287,6 +302,15 @@ export function planSettings(settings: Settings, b: SettingsPatch, host: PatchHo
     fx.engines = true;
   }
   // Уровни моделей и свой порог движка: только панель владельца, у self_config этих полей нет (docs/boundaries/engines.md)
+  if (b.engineMinEffort !== undefined) {
+    const floors = b.engineMinEffort;
+    if (!floors || typeof floors !== "object" || Array.isArray(floors)) throw fail("Укажи программу и наименьший уровень мышления");
+    for (const [id, value] of Object.entries(floors)) {
+      if (!host.engineList().some(e => e.id === id && e.minEffort)) throw fail("У этой программы нет настройки минимума мышления");
+      if (!ordinaryEffort(value)) throw fail("Выбери обычный уровень мышления");
+      next.engineMinEffort[id] = value;
+    }
+  }
   if (b.engineTiers !== undefined) {
     if (!b.engineTiers || typeof b.engineTiers !== "object" || Array.isArray(b.engineTiers)) throw fail("Уровни моделей — объект: id движка → уровень → семья");
     for (const [id, picks] of Object.entries(b.engineTiers)) {
@@ -302,7 +326,7 @@ export function planSettings(settings: Settings, b: SettingsPatch, host: PatchHo
   }
   // Роли — после выключателей и уровней программ: годится ли модель роли, судят по тому, что включено этой же правкой.
   // Сами выключатели тоже меняют, на чём идёт роль на «авто», поэтому Джарвис сверяется и с ними
-  if (b.mainEngine !== undefined || b.roles !== undefined || b.rolesPreset !== undefined || b.engines !== undefined || b.engineTiers !== undefined) {
+  if (b.mainEngine !== undefined || b.roles !== undefined || b.rolesPreset !== undefined || b.engines !== undefined || b.engineTiers !== undefined || b.engineMinEffort !== undefined) {
     const lead = host.planRoles(settings, next, b);
     if (lead.model) fx.leadModel = true;
     if (lead.effort) fx.leadEffort = true;

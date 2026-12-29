@@ -137,14 +137,43 @@ export function refuseLost(dir: string): void {
 
 /** Почему папка не годится ни под память, ни под проекты, словами; null — годится. */
 export function closedFolder(dir: string): string | null {
-  const key = placeKey(dir);
-  if (path.dirname(key) === key) return "это корень диска";
-  for (const [zone, what] of CLOSED) {
-    const z = placeKey(zone);
-    if (insideDir(key, z)) return `это ${what} (${zone})`;
-    if (insideDir(z, key)) return `внутри неё ${what} (${zone})`;
-  }
-  return null;
+  return closedPlaces()(placeKey(dir));
+}
+
+/** То же для многих папок подряд: закрытые места ищутся на диске один раз. Спрашивают ключом placeKey. */
+export function closedPlaces(): (key: string) => string | null {
+  const zones = CLOSED.map(([zone, what]) => ({ zone, what, z: placeKey(zone) }));
+  return (key) => {
+    if (path.dirname(key) === key) return "это корень диска";
+    for (const { zone, what, z } of zones) {
+      if (insideDir(key, z)) return `это ${what} (${zone})`;
+      if (insideDir(z, key)) return `внутри неё ${what} (${zone})`;
+    }
+    return null;
+  };
+}
+
+/** Корень диска, место из CLOSED или папка вокруг него: рабочей папкой запуска они просмотра не открывают (closedToView). */
+export const aroundClosed = (key: string): boolean => path.dirname(key) === key || CLOSED.some(([zone]) => insideDir(placeKey(zone), key));
+
+/**
+ * Закрыто ли место для просмотра файлов (core/viewer.ts); спрашивают ключом placeKey. Шире CLOSED: ещё весь AppData любого
+ * пользователя и всё, что начинается с точки в домашней папке, — профили браузеров, входы программ, настройки ssh.
+ * open — ключи рабочих мест, которые бывают и внутри закрытых (временная папка, планы, рабочие копии): спор решает более
+ * глубокая папка, на равных — открыто (проект владельца в ~/.dotfiles). Данные Jarvis не открывает ничто.
+ */
+export function closedToView(open: readonly string[]): (key: string) => boolean {
+  const own = placeKey(home), users = path.dirname(own), dataKey = placeKey(data);
+  const zones = [...CLOSED.map(([zone]) => zone), localAppData].map(placeKey);
+  return (key) => {
+    if (insideDir(key, dataKey)) return true;
+    // Все папки, где лежит файл, вложены друг в друга: длиннее путь — глубже папка
+    const depth = (dirs: readonly string[]) => Math.max(0, ...dirs.filter((d) => insideDir(key, d)).map((d) => d.length));
+    const [user, first] = insideDir(key, users) ? path.relative(users, key).split(path.sep) : [];
+    const place = user && first ? path.join(users, user, first) : "";
+    const hidden = place && (first!.toLowerCase() === "appdata" || (first!.startsWith(".") && insideDir(place, own))) ? [place] : [];
+    return depth(open) < depth([...zones, ...hidden]);
+  };
 }
 
 /**
@@ -176,11 +205,26 @@ export function isJarvisCode(file: string): boolean {
 export const isSelf = (dir: string): boolean => placeKey(dir) === placeKey(code);
 
 /**
+ * Путь к своему диску обычной записью: сетевую (\\localhost\C$\…, \\127.0.0.1\C$\…, \\ИМЯ\C$\…) и служебную (\\?\C:\…,
+ * \\.\C:\…) Windows открывает как C:\…, а правила путей сочли бы их чужим местом. Путь к чужому компьютеру не меняется.
+ */
+export function ownDisk(p: string): string {
+  const s = p.replace(/\//g, "\\");
+  if (process.platform !== "win32" || !/^\\(?:\\|\?\?\\)/.test(s)) return p;
+  const bare = s.replace(/^\\[\\?][?.]\\(?:UNC(?=\\)\\?)?/i, (m) => (/UNC/i.test(m) ? "\\\\" : ""));
+  if (/^[a-z]:(?:\\|$)/i.test(bare)) return path.normalize(bare);
+  const [, host, disk, rest] = /^\\\\([^\\]+)\\+([a-z])\$(\\.*)?$/i.exec(bare) ?? [];
+  return host && ownHost(host.toLowerCase()) ? path.normalize(`${disk}:${rest ?? "\\"}`) : p;
+}
+const ownHost = (h: string) =>
+  h === "localhost" || /^127\.[\d.]+$/.test(h) || h.split(".")[0] === os.hostname().toLowerCase() || Object.values(os.networkInterfaces()).some((l) => l?.some((x) => x.address === h));
+
+/**
  * Ключ папки для сравнения «та же самая»: полный путь со снятыми ссылками (junction и symlink Windows ведут к своей цели),
  * на Windows без регистра. Чего ещё нет, считается от ближайшей существующей папки.
  */
 export function placeKey(p: string): string {
-  let abs = path.resolve(p);
+  let abs = path.resolve(ownDisk(p));
   const suffix: string[] = [];
   for (;;) {
     try {
@@ -211,7 +255,8 @@ export const AGENTS_NAMES = [".agents", ".agent", "_agents", "_agent"];
 /** Имя устройства Windows (с любым расширением): файла с таким именем не создать. */
 export const RESERVED_NAME = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i;
 
-export const PORT = Number(process.env.JARVIS_PORT ?? 4780);
+export const OWN_PORT = 4780;
+export const PORT = Number(process.env.JARVIS_PORT ?? OWN_PORT);
 export const HOST = "127.0.0.1";
 
 /** Сравнимый вид пути Windows: нижний регистр, обратные слэши, без хвостового слэша. */

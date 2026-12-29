@@ -3,9 +3,12 @@
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
-import { contextOf, promptText } from "./history.ts";
+import { byteAt, contextOf, eachLine, promptText } from "./history.ts";
+import { sourceFor, type HistorySource } from "./history-sources.ts";
+import { redact } from "./redact.ts";
+import { resultPatch, stepDiff, stepFile, type StepDiff } from "./step-diff.ts";
 
-type Kind = "prompt" | "assistant" | "result" | "compact";
+type Kind = "external" | "prompt" | "assistant" | "result" | "compact";
 interface LineRef {
   off: number;
   len: number;
@@ -16,14 +19,16 @@ interface FileRefs {
   size: number;
   mtimeMs: number;
   refs: LineRef[];
+  /** Байт, до которого файл размечен: дальше — недописанная строка или прирост. */
+  end: number;
 }
 
 export type Item =
   | { k: "prompt"; i: number; t: number; text: string }
-  | { k: "text"; i: number; t: number; text: string; model?: string; ctx?: number }
-  | { k: "thinking"; i: number; t: number; chars: number }
-  | { k: "tool"; i: number; t: number; id: string; name: string; target: string }
-  | { k: "result"; i: number; id: string; err: boolean; preview: string; bytes: number }
+  | { k: "text"; i: number; t: number; text: string; model?: string; ctx?: number; uuid?: string }
+  | { k: "thinking"; i: number; t: number; text: string }
+  | { k: "tool"; i: number; t: number; id: string; name: string; target: string; file?: string; line?: number }
+  | { k: "result"; i: number; id: string; err: boolean; preview: string; bytes: number; diff?: StepDiff }
   | { k: "compact"; i: number; t: number; pre: number | null };
 
 const M = {
@@ -48,61 +53,40 @@ function quickTime(line: Buffer): number {
   return Date.parse(line.subarray(i + M.ts.length, i + M.ts.length + 30).toString("latin1").split('"')[0]!);
 }
 
-async function buildRefs(file: string, size: number, mtimeMs: number): Promise<FileRefs> {
-  const refs: LineRef[] = [];
-  const fh = await fsp.open(file, "r");
-  try {
-    const buf = Buffer.allocUnsafe(CHUNK);
-    let pos = 0;
-    let carry: Buffer[] = [];
-    let carryStart = 0;
-    let lastT = NaN;
-    const handle = (line: Buffer, off: number) => {
-      if (line.includes(M.sidechain)) return;
-      let kind: Kind | null = null;
-      if (line.includes(M.assistant)) kind = "assistant";
-      else if (line.includes(M.user)) {
-        if (line.includes(M.isMeta)) return;
-        kind = line.includes(M.toolUseId) ? "result" : "prompt";
-      } else if (line.length < 65536 && line.includes(M.compact)) kind = "compact";
-      if (!kind) return;
-      let t = kind === "result" ? lastT : quickTime(line);
-      if (!Number.isFinite(t)) t = lastT;
-      else lastT = t;
-      refs.push({ off, len: line.length, t, kind });
-    };
-    for (;;) {
-      const { bytesRead } = await fh.read(buf, 0, CHUNK, pos);
-      if (bytesRead === 0) break;
-      const chunk = buf.subarray(0, bytesRead);
-      let ls = 0;
-      for (;;) {
-        const nl = chunk.indexOf(10, ls);
-        if (nl === -1) break;
-        if (carry.length) {
-          carry.push(chunk.subarray(ls, nl));
-          handle(Buffer.concat(carry), carryStart);
-          carry = [];
-        } else if (nl > ls) handle(chunk.subarray(ls, nl), pos + ls);
-        ls = nl + 1;
-      }
-      if (ls < chunk.length) {
-        if (!carry.length) carryStart = pos + ls;
-        carry.push(Buffer.from(chunk.subarray(ls)));
-      }
-      pos += bytesRead;
+/** Разметка файла; was — прежняя: журнал дописали в конец, и читается только прирост, а не сотни мегабайт с начала. */
+async function buildRefs(file: string, size: number, mtimeMs: number, source: HistorySource | undefined, was?: FileRefs): Promise<FileRefs> {
+  const refs: LineRef[] = was ? [...was.refs] : [];
+  let lastT = refs.at(-1)?.t ?? NaN;
+  const end = await eachLine(file, was?.end ?? 0, (line, off) => {
+    if (source?.items) {
+      const item = source.items(line, refs.length)[0];
+      if (!item) return;
+      if ("t" in item) lastT = item.t;
+      refs.push({ off, len: line.length, t: lastT, kind: "external" });
+      return;
     }
-  } finally {
-    await fh.close();
-  }
-  return { size, mtimeMs, refs };
+    if (line.includes(M.sidechain)) return;
+    let kind: Kind | null = null;
+    if (line.includes(M.assistant)) kind = "assistant";
+    else if (line.includes(M.user)) {
+      if (line.includes(M.isMeta)) return;
+      kind = line.includes(M.toolUseId) ? "result" : "prompt";
+    } else if (line.length < 65536 && line.includes(M.compact)) kind = "compact";
+    if (!kind) return;
+    let t = kind === "result" ? lastT : quickTime(line);
+    if (!Number.isFinite(t)) t = lastT;
+    else lastT = t;
+    refs.push({ off, len: line.length, t, kind });
+  });
+  return { size, mtimeMs, refs, end };
 }
 
-async function getRefs(file: string): Promise<FileRefs> {
+async function getRefs(file: string, source?: HistorySource): Promise<FileRefs> {
   const st = await fsp.stat(file);
   const hit = cache.get(file);
   if (hit && hit.size === st.size && hit.mtimeMs === st.mtimeMs) return hit;
-  const fresh = await buildRefs(file, st.size, st.mtimeMs);
+  const grown = hit && st.size > hit.size && hit.end > 0 && (await byteAt(file, hit.end - 1)) === 10;
+  const fresh = await buildRefs(file, st.size, st.mtimeMs, source, grown ? hit : undefined);
   cache.delete(file);
   cache.set(file, fresh);
   if (cache.size > CACHE_MAX) cache.delete(cache.keys().next().value!);
@@ -149,33 +133,42 @@ function toItems(ref: LineRef, i: number, line: Buffer | null): Item[] {
     // Строка найдена по байтам «"type":"user"»: служебные записи с вложенным сообщением (копия запроса к API) — не реплики.
     if (o.type !== "user") return [];
     const content = o.message?.content;
-    const text = promptText(content);
+    const text = promptFull(content);
     // Вложения реплики (вставленная картинка, PDF) в ленте истории — пометкой: байты из транскрипта панель не показывает.
     const marks = Array.isArray(content) ? content.map((c) => (c?.type === "image" ? "[изображение]" : c?.type === "document" ? "[документ]" : "")).filter(Boolean).slice(0, 20).join(" ") : "";
     if (!text && !marks) return [];
-    return [{ k: "prompt", i, t, text: [typeof content === "string" ? cleanFull(content) : text, marks].filter(Boolean).join("\n") }];
+    return [{ k: "prompt", i, t, text: [text, marks].filter(Boolean).join("\n") }];
   }
   if (ref.kind === "compact") return [{ k: "compact", i, t, pre: o.compactMetadata?.preTokens ?? null }];
   if (ref.kind === "result") {
-    const out: Item[] = [];
-    for (const c of o.message?.content ?? []) {
-      if (c?.type === "tool_result") out.push({ k: "result", i, id: c.tool_use_id ?? "", err: !!c.is_error, preview: resultPreview(c.content), bytes: ref.len });
-    }
-    return out;
+    const found = (Array.isArray(o.message?.content) ? o.message.content : []).filter((c: Json) => c?.type === "tool_result");
+    // toolUseResult один на запись: чей он при нескольких ответах, не сказано
+    const patch = found.length === 1 && !found[0].is_error ? resultPatch(o.toolUseResult) : null;
+    const diff = patch ? stepDiff(patch) : null;
+    return found.map((c: Json): Item => ({ k: "result", i, id: c.tool_use_id ?? "", err: !!c.is_error, preview: resultPreview(c.content), bytes: ref.len, ...(diff ? { diff } : {}) }));
   }
   const m = o.message as Json | undefined;
   if (!m || !Array.isArray(m.content)) return [];
   const ctx = m.usage ? contextOf(m.usage as Json) : undefined;
   const out: Item[] = [];
   for (const c of m.content) {
-    if (c?.type === "text" && c.text?.trim()) out.push({ k: "text", i, t, text: c.text, model: m.model, ctx });
-    else if (c?.type === "thinking") out.push({ k: "thinking", i, t, chars: (c.thinking ?? "").length });
-    else if (c?.type === "tool_use") out.push({ k: "tool", i, t, id: c.id ?? "", name: c.name ?? "?", target: toolTarget(c.input) });
+    if (c?.type === "text" && c.text?.trim()) out.push({ k: "text", i, t, text: c.text, model: m.model, ctx, ...(typeof o.uuid === "string" ? { uuid: o.uuid } : {}) });
+    else if (c?.type === "thinking") {
+      // Сессии без сводки мыслей пишут пустой блок: показывать нечего
+      const text = String(c.thinking ?? "").trim();
+      if (text) out.push({ k: "thinking", i, t, text: redact(text).slice(0, 20000) });
+    }
+    else if (c?.type === "tool_use") out.push({ k: "tool", i, t, id: c.id ?? "", name: c.name ?? "?", target: toolTarget(c.input), ...stepFile(c.name ?? "", c.input) });
   }
   return out;
 }
 
-/** Полный текст промпта без служебных блоков, но с переносами строк. */
+/** Полный текст промпта без служебных блоков, но с переносами строк. Пустая строка — не промпт (promptText в core/history.ts). */
+export function promptFull(content: unknown): string {
+  if (!promptText(content)) return "";
+  return cleanFull(typeof content === "string" ? content : (content as Json[]).flatMap((c) => (c?.type === "text" ? [String(c.text ?? "")] : [])).join("\n"));
+}
+
 function cleanFull(s: string): string {
   const cmd = s.match(/<command-name>([^<]*)<\/command-name>/);
   if (cmd) return `${cmd[1]!.trim()} ${s.match(/<command-args>([\s\S]*?)<\/command-args>/)?.[1]?.trim() ?? ""}`.trim();
@@ -190,9 +183,26 @@ export interface Page {
 }
 
 /** Страница строк [from, to). around — время: страница с центром у ближайшей строки. */
-export async function readPage(file: string, opts: { before?: number; around?: number; limit?: number }): Promise<Page> {
-  const { refs } = await getRefs(file);
+export async function readPage(file: string, opts: { before?: number; around?: number; limit?: number }, source = sourceFor(file)): Promise<Page> {
+  if (source?.safe && !(await source.safe(file))) throw new Error("Файл сессии недоступен");
   const limit = Math.min(Math.max(opts.limit ?? 120, 10), 400);
+  if (file.endsWith(".zst") && source?.items) {
+    // Без произвольного доступа: держим только одну страницу, даже если нужен конец большого файла.
+    const decode = source.items;
+    const ring: Item[] = [];
+    let total = 0, last = 0, end = opts.around === undefined ? opts.before ?? Infinity : Infinity;
+    await eachLine(file, 0, (line) => {
+      for (const item of decode(line, total)) {
+        if ("t" in item) last = item.t;
+        if (opts.around !== undefined && last >= opts.around && end === Infinity) end = total + Math.floor(limit / 2);
+        if (total < end) ring[total % limit] = item;
+        total++;
+      }
+    });
+    const to = Math.max(0, Math.min(total, end)), from = Math.max(0, to - limit);
+    return { total, from, to, items: Array.from({ length: to - from }, (_, i) => ring[(from + i) % limit]!) };
+  }
+  const { refs } = await getRefs(file, source);
   let to = refs.length;
   if (opts.around !== undefined) {
     let lo = 0, hi = refs.length - 1;
@@ -212,9 +222,9 @@ export async function readPage(file: string, opts: { before?: number; around?: n
       let line: Buffer | null = null;
       if (ref.kind !== "result" || ref.len <= RESULT_READ_MAX) {
         line = Buffer.allocUnsafe(ref.len);
-        await fh.read(line, 0, ref.len, ref.off);
+        if ((await fh.read(line, 0, ref.len, ref.off)).bytesRead !== ref.len) continue;
       }
-      items.push(...toItems(ref, i, line));
+      items.push(...(source?.items && line ? source.items(line, i) : toItems(ref, i, line)));
     }
   } finally {
     await fh.close();
@@ -250,6 +260,8 @@ export interface StepView {
   images?: number;
   /** saved — вывод из файла, куда Claude Code сохранил его целиком (в транскрипте у агента — превью). */
   source?: "transcript" | "saved";
+  /** Правка файла целиком (до STEP.head знаков). */
+  diff?: StepDiff;
   /** Шаг из разговора субагента. */
   sub?: boolean;
 }
@@ -456,8 +468,11 @@ export async function readStep(file: string, sessionId: string, id: string, mask
   }
   const { text, images } = resultText(f.result.content);
   const saved = savedOutputFile(file, sessionId, f.meta?.persistedOutputPath);
+  const patch = f.result.is_error ? null : resultPatch(f.meta);
+  const diff = patch ? stepDiff(patch, STEP.head, mask) : null;
   return {
     ...view,
+    ...(diff ? { diff } : {}),
     err: !!f.result.is_error,
     images,
     ...(saved ? { ...(await readSaved(saved, mask)), source: "saved" as const } : { ...cutOutput(text, mask), source: "transcript" as const }),

@@ -4,10 +4,13 @@ import { useSyncExternalStore } from "react";
 import type { LeadView, ProjectSummary, RunView } from "./types.ts";
 import { act, post, setUi, statusLabel } from "./control.ts";
 import { SENIOR, leadHref, leadName } from "./derive.ts";
+import { ago, plural } from "./format.ts";
+import { PHONE } from "./phone.ts";
 import { go } from "./router.ts";
 import { passTo } from "./attachments.ts";
 import { announce, dropLead, leadOpen, upsertLead, useStore } from "./store.ts";
 import { ACCESS, type Access } from "../../../core/access.ts";
+import type { TurnSettings } from "../../../core/engines/modes.ts";
 
 export { SENIOR };
 
@@ -114,7 +117,45 @@ export function tabMark(l: LeadView, seenAt: number | undefined, open: boolean):
   if (l.state !== "idle") return l.state;
   return !open && l.turnEndedAt && l.turnEndedAt > (seenAt ?? 0) ? "done" : "quiet";
 }
-export const MARK_LABEL: Record<TabMark, string> = { error: "ошибка", waiting: "ждёт тебя", working: "работает", done: "закончил", quiet: "тихо" };
+export const MARK_DOT: Record<TabMark, string> = { error: "dot-coral", waiting: "dot-amber", working: "dot-lime is-live", done: "dot-lime", quiet: "" };
+
+/** Непрочитанные письма — словами: «2 непрочитанных письма». */
+export const lettersText = (n: number) => `${n} ${plural(n, ["непрочитанное письмо", "непрочитанных письма", "непрочитанных писем"])}`;
+
+/** Ведущему не на чем идти: программа его модели выключена, а годного резерва нет. */
+export const leadStuck = (l: LeadView) => l.route?.model === null;
+
+/** Состояние строкой под именем в списке: коротко, главное первым — длинный хвост режется многоточием. */
+export function leadLine(l: LeadView, mark: TabMark, now: number): string {
+  const w = l.workers.working + l.workers.queued;
+  if (mark === "waiting") return l.waitingFor ? `ждёт тебя: ${l.waitingFor}` : "ждёт тебя";
+  if (mark === "working") return w ? `работает · исполнителей ${w}` : "работает";
+  if (mark === "error") return "остановился с ошибкой";
+  if (leadStuck(l)) return "не на чем работать";
+  if (mark === "done") return `ответил ${ago(l.turnEndedAt, now)}`;
+  return l.turnEndedAt ? `тихо · ${ago(l.turnEndedAt, now)}` : "тихо";
+}
+
+/** Подсказка строки: то же полностью, без текста команды; уровень и письма — впереди. */
+export function leadTip(l: LeadView, mark: TabMark): string {
+  const level = l.access === "turbo" ? "Уровень «Турбо»: исполнители идут без карточек. " : l.access === "auto" ? "Уровень «Авто»: карточки только на опасное. " : "";
+  return `${level}${l.unread ? `${lettersText(l.unread)} — прочтёт со своим ходом или по «Разобрать сейчас». ` : ""}${stateTip(l, mark)}`;
+}
+function stateTip(l: LeadView, mark: TabMark): string {
+  const w = l.workers.working + l.workers.queued;
+  if (mark === "waiting") return l.waitingFor ? `Ждёт тебя: ${l.waitingFor}` : "Ждёт твоего решения";
+  if (mark === "working") return w ? `Работает · исполнителей: ${w}${l.workers.queued ? `, ждут старта ${l.workers.queued}` : ""}` : "Работает";
+  if (mark === "error") return "Разговор остановился с ошибкой — открой его";
+  if (leadStuck(l)) return `Не пойдёт: ${l.route!.why}`;
+  if (mark === "done") return "Закончил ход — ответ ещё не прочитан";
+  return l.senior ? "Джарвис — старший: общие настройки, обход и уборка памяти" : "Тихо";
+}
+
+/** Следующий по списку с такой пометкой после открытого, по кругу; null — такой только открытый или его нет. */
+export function nextMarked(rows: readonly { l: Pick<LeadView, "id">; on: boolean; mark: TabMark }[], mark: TabMark): string | null {
+  const at = rows.findIndex((r) => r.on);
+  return [...rows.slice(at + 1), ...rows.slice(0, Math.max(0, at))].find((r) => r.mark === mark)?.l.id ?? null;
+}
 
 /**
  * Точка состояния в шапке разговора — из того же state ядра, что пометка вкладки: работают одни исполнители — точка
@@ -141,11 +182,11 @@ export function leadStateText(l: LeadView | null, run: RunView | null, idle: str
 
 /**
  * Показать разговор ведущего там, где он есть на этой странице: на главной — его вкладка, на других страницах — боковая
- * панель с ним. focus — курсор в поле ввода.
+ * панель с ним, а на телефоне, где панели нет, — тоже его вкладка. focus — курсор в поле ввода.
  */
 export function showLead(id: string, onHome: boolean, focus = false) {
   setActiveLead(id);
-  if (onHome) go(leadHref(id));
+  if (onHome || matchMedia(PHONE).matches) go(leadHref(id));
   else setUi({ drawer: true });
   if (focus) setUi({ focusDock: Date.now() });
 }
@@ -165,14 +206,15 @@ const who = (id: string) => (id === SENIOR ? "Джарвис" : "Помощни�
 /**
  * Реплика ведущему. Помощнику — только после сверки со снимком ядра: до снимка адресат не проверен (последняя вкладка из
  * localStorage могла закрыться), а сводить его к Джарвису нельзя — реплика ушла бы не тому и на другую модель.
+ * turn — уровень и скорость только на ход, который начнёт эта реплика; sendId — номер отправки (lib/draft.ts).
  */
-export const askLead = async (id: string, text: string, attachments: string[] = []) => {
+export const askLead = async (id: string, text: string, attachments: string[] = [], turn?: TurnSettings, sendId?: string) => {
   const open = id === SENIOR || leadOpen(id);
   if (open !== true) {
     announce({ tone: "coral", title: `${who(id)} не принял сообщение`, detail: open === null ? "Панель ещё не получила от ядра список помощников — отправь через пару секунд" : "Помощник закрыт или не найден" });
     return null;
   }
-  return act(() => post<{ runId: string }>(`/api/leads/${encodeURIComponent(id)}/send`, { text, attachments }), `${who(id)} не принял сообщение`);
+  return act(() => post<{ runId: string }>(`/api/leads/${encodeURIComponent(id)}/send`, { text, attachments, turn, sendId }), `${who(id)} не принял сообщение`);
 };
 /**
  * Спросить ведущего с другого места панели (Ctrl+K, нижняя строка, меню, страница проекта): его разговор открывается сразу.
@@ -180,7 +222,7 @@ export const askLead = async (id: string, text: string, attachments: string[] = 
  */
 export async function askShown(id: string, text: string, onHome: boolean): Promise<void> {
   showLead(id, onHome);
-  if ((await askLead(id, text)) === null) passTo(leadDraft(id, onHome), { text });
+  if ((await askLead(id, text)) === null) passTo(leadDraft(id, onHome || matchMedia(PHONE).matches), { text });
 }
 export const newLeadThread = (id: string) => act(() => post<{ runId: string }>(`/api/leads/${encodeURIComponent(id)}/new`, {}), "Не удалось начать разговор");
 /** «Разобрать сейчас» у письма: клик владельца начинает ход получателя с этим письмом. */
@@ -192,7 +234,7 @@ export async function stayLead(id: string): Promise<void> {
   const r = await act(() => post<{ lead: LeadView }>(`/api/leads/${encodeURIComponent(id)}/stay`, {}), "Не получилось остаться в старом разговоре");
   if (r?.lead) upsertLead(r.lead);
 }
-/** «Вернуть прошлый разговор» под заметкой пересменки: ядро поднимает прошлую сессию, следующий ход перечитает её целиком. */
+/** «Вернуть прошлый разговор»: он снова текущий, следующий ход перечитает его целиком. */
 export const restoreLeadRun = (id: string, from: string) =>
   act(() => post<{ runId: string }>(`/api/leads/${encodeURIComponent(id)}/restore`, { from }), "Прошлый разговор не вернулся");
 

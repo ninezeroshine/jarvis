@@ -25,6 +25,14 @@ export function versionOf(model: string): number {
   return Number(/(\d+(?:\.\d+)?)/.exec(model)?.[1] ?? 0);
 }
 
+/**
+ * Во сколько раз быстрее быстрый ход тратит лимит плана: программа говорит только «increased usage», числа — со страницы
+ * цен Codex (26.12). Модели, которой на странице не было, ставки нет: владелец увидит «быстро тратит лимит».
+ */
+export function fastRate(model: string): string | undefined {
+  return model === "gpt-6.3-astra" ? "лимит уходит вдвое быстрее" : undefined;
+}
+
 /** Назначение уровней: умолчание реестра, поверх — выбор владельца (null — у уровня модели нет). */
 export function tierPlan(owner: Partial<Record<Tier, string | null>> | undefined): Record<Tier, string | null> {
   return { ...CODEX_TIERS, ...(owner ?? {}) };

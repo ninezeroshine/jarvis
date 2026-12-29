@@ -1,71 +1,41 @@
-// Подробный вид одного действия: что именно увидел или сделал агент. Открывается кликом по строке ленты.
-// Первый вид — изображение: вложение владельца или картинка из ответа инструмента (прочитанный файл, скриншот
-// браузера). Новый вид (дифф правки, вывод команды, найденные файлы) — ещё один вариант ActionDetail и его
-// компонент в VIEWS; оболочка, закрытие и место в ленте остаются общими.
+// Полный вывод шага: что агент выполнил и что получил. Открывается из строки ленты и её меню; картинку, которую агент увидел,
+// показывает общий просмотрщик файлов (ui/FileViewer.tsx).
 // Нативный <dialog>: ловушку фокуса и закрытие по Esc даёт платформа. Рисуется порталом в body: внутри боковой
 // панели фильтр размытия ломает позицию.
-import { Check, ChevronDown, ChevronUp, Copy, Download, FileImage, Globe, Paperclip, RotateCw, Search, Wrench, X } from "lucide-react";
+import { Check, ChevronDown, ChevronUp, Copy, RotateCw, Search, X } from "lucide-react";
 import { useDeferredValue, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import type { FileRef, SeenOrigin, StepDetail } from "../lib/types.ts";
-import { fileState, rawUrl, sizeText } from "../lib/attachments.ts";
+import type { StepDetail } from "../lib/types.ts";
+import { sizeText } from "../lib/attachments.ts";
 import { fetchStep } from "../lib/control.ts";
 import { outputText } from "../lib/menu.ts";
 
-export type ActionDetail =
-  // origin — откуда картинка; step — что делал агент, словами строки ленты («читаю · shots/макет.png»)
-  | { kind: "image"; file: FileRef; origin?: SeenOrigin; step?: string }
-  // Полный вывод шага: ядро читает его из транскрипта по запросу (GET /api/runs/:id/steps/:stepId)
-  | { kind: "output"; runId: string; stepId: string; step: string };
+/** Чей вывод: ядро читает его из транскрипта по запросу (GET /api/runs/:id/steps/:stepId). step — шаг словами строки ленты. */
+export interface StepOutput {
+  runId: string;
+  stepId: string;
+  step: string;
+}
 
-type ViewProps<K extends ActionDetail["kind"]> = { d: Extract<ActionDetail, { kind: K }>; close: () => void };
-const VIEWS: { [K in ActionDetail["kind"]]: (p: ViewProps<K>) => ReactNode } = { image: ImageView, output: OutputView };
-const TITLE: { [K in ActionDetail["kind"]]: (d: Extract<ActionDetail, { kind: K }>) => string } = {
-  image: (d) => `Изображение ${d.file.name}`,
-  output: (d) => `Вывод шага ${d.step}`,
-};
-
-export function ActionView({ detail, onClose }: { detail: ActionDetail | null; onClose: () => void }) {
+export function ActionView({ detail, onClose }: { detail: StepOutput | null; onClose: () => void }) {
   const dialog = useRef<HTMLDialogElement>(null);
   useEffect(() => {
     const d = dialog.current;
     if (detail && d && !d.open) d.showModal();
   }, [detail]);
   if (!detail) return null;
-  // Вид и заголовок подобраны по kind: TypeScript не связывает ключ с вариантом сам
-  const View = VIEWS[detail.kind] as (p: { d: ActionDetail; close: () => void }) => ReactNode;
-  const title = TITLE[detail.kind] as (d: ActionDetail) => string;
   return createPortal(
     <dialog
       ref={dialog}
-      className={`lightbox lightbox-${detail.kind}`}
-      aria-label={title(detail)}
+      className="lightbox lightbox-output"
+      aria-label={`Вывод шага ${detail.step}`}
       onClose={onClose}
       // клик по затемнению вокруг содержимого закрывает просмотр
       onClick={(e) => e.target === dialog.current && dialog.current?.close()}
     >
-      <View d={detail} close={() => dialog.current?.close()} />
+      <OutputView d={detail} close={() => dialog.current?.close()} />
     </dialog>,
     document.body,
-  );
-}
-
-const ORIGIN: Record<SeenOrigin["kind"], { label: string; icon: typeof Wrench; mono: boolean }> = {
-  file: { label: "Файл", icon: FileImage, mono: true },
-  browser: { label: "Страница", icon: Globe, mono: true },
-  attachment: { label: "Твоё вложение", icon: Paperclip, mono: false },
-  tool: { label: "Инструмент", icon: Wrench, mono: false },
-};
-
-/** Откуда агент взял картинку: значок, слово и сам источник — путь, адрес, имя. */
-export function OriginLine({ origin }: { origin: SeenOrigin }) {
-  const o = ORIGIN[origin.kind];
-  return (
-    <span className="seen-origin">
-      <o.icon size={13} />
-      <span className="faint">{o.label}</span>
-      <span className={o.mono ? "mono seen-origin-text" : "seen-origin-text"}>{origin.text}</span>
-    </span>
   );
 }
 
@@ -126,7 +96,7 @@ function Marked({ text, hits, len, base, current }: { text: string; hits: number
  * Полный вывод шага: что агент выполнил (команда, путь, адрес — целиком) и что получил. Длинный вывод — начало и конец
  * с пометкой посередине; поиск по обоим кускам, Enter — следующее совпадение, Shift+Enter — предыдущее.
  */
-function OutputView({ d, close }: ViewProps<"output">) {
+function OutputView({ d, close }: { d: StepOutput; close: () => void }) {
   // loading → данные; error — ядро не ответило (можно повторить); у данных свои состояния: ok, running, gone
   const [data, setData] = useState<StepDetail | "loading" | "error">("loading");
   const [attempt, setAttempt] = useState(0);
@@ -267,81 +237,5 @@ function OutputView({ d, close }: ViewProps<"output">) {
         </>
       )}
     </div>
-  );
-}
-
-// Выше этого отношения высоты к ширине картинка, вписанная в экран целиком, становится нечитаемой полоской
-const TALL = 2.2;
-
-function ImageView({ d, close }: ViewProps<"image">) {
-  // loading → ok; сбой загрузки: gone — файл удалён по сроку хранения, error — ядро не ответило
-  const [state, setState] = useState<"loading" | "ok" | "gone" | "error">("loading");
-  const [attempt, setAttempt] = useState(0);
-  // Размер — натуральный, после загрузки: ядро читает его из заголовка без EXIF-поворота, и у фото с телефона
-  // ширина и высота в описании файла переставлены. Длинная картинка (снимок страницы) — во всю ширину с прокруткой.
-  const [dims, setDims] = useState<{ w: number; h: number } | null>(null);
-  const f = d.file;
-  const failed = () => void fileState(f.id).then((s) => setState(s === "gone" ? "gone" : "error"));
-  const tall = !!dims && dims.h / dims.w > TALL;
-  const w = dims?.w ?? f.width;
-  const h = dims?.h ?? f.height;
-  return (
-    <figure className="lightbox-fig">
-      {state === "gone" || state === "error" ? (
-        <div className="lightbox-miss" role="status">
-          <b>{state === "gone" ? "Картинки уже нет" : "Картинка не загрузилась"}</b>
-          <span>{state === "gone" ? "Срок хранения вышел: ядро удалило файл. В ленте осталось, откуда он был." : "Ядро не ответило. Проверь, что оно запущено, и повтори."}</span>
-          {state === "error" && (
-            <button
-              type="button"
-              className="btn btn-sm"
-              onClick={() => {
-                setState("loading");
-                setAttempt(attempt + 1);
-              }}
-            >
-              <RotateCw size={13} /> Повторить
-            </button>
-          )}
-        </div>
-      ) : (
-        <div className={`lightbox-img ${tall ? "is-tall" : ""}`} tabIndex={tall ? 0 : undefined} aria-label={tall ? "Картинка целиком, прокрутка" : undefined}>
-          <img
-            key={attempt}
-            className={state === "ok" ? "is-ready" : ""}
-            src={`${rawUrl(f.id)}${attempt ? `?r=${attempt}` : ""}`}
-            alt={f.name}
-            onLoad={(e) => {
-              setDims({ w: e.currentTarget.naturalWidth, h: e.currentTarget.naturalHeight });
-              setState("ok");
-            }}
-            onError={failed}
-          />
-        </div>
-      )}
-      {state === "loading" && (
-        <span className="lightbox-wait faint" role="status">
-          Загружаю…
-        </span>
-      )}
-      <figcaption>
-        <span className="lightbox-cap">
-          <span className="clip">
-            {f.name} · {sizeText(f.size)}
-            {w && h ? ` · ${w}×${h}` : ""}
-            {d.step ? <span className="faint"> · {d.step}</span> : null}
-          </span>
-          {d.origin && <OriginLine origin={d.origin} />}
-        </span>
-        {state === "ok" && (
-          <a className="btn btn-sm" href={rawUrl(f.id)} download={f.name}>
-            <Download size={13} /> Скачать
-          </a>
-        )}
-        <button type="button" className="btn btn-ghost btn-sm" onClick={close} autoFocus>
-          <X size={13} /> Закрыть
-        </button>
-      </figcaption>
-    </figure>
   );
 }

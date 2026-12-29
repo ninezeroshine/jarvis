@@ -1,0 +1,97 @@
+/* Экран замка (ui/LockScreen.tsx). Содержимое под ним скрыто правилом, а не закрыто окном: метку на <html> ставит lib/lock.ts
+   в тот же миг, до отрисовки окна. visibility, а не display: размеры и прокрутка под замком остаются прежними. */
+html[data-locked] body > :not(.lock),
+html[data-locked] body > :not(.lock) * {
+  visibility: hidden !important;
+}
+.lock {
+  width: 100%;
+  height: 100dvh;
+  max-width: none;
+  max-height: none;
+  border: 0;
+  background: var(--bg-0);
+  color: var(--fg-1);
+  padding: max(24px, env(safe-area-inset-top)) 24px max(24px, env(safe-area-inset-bottom));
+}
+.lock::backdrop {
+  background: var(--bg-0);
+}
+.lock[open] {
+  display: grid;
+  place-items: center;
+}
+.lock form {
+  width: 100%;
+  max-width: 360px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.lock h1 {
+  margin: 8px 0 -8px;
+  font-size: 26px;
+  font-weight: 600;
+  line-height: 1.2;
+  letter-spacing: -0.02em;
+}
+.lock p {
+  margin: 0;
+  font-size: var(--t-16);
+  line-height: 1.5;
+  color: var(--fg-2);
+  text-wrap: pretty;
+}
+.lock p[role="status"] {
+  /* Две строки: слова об отказе не сдвигают кнопку под пальцем */
+  min-height: 42px;
+  font-size: var(--t-14);
+}
+.lock p.coral {
+  color: var(--coral);
+}
+.lock .set-input {
+  flex: none;
+  height: 48px;
+  font-size: var(--t-16);
+}
+.lock .btn {
+  min-height: 48px;
+  justify-content: center;
+  font-size: var(--t-16);
+}
+.lock .btn[aria-disabled] {
+  opacity: 0.6;
+}
+.lock .link {
+  align-self: flex-start;
+  padding: 12px 0;
+  font-size: var(--t-14);
+  color: var(--fg-2);
+}
+
+/* Уведомления: выключатель и галочки (ui/NotifyPrefs.tsx) */
+.notify-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 24px;
+}
+.notify-why {
+  margin: 0;
+  max-width: 56ch;
+  font-size: var(--t-13);
+  line-height: 1.5;
+  color: var(--fg-2);
+}
+.notify-why.amber {
+  flex-basis: 100%;
+  color: var(--amber);
+}
+@media (max-width: 760px) {
+  .notify-row {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 0;
+  }
+}

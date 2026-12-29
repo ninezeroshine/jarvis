@@ -1,5 +1,6 @@
-﻿# Установка Jarvis в папку репозитория: проверка Node, зависимости, сборка панели, ярлык.
-# В систему ничего не ставится. Повторный запуск безопасен.
+﻿# Установка и обновление Jarvis в папке репозитория: проверка Node, зависимости, сборка панели, ярлык.
+# В систему ничего не ставится. Повторный запуск безопасен: новое собирается рядом и встаёт на место, только когда готово.
+param([switch]$StartCore)
 $ErrorActionPreference = "Stop"
 $root = $PSScriptRoot
 $app = Join-Path $root "app"
@@ -12,15 +13,35 @@ $version = [version]((& node --version).TrimStart("v").Split("-")[0])
 if ($version -lt [version]"22.18") { Stop-Install "Node.js $version слишком старый: нужен 22.18 или новее. https://nodejs.org" }
 Write-Host "Node.js $version"
 
+$port = if ($env:JARVIS_PORT) { [int]$env:JARVIS_PORT } else { 4780 }
+# Держим порт до конца установки, чтобы ярлык не запустил ядро посреди неё.
+function Start-Guard {
+  $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, $port)
+  $listener.ExclusiveAddressUse = $true
+  try { $listener.Start(); $listener } catch { $null }
+}
+$guard = Start-Guard
+if (-not $guard) {
+  Write-Host "Jarvis ещё работает (порт $port занят). Дождись конца задач и выключи его: значок Jarvis у часов, правый клик, «Выключить Jarvis»." -ForegroundColor Yellow
+  # Ввода нет — установщик запустила программа, и ждать ей нечего
+  if ([Console]::IsInputRedirected) { Stop-Install "Установка не началась. Выключи Jarvis и повтори: powershell -ExecutionPolicy Bypass -File install.ps1" }
+  Write-Host "Жду и продолжу сам. Отменить — Ctrl+C."
+  while (-not ($guard = Start-Guard)) { Start-Sleep -Seconds 1 }
+}
 Push-Location $app
 try {
-  Write-Host "Ставлю зависимости…"
-  & npm.cmd ci --no-audit --no-fund
-  if ($LASTEXITCODE -ne 0) { Stop-Install "npm ci не прошёл: причина выше" }
-  Write-Host "Собираю панель…"
-  & npm.cmd run build
-  if ($LASTEXITCODE -ne 0) { Stop-Install "Сборка не прошла: причина выше" }
-} finally { Pop-Location }
+  & npm.cmd run --silent setup
+  if ($LASTEXITCODE -ne 0) { exit 1 }
+} finally {
+  $guard.Stop()
+  Pop-Location
+}
+
+if ($StartCore) {
+  Push-Location $app
+  try { & npm.cmd start } finally { Pop-Location }
+  exit $LASTEXITCODE
+}
 
 $link = Join-Path $root "Jarvis.lnk"
 $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut($link)

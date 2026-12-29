@@ -2,6 +2,7 @@
 // и слова для экранного диктора. Запись и распознавание — lib/voice.ts, микрофон и панель записи — Dictation.tsx.
 import { useEffect, useRef, type KeyboardEvent as FieldKeyEvent, type RefObject } from "react";
 import { insertAt } from "../lib/insert.ts";
+import { atDesk } from "../lib/phone.ts";
 import { useDictation, type Dictation } from "../lib/voice.ts";
 import { VOICE_KEY, isVoiceKey } from "./Dictation.tsx";
 
@@ -90,7 +91,7 @@ export function useDictationField(field: Field): DictationField {
   }, [open]);
 
   useEffect(() => {
-    if (voice.phase === "recording") latest.current.say(`Идёт запись. ${VOICE_KEY} или Enter — готово, Escape — отмена`);
+    if (voice.phase === "recording") latest.current.say(`Идёт запись.${atDesk(` ${VOICE_KEY} или Enter — готово, Escape — отмена`)}`);
     else if (voice.phase === "transcribing") latest.current.say("Распознаю запись");
   }, [voice.phase]);
   useEffect(() => {

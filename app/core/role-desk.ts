@@ -6,9 +6,11 @@ import type { SettingsPatch } from "./contract.ts";
 import { EFFORTS, validEffort, type Effort } from "./effort.ts";
 import { TIER_WORDS, parseTier, tierRaise, tierRank, tierRef, type Tier } from "./engines/tiers.ts";
 import type { Engine, EngineAsk, Engines } from "./engines/types.ts";
+import { RUN_SWITCHES, cleanSwitches } from "./engines/modes.ts";
 import { fail } from "./errors.ts";
+import { placeOf } from "./mode-rights.ts";
 import type { ModelCatalog } from "./models.ts";
-import { FALLBACKS_MAX, NO_ENGINE, ROLES, ROLE_DEFS, autoRoles, consultTier, isRole, mainEngine, nearestTier, roleRef, splitRoles, type RoleId, type RolePick } from "./roles.ts";
+import { FALLBACKS_MAX, NO_ENGINE, ROLES, ROLE_DEFS, SWITCH_ROLE, autoRoles, consultTier, isRole, mainEngine, nearestTier, roleRef, splitRoles, type RoleId, type RolePick } from "./roles.ts";
 import { route, type Decision, type RouteFacts } from "./route.ts";
 import type { WorkerRole } from "./run-types.ts";
 import type { Settings } from "./schedule.ts";
@@ -270,7 +272,7 @@ export class RoleDesk {
    */
   effort(role: RoleId, model: string, asked?: string | null): Effort | null {
     const own = this.pick(role).effort || this.engines.of(model)?.engine.advice?.[role]?.effort;
-    return this.catalog.pickEffort(model, asked, own ?? "");
+    return this.catalog.pickEffort(model, asked, own ?? "", placeOf(role));
   }
 
   /** Консультант внутри запуска на программе engine: её модель выбранного уровня (именем самой программы) и мышление. */
@@ -412,10 +414,11 @@ export class RoleDesk {
     for (const id of ROLES) {
       const p = (raw as Record<string, unknown>)[id];
       if (p === undefined) continue;
-      const known = ["model", "effort", "fallbacks"];
+      const known = ["model", "effort", "fallbacks", ...(id === SWITCH_ROLE ? ["on"] : [])];
       if (!p || typeof p !== "object" || Array.isArray(p) || Object.keys(p).some((k) => !known.includes(k))) throw fail(`Роль «${ROLE_DEFS[id].title}» — объект: ${known.join(", ")}`);
-      const { model, effort, fallbacks } = p as Record<string, unknown>;
+      const { model, effort, fallbacks, on } = p as Record<string, unknown>;
       const pick = (next.roles[id] = { ...next.roles[id] });
+      if (on !== undefined) this.switches(id, pick, on);
       if (model !== undefined) pick.model = this.modelValue(id, model);
       if (fallbacks !== undefined) pick.fallbacks = this.fallbacksValue(id, fallbacks);
       if (effort !== undefined) pick.effort = this.effortValue(id, effort);
@@ -468,6 +471,14 @@ export class RoleDesk {
     return [...new Set(raw.map((x) => this.catalog.modelValue(x, (m) => this.problem(id as LaunchRole, m))))];
   }
 
+  /** Переключатели роли. Годен ли он модели, решает каждый запуск: у резерва и у следующей модели ответ свой. */
+  private switches(id: RoleId, pick: RolePick, raw: unknown) {
+    const list = cleanSwitches(raw);
+    if (!Array.isArray(raw) || list.length !== raw.length) throw fail(`${ROLE_DEFS[id].title}: переключатели — список из ${RUN_SWITCHES.join(", ")}`);
+    if (list.length) pick.on = list;
+    else delete pick.on;
+  }
+
   private effortValue(id: RoleId, raw: unknown): Effort | "" {
     if (raw === "") return "";
     const { title } = ROLE_DEFS[id];
@@ -479,10 +490,12 @@ export class RoleDesk {
 
   /** Чем уровень не подходит модели роли; null — подходит или модель ещё неизвестна (программа не ответила списком). */
   private unfit(id: RoleId, effort: Effort): string | null {
-    // Программа консультанта у каждого запуска своя: пригодность сверяет запуск
-    const model = id === "consult" ? null : this.model(id);
-    if (model === null || !this.engines.knows(model) || this.catalog.effortAllowed(model, effort)) return null;
-    return `уровень мышления «${effort}» недоступен для модели ${model}: есть ${this.catalog.effortsOf(model).join(", ") || "только «по умолчанию»"}`;
+    // Программа консультанта у каждого запуска своя: пригодность сверяет запуск, а здесь годятся только общие уровни
+    if (id === "consult") return (EFFORTS as readonly string[]).includes(effort) ? null : `неизвестный уровень мышления. Есть: ${EFFORTS.join(", ")} или «по умолчанию»`;
+    const model = this.model(id);
+    if (model === null || !this.engines.knows(model)) return null;
+    const why = this.catalog.effortProblem(model, effort, placeOf(id));
+    return why && why[0]!.toLowerCase() + why.slice(1);
   }
 }
 

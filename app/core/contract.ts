@@ -2,6 +2,7 @@
 // и сам Control, и модули, которым класс не нужен.
 import type { Access } from "./access.ts";
 import type { Attachments } from "./attachments.ts";
+import type { Changes } from "./changes.ts";
 import type { Consultants } from "./consult.ts";
 import type { Drafts } from "./drafts.ts";
 import type { ClaudeDeps } from "./engines/claude.ts";
@@ -9,15 +10,19 @@ import type { Tier } from "./engines/tiers.ts";
 import type { Engine, EngineLimit } from "./engines/types.ts";
 import type { EngineLimitsView, Limits, Measured } from "./limits.ts";
 import type { FoldersPatch } from "./folders.ts";
+import type { SessionRecord } from "./history.ts";
 import type { Machine } from "./machine.ts";
 import type { McpConfig } from "./mcp.ts";
+import type { ModeView } from "./mode-rights.ts";
 import type { Project } from "./projects.ts";
 import type { Resources } from "./resources.ts";
 import type { Verdict } from "./review.ts";
 import type { Mode, RunItem, WorkerRole } from "./run-types.ts";
 import type { RoleId, RolePick } from "./roles.ts";
 import type { ArsenalPrefs, AutonomyMode, ProjectStatus, Settings } from "./schedule.ts";
+import type { Thumbs } from "./thumbs.ts";
 import type { Vault } from "./vault.ts";
+import type { Viewer } from "./viewer.ts";
 
 /** Ответ ядра на разбор «От тебя»: отправку (sent, to) или сохранение (saved — сколько ждёт следующего сообщения, по ведущим). */
 export interface ReviewOutcome {
@@ -75,6 +80,7 @@ export interface SettingsPatch extends FoldersPatch {
   browser?: { on?: boolean };
   /** Движки исполнителя: id → включить или выключить. Только из панели владельца: в self_config этого поля нет. */
   engines?: Record<string, { on?: boolean }>;
+  engineMinEffort?: Record<string, string>;
   /** Назначение уровней моделей движка: id → уровень → семья или null; null вместо объекта — вернуть умолчание реестра. Только из панели владельца: в self_config этого поля нет. */
   engineTiers?: Record<string, Partial<Record<Tier, string | null>> | null>;
   /** Свой порог лимита движка: id → порог или null (вернуть порог реестра). Только из панели владельца: в self_config этого поля нет. */
@@ -95,6 +101,7 @@ export interface SettingsPatch extends FoldersPatch {
   arsenal?: Partial<ArsenalPrefs>;
   /** Проверка версий программ раз в сутки. Только из панели владельца: в self_config этого поля нет. */
   updateCheck?: boolean;
+  autoCleanup?: boolean;
 }
 
 /**
@@ -109,7 +116,10 @@ export interface ModelOption {
   value: string;
   label: string;
   hint: string;
+  /** Уровни мышления, которые на модели можно включить хоть где-то. Все режимы с ценой и причинами — modes. */
   efforts: string[];
+  minEffort?: string;
+  modes: ModeView[];
   group: string;
   /** Почему модель не годится ведущему и модели разведки (leadProblem); нет поля — годится. Считает ядро, панель только показывает. */
   leadWhy?: string;
@@ -142,6 +152,7 @@ export interface EngineInfo {
   card: boolean;
   /** Свой порог лимита подписки (%), у движка со своим порогом в реестре; нет — действует общий engineGuardPct. */
   guardPct?: number;
+  minEffort?: string;
   /** Назначение уровней, которое владелец меняет в настройках: семья на каждом уровне (null — без уровня) и семьи на выбор. */
   tiers?: { picks: Record<Tier, string | null>; families: string[] };
 }
@@ -151,6 +162,7 @@ export interface EngineInfo {
  * until — когда откроется выбор, закрытый квотой; waiting — подходящего резерва нет, ход или запуск ждёт сброса выбора.
  */
 export interface RouteView {
+  modelVersion?: string;
   model: string | null;
   label?: string;
   why: string;
@@ -196,10 +208,12 @@ export interface LeadView {
 }
 
 export interface ControlDeps {
-  emit: (type: "runs" | "run-item" | "navigate" | "tasks" | "leads" | "alarms" | "roles", payload: unknown, transient?: boolean) => void;
+  emit: (type: "runs" | "run-item" | "navigate" | "tasks" | "leads" | "alarms" | "roles" | "models", payload: unknown, transient?: boolean) => void;
   projects: () => Project[];
   liveState: () => unknown;
   searchSessions: (q: string, limit: number) => string;
+  /** Запись сессии из индекса истории: из неё продолжают разговор (core/resume.ts). Нет — продолжать нечего. */
+  sessionRecord?: (id: string) => SessionRecord | undefined;
   buildPages: () => Promise<string>;
   /** Показания из события лимита запуска: общее недельное окно и окна отдельных моделей (Fable). */
   onRateLimit: (m: Measured) => void;
@@ -210,6 +224,8 @@ export interface ControlDeps {
   allowDomain?: (host: string) => void;
   weeklyLimitPct?: () => number | null;
   onNotice?: (n: ControlNotice) => void;
+  /** Список проблем ядра управления (Control.problems) изменился: журнал не читается или не пишется. */
+  onProblems?: () => void;
   /**
    * Память машины (core/machine.ts): без неё запуск по памяти не ждёт и тревоги нет — так в проверках, которые не про
    * память, настоящая память машины их не трогает.
@@ -235,10 +251,15 @@ export interface ControlDeps {
   vault?: Vault;
   /** Вложения владельца: модели получают их блоками в сообщении, инструментом attachment или копией в папке проекта. */
   attachments?: Attachments;
+  /** Файлы с диска для карточек в разговоре (show_files) и их миниатюры. Без них инструмент отвечает отказом. */
+  viewer?: Pick<Viewer, "toShow">;
+  thumbs?: Pick<Thumbs, "get">;
   /** Внешние модели-консультанты. Без них инструмент consult отвечает отказом, остальное работает как обычно. */
   consultants?: Consultants;
   /** Черновики правок от консультантов. Без хранилища инструмент draft отвечает отказом. */
   drafts?: Drafts;
+  /** Журнал правок исполнителей (core/changes.ts): без него разбор изменений показывает дифф без возврата. */
+  changes?: Changes;
   /** Подмена Agent SDK у движка Claude Code в проверках. */
   query?: ClaudeDeps["query"];
   /** Готовый список движков вместо штатного. Подмена в проверках: чужая программа из них не запускается. */
@@ -263,6 +284,9 @@ export interface ControlDeps {
   /** Потолок ожидания фоновой команды исполнителя и запас до нового хода после неё. Подмена в проверках. */
   bgWaitMs?: number;
   bgGraceMs?: number;
+  /** Ход по Workflow, закончившемуся посреди реплики, и подтверждение его остановки (FLOW_GRACE_MS, FLOW_STOP_MS в core/runner.ts). Подмена в проверках. */
+  flowGraceMs?: number;
+  flowStopMs?: number;
   /** Пауза перед повтором запроса списка субагентов у программы. Подмена в проверках. */
   agentsRetryMs?: number;
   /** Окно склейки отчётов исполнителей, мс. Подмена в проверках: ноль — отчёт уходит сразу. */
@@ -286,4 +310,4 @@ export interface ControlDeps {
 export type ProposalItem = Extract<RunItem, { k: "proposal" }>;
 
 /** Вход делегирования ведущего (dispatch_worker). */
-export type DispatchArgs = { project: string; writeFiles?: string[]; role: WorkerRole; task: string; title?: string; model?: string; effort?: string; mode?: Mode; why?: string; attachments?: string[]; files?: string[]; browser?: boolean; spec?: string; mcp?: string[]; continueOf?: string };
+export type DispatchArgs = { project: string; writeFiles?: string[]; role: WorkerRole; task: string; title?: string; model?: string; effort?: string; speed?: "fast"; modes?: string[]; mode?: Mode; why?: string; attachments?: string[]; files?: string[]; browser?: boolean; spec?: string; mcp?: string[]; continueOf?: string };

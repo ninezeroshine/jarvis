@@ -7,17 +7,20 @@
 // не-Claude переводит свой протокол в это подмножество, а на запрос разрешения зовёт options.canUseTool — тот же
 // decideTool, что у Claude. Поэтому карточки, жёсткий список и правила ядра у всех движков одни.
 import { isDeepStrictEqual } from "node:util";
-import type { Options, PermissionMode, SDKMessage, SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
+import type { Capture } from "../capabilities.ts";
+import type { McpServerStatus, Options, PermissionMode, RewindFilesResult, SDKControlGetContextUsageResponse, SDKMessage, SDKUserMessage, SlashCommand } from "@anthropic-ai/claude-agent-sdk";
 import type { Effort } from "../effort.ts";
 import type { QuotaSignal } from "../quota.ts";
 import { NO_ENGINE, type RoleId } from "../roles.ts";
+import { levelModes, type EngineMode, type RunModes } from "./modes.ts";
 import { parseTier, type Tier } from "./tiers.ts";
 
 /**
  * Событие потока движка для Run: подмножество сообщений Agent SDK и сигнал квоты, который адаптер собирает из
  * протокола своей программы (у Claude Code — из rate_limit_event). Сырое событие лимита программы в Run не идёт.
  */
-export type EngineEvent = SDKMessage | { type: "quota"; signal: QuotaSignal } | EngineFailure | DeliveryEvent | WindowEvent;
+export type EngineEvent = SDKMessage | { type: "quota"; signal: QuotaSignal } | EngineFailure | DeliveryEvent | WindowEvent
+  | { type: "context"; used: number } | { type: "commands" };
 
 /** Окно контекста модели разговора, токенов: программа назвала его в расходе хода. Приходит при первом ходе и при смене. */
 export interface WindowEvent {
@@ -30,6 +33,10 @@ export interface DeliveryEvent {
   type: "delivery";
   attempts: string[];
   state: "accepted" | "rejected" | "uncertain" | "reviewed" | "interrupted";
+  /** Явный отказ до начала хода. Слова владельца возвращаются в поле, повторно не отправляются. */
+  declined?: { reason: string };
+  /** Уровень мышления, который программа приняла или отклонила вместе с ходом. По нему Run решает, вернуть ли прежний. */
+  effort?: string | null;
 }
 
 /**
@@ -37,26 +44,73 @@ export interface DeliveryEvent {
  * маршрут. Run читает из него квоту и вход: сбой хода после failure quota — обрыв вида quota, после auth — вида auth
  * (TurnCut в core/run-types.ts); сам сбой он видит прежней формой — репликой с isApiErrorMessage и итогом.
  * auth — программа не вошла в подписку: слова одни у всех программ (signInText в core/engines/signin.ts), повтор не поможет.
+ * policy — поставщик модели отклонил запрос по своим правилам: обрыв вида refusal, повтор не поможет. network — сбой
+ * сервера модели или связи с ним. Чего адаптер не узнал, то other: виноватого за него никто не назначает.
  */
 export interface EngineFailure {
   type: "failure";
-  kind: "auth" | "quota" | "model" | "network" | "cancelled" | "other";
+  kind: "auth" | "quota" | "policy" | "model" | "network" | "cancelled" | "other";
   text: string;
+  /** Тема правил, по которым отказано (policy), если программа её назвала: cyber, bio. */
+  category?: string;
 }
 
+/**
+ * Просьбы к живому процессу, которые умеет не каждая программа. Что умеет эта, говорят EngineTraits.live и RunView.can; зовёт
+ * их Run.live — со сроком ответа и словами вместо ошибки.
+ */
+export interface EngineLive {
+  /** Увести в фон команду или субагента, которых запустил этот вызов. false — такой идущей задачи нет; фон выключен — исключение. */
+  backgroundTasks(toolUseId: string): Promise<boolean>;
+  /** Вернуть файлы к реплике владельца (uuid); dryRun — только назвать, что изменится. Нужен Options.enableFileCheckpointing. */
+  rewindFiles(uuid: string, opts?: { dryRun?: boolean }): Promise<RewindFilesResult>;
+  /** Отозвать сообщение из очереди программы. false — она его уже взяла. */
+  cancelMessage(uuid: string): Promise<boolean>;
+  /** Команды и скиллы, которые программа принимает через «/». */
+  supportedCommands(): Promise<SlashCommand[]>;
+  mcpServerStatus(): Promise<(McpServerStatus | { name: string; status: "unknown" })[]>;
+  /** Не поднялся — исключение. */
+  reconnectMcpServer(name: string): Promise<void>;
+  /** Контекст по частям. summary — по последнему ответу модели, без запросов на подсчёт токенов. */
+  getContextUsage(opts?: { detail?: "summary" | "full" }): Promise<SDKControlGetContextUsageResponse>;
+}
+/** Сжатие идёт отдельным ходом через вход движка. Ветка — через историю. */
+export type LiveMethod = keyof EngineLive | "compact" | "compactHint" | "branch";
+
 /** Живой процесс движка: поток сообщений для Run и то немногое, чем Run им управляет. */
-export interface EngineSession extends AsyncIterable<EngineEvent> {
+export interface EngineSession extends AsyncIterable<EngineEvent>, Partial<EngineLive> {
+  /** Для программ, объявляющих команды динамически. */
+  canCompact?(): boolean;
+  // Отказ программы на просьбу (прервать, сменить режим, модель, уровень) — исключением: Run называет его владельцу
   /** Прервать идущий ход. Процесс остаётся жив. */
   interrupt(): Promise<void>;
   /** Снять процесс: конец ввода, затем принудительно. */
   close(): void;
-  setPermissionMode(mode: PermissionMode): Promise<void>;
+  /** Сменить режим; ответ — режим, который теперь действует, когда программа его назвала. */
+  setPermissionMode(mode: PermissionMode): Promise<PermissionMode | undefined>;
   /** Сменить модель на лету; undefined — модель программы по умолчанию. Нет метода — смена действует со следующего процесса. */
   setModel?(model: string | undefined): Promise<void>;
   /** Сменить уровень мышления на лету; null — уровень самой модели. */
   setEffort?(effort: string | null): Promise<void>;
+  /**
+   * Сменить уровень, скорость и переключатели одним вызовом: по отдельности одно сбросило бы другое. Есть этот метод — ядро
+   * зовёт только его, setEffort программе не нужен; нет — ни переключателей, ни скоростей у программы нет.
+   */
+  setModes?(modes: RunModes): Promise<void>;
+  /**
+   * На чём программа пойдёт дальше: после своих настроек и понижения под модель. why — почему просимого переключателя среди
+   * включённых нет. Нет метода — действующим считается то, что просили.
+   */
+  modesNow?(): Promise<{ effort: string | null; on: readonly string[]; why?: string }>;
   /** Субагенты, которых видит программа, и их модели (псевдоним, полный id, inherit или нет поля). Нет метода — субагентов нет. */
   agents?(): Promise<{ name: string; model?: string }[]>;
+  /** Остановить одного субагента или фоновую команду, не прерывая ход: конец придёт событием task_notification. Нет метода — программа не умеет. */
+  stopTask?(taskId: string): Promise<void>;
+  /**
+   * Забрать подсказки ядра (ответы перехвата PostToolUse), которых модель до конца хода не увидела; сама сессия их больше
+   * не отправит. Нет метода — подсказки у программы не застревают: идут с ответом инструмента или следующим ходом.
+   */
+  unheard?(): string[];
 }
 
 /**
@@ -73,8 +127,17 @@ export interface EngineProcHooks {
  * песочницей выбирает по ней её режим (у Codex — только чтение для разведки и плана); остальные движки поле не читают.
  */
 export interface EngineRunInfo {
+  job?: Pick<import("../long.ts").LongJob, "admit" | "sleep" | "sample">;
+  guardPct?: () => number;
+  note?: (text: string) => void;
+  /** Общий для сменяющих друг друга процессов запуска. Строка — остановку подтвердить не удалось. */
+  shutdown?: { pending?: Promise<string | null>; recheck?: () => Promise<string | null>; holding?: boolean };
+  /** Процессы, которые команды запуска отпустили работать отдельно и которые переживут его остановку, — именами (Resources.loose). */
+  loose?: () => Promise<string[]>;
   kind: "jarvis" | "worker";
   role: "inspect" | "plan" | "work" | null;
+  /** Переключатели запуска, включённые к подъёму процесса (id режимов); уровень едет в options.effort. */
+  modes?: readonly string[];
   usage?: (session: string, total: Record<string, unknown> | null) => void;
 }
 
@@ -89,6 +152,7 @@ export type EngineQuery = (p: { prompt: AsyncIterable<SDKUserMessage>; options: 
  * (WindowEvent); null — ходов ещё не было.
  */
 export interface EngineModel {
+  resolved?: string;
   id: string;
   title: string;
   hint: string;
@@ -142,6 +206,8 @@ export interface EngineTraits {
   worker: boolean;
   /** Принимает MCP-серверы владельца в набор запуска (параметр mcp у dispatch_worker). Нет — явная просьба о сервере даёт отказ до старта. */
   ownerMcp: boolean;
+  /** О чём можно просить живую программу (EngineLive). Нет поля — ни о чём из этого. */
+  live?: readonly LiveMethod[];
   /** Принимает PDF вложением как есть. Нет поля — нет: ядро отдаёт такой программе путь к файлу или его текст. */
   nativePdf?: boolean;
   /**
@@ -246,6 +312,13 @@ export interface Engine {
   models(force?: boolean): Promise<EngineModel[]>;
   /** Уровни мышления модели по последнему списку программы. */
   efforts(model: string): readonly string[];
+  /** Нижняя граница обычного мышления программы с учётом выбора владельца. */
+  readonly minEffort?: string;
+  /**
+   * Режимы модели — уровни, скорости, переключатели — с расходом и причиной, почему режим сейчас недоступен. null — программа
+   * список ещё не отдала. Кому режим можно, движок не решает (core/mode-rights.ts). Нет метода — только уровни из efforts.
+   */
+  modes?(model: string): EngineMode[] | null;
   /** Какой уровень мышления брать роли, пока владелец не выбрал свой, и почему. Нет роли — уровень самой модели. */
   advice?: Partial<Record<RoleId, { effort: Effort; why: string }>>;
   /**
@@ -256,6 +329,8 @@ export interface Engine {
   available(): Promise<{ ok: true; auth?: string } | { ok: false; error: string }>;
   /** Остаток лимита подписки; null — программа его сейчас не отдала. Нет метода — движок лимит не показывает. */
   limits?(): Promise<EngineLimit[] | null>;
+  long?: import("../long-types.ts").LongEngine;
+  jobReading?(): import("../long-types.ts").Reading | null;
   /**
    * Недельный лимит подписки ведёт само ядро (core/limits.ts): замер статусной строки, событий хода и служебного процесса;
    * порог у неё общий (Settings.limitGuardPct), limits у неё нет. Нет поля — лимит отдаёт программа, порог у неё свой.
@@ -263,8 +338,12 @@ export interface Engine {
   metered?: true;
   /** Лимит, который программа отдала по чужому запросу (консультант той же подписки): ядро записывает его как замер. */
   watchLimits?(fn: (list: EngineLimit[]) => void): void;
-  /** Слушать новый список моделей, который программа отдала в фоне: models() к этому времени уже ответил прежним. */
+  /** Слушать новый список моделей или новые слова о режимах, пришедшие в фоне: models() и modes() к этому времени уже ответили прежним. */
   watchModels?(fn: () => void): void;
+  /** Полный ответ вошедшей программы для сравнения версий. Не поднимает сессию. */
+  watchCapabilities?(fn: Capture): void;
+  /** Имена запросов, которые ядро использует. Исчезновение любого из них требует проверки совместимости. */
+  usedMethods?: readonly string[];
   /** Чья подписка у этого лимита, словами для карточки порога: «Google». Нет поля — название программы. */
   account?: string;
   /** Виды серверов MCP владельца, которые программа принимает (transport в core/mcp.ts). Нет поля — все. */
@@ -296,6 +375,8 @@ export interface Engine {
 
 /** Состояние подписки программы для карточки в настройках. */
 export interface EngineStatus {
+  /** Программа явно закрыла основной лимит подписки. */
+  exhausted?: string;
   /** Программа есть на компьютере. У Claude — команда claude в терминале, которой входят; вход уже есть — она не нужна. */
   installed: boolean;
   /** Чем поставить и чем войти, словами: команда или ссылка. login null — вход есть в самой карточке (Engine.login). */
@@ -520,6 +601,18 @@ export class Engines {
     if (hit) return hit.engine.efforts(hit.model);
     const { engine, rest } = this.split(model);
     return engine?.id === BARE_ENGINE ? engine.efforts(rest) : [];
+  }
+
+  /**
+   * Режимы модели или ссылки на уровень: ссылка сначала становится моделью. null — программа списка ещё не отдала, и что
+   * умеет модель, ядро не знает; модели, которой не знает никто, — пусто (голое имя — как у efforts).
+   */
+  modes(ref: string): EngineMode[] | null {
+    const model = this.resolve(ref);
+    if (model === null && this.cold(this.idOf(ref))) return null;
+    const { engine, rest } = this.split(model ?? ref);
+    if (!engine || (model === null && engine.id !== BARE_ENGINE)) return [];
+    return engine.modes ? engine.modes(rest) : levelModes(engine.efforts(rest));
   }
 
   /**

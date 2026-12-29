@@ -1,29 +1,38 @@
 // Формы ответов ядра (core/main.ts). Ядро — источник правды, здесь только описание.
 import type { Access } from "../../../core/access.ts";
+import type { LiveMethod } from "../../../core/engines/types.ts";
+import type { ModeView } from "../../../core/mode-rights.ts";
+import type { ShownFile, TurnPicked } from "../../../core/run-types.ts";
 import type { deliveryLabels, WorkResult, WorkStats } from "../../../core/work-types.ts";
+export type { ShownFile, TurnPicked };
 
+/** Строка списка сессий: только то, что видно в списках. Текст промптов ищет ядро (lib/session-search.ts). */
 export interface SessionSummary {
+  program?: string;
+  messagesOnly?: boolean;
+  window?: number;
+  turn?: "working" | "waiting" | "done" | "aborted";
   id: string;
   project: string;
   title: string;
-  titleSource: "custom" | "agent" | "ai" | "summary" | "prompt" | "none";
-  firstPrompt: string | null;
-  lastPrompt: string | null;
-  startedAt: number | null;
   lastAt: number | null;
   prompts: number;
   replies: number;
   model: string | null;
   context: number;
-  contextPeak: number;
-  outputTokens: number;
-  compactions: number;
   subagents: number;
-  entrypoint: string | null;
-  sizeMB: number;
 }
 
 export interface SessionDetail extends SessionSummary {
+  titleSource: "custom" | "agent" | "ai" | "summary" | "prompt" | "none";
+  firstPrompt: string | null;
+  lastPrompt: string | null;
+  startedAt: number | null;
+  contextPeak: number;
+  outputTokens: number;
+  compactions: number;
+  entrypoint: string | null;
+  sizeMB: number;
   cwd: string | null;
   gitBranch: string | null;
   version: string | null;
@@ -36,6 +45,11 @@ export interface SessionDetail extends SessionSummary {
   lastReply: string | null;
 }
 
+/** Можно ли продолжить сессию из истории и что при этом произойдёт (ResumeView в core/resume.ts). */
+export type ResumeView =
+  | { can: false; why: string; runId?: string }
+  | { can: true; title: string; cwd: string; moved?: string; tokens: number | null; program: string; compactAt: number | null };
+
 export interface Pulse {
   t: number;
   k: "tool" | "reply" | "prompt";
@@ -43,15 +57,18 @@ export interface Pulse {
 }
 
 export interface Live {
-  pid: number;
+  program?: string;
+  window?: number;
+  pid: number | null;
   sessionId: string;
   name: string | null;
   cwd: string;
-  state: "working" | "turn";
+  state: "working" | "waiting" | "turn";
   since: number;
   entrypoint: string | null;
   version: string | null;
   startedAt: number | null;
+  quiet?: boolean;
   doing: string | null;
   lastReply: string | null;
   lastAt: number | null;
@@ -75,6 +92,9 @@ export type ProjectStatus = "active" | "pinned" | "paused" | "archived";
 export type RunStatus = "queued" | "working" | "waiting" | "idle" | "error" | "stopped";
 
 export interface RunView {
+  modelVersion?: string;
+  checksResult?: { runId: string; resultId: string };
+  long?: import("../../../core/long-types.ts").LongState;
   id: string;
   taskId?: string;
   requirementVersion?: number;
@@ -92,11 +112,21 @@ export interface RunView {
   effort?: string | null;
   /** Уровень, который Claude Code назвал применённым при старте процесса; есть, только если процесс его прислал. */
   appliedEffort?: string;
+  /** Уровень идущего хода, поднятый на него одного («Подумать глубже»). */
+  turnEffort?: string;
+  /** Включённые переключатели запуска (id режимов); нет поля — ни одного. */
+  on?: string[];
+  /** Место Workflow, одно на весь Jarvis, сейчас у этого запуска. */
+  flow?: true;
+  /** Модель, которая ведёт этот ход вместо model: своя отказалась отвечать. */
+  standIn?: string;
   mode: Mode;
   status: RunStatus;
   createdAt: number;
   updatedAt: number;
   sessionId: string | null;
+  /** Из какой сессии истории продолжен запуск (RunOrigin в core/run-types.ts); at — ветка от этой реплики. */
+  origin?: { sessionId: string; title: string; t: number; at?: string };
   ctx: number;
   /** Окно контекста модели этого запуска в токенах; null или нет поля — Snapshot.contextWindow. */
   ctxWindow?: number | null;
@@ -106,6 +136,12 @@ export interface RunView {
   waitingFor?: string | null;
   suggestion: string | null;
   doing: string | null;
+  /** Когда начался идущий ход и какой его шаг идёт сейчас; нет поля — ход не идёт или ядро этого не прислало. */
+  turnAt?: number;
+  step?: { id: string; text: string; t: number };
+  /** О чём можно просить программу этого запуска (EngineLive в core/engines/types.ts): кнопки — по этому списку, не по имени программы. Нет поля — ни о чём. */
+  can?: LiveMethod[];
+  asleep?: true;
   error: string | null;
   /** Действующие разрешения владельца «до конца запуска». Ядро, запущенное до этой сборки, поля не присылает. */
   grants?: { rule: string; tool: string }[];
@@ -245,7 +281,7 @@ export interface SpecData {
 export interface AskQuestion {
   question: string;
   header: string;
-  options: { label: string; description: string }[];
+  options: { label: string; description: string; preview?: string }[];
   multiSelect: boolean;
 }
 
@@ -258,24 +294,59 @@ export interface SuggestedAction {
   primary?: boolean;
 }
 
+/** Правка файла у шага: счёт строк и дифф. Нет text — в журнале не хранится, cut — обрезан; целиком — fetchStep. */
+export interface StepDiff { add: number; del: number; text?: string; cut?: true }
+/** Агент и ход Workflow (core/step-task.ts): phase — номер в phases, -1 — вне фаз; wait — ждёт свободного места. */
+export interface FlowAgent { n: number; name: string; phase: number; state: "wait" | "run" | "ok" | "err" | "stopped"; start?: number; ms?: number; now?: string; tools?: number; tokens?: number; why?: string }
+/** total и done — по всем агентам, agents — не больше сорока. */
+export interface Flow { phases: { title: string; total: number; done: number }[]; total: number; done: number; agents: FlowAgent[] }
+/** Субагент, фоновая команда или Workflow шага (core/step-task.ts). ms нет, пока задача идёт. */
+export interface StepTask {
+  id: string;
+  kind: "agent" | "shell" | "workflow";
+  state: "run" | "ok" | "err" | "stopped";
+  start: number;
+  ms?: number;
+  bg?: true;
+  who?: string;
+  what: string;
+  prompt?: string;
+  now?: string;
+  tools?: number;
+  tokens?: number;
+  result?: string;
+  flow?: Flow;
+}
+export interface TodoLine { id: string; text: string; state: "todo" | "doing" | "done" }
+
 export type RunItem =
-  | { k: "user"; id: string; t: number; text: string; files?: FileRef[] }
-  | { k: "text"; id: string; t: number; text: string; streaming: boolean }
+  // miss — wait: модель реплику ещё не видела; lost: процесс кончился раньше, уйдёт со следующим сообщением
+  // uuid (и у ответа агента) — номер реплики в сессии программы: по нему отзыв, откат файлов и ветка
+  // returned — программа отказалась начать ход: текст и файлы вернулись в поле ввода (lib/draft.ts)
+  | { k: "user"; id: string; t: number; text: string; longService?: "continue" | "notice"; files?: FileRef[]; miss?: "wait" | "lost" | "returned"; uuid?: string; /** Слово ultracode в реплике владельца: Ultra Code на этот ход. */ ultra?: true; /** У возвращённой реплики: что владелец выбрал на этот ход. */ pick?: TurnPicked }
+  | { k: "text"; id: string; t: number; text: string; streaming: boolean; uuid?: string }
   // images — картинки из ответа инструмента (что увидел агент): ссылки на копии, которые сохранило ядро; origin — откуда они;
   // imagesLost — почему часть не сохранена
-  | { k: "tool"; id: string; t: number; name: string; target: string; status: "run" | "ok" | "err"; preview?: string; images?: FileRef[]; origin?: SeenOrigin; imagesLost?: string }
+  // file и line — файл шага целиком и строка чтения: клик по имени открывает просмотр; status cut — шаг оборвался вместе с процессом
+  | { k: "tool"; id: string; t: number; name: string; target: string; file?: string; line?: number; status: "run" | "ok" | "err" | "cut"; preview?: string; images?: FileRef[]; origin?: SeenOrigin; imagesLost?: string; diff?: StepDiff; task?: StepTask; /** Вызов Agent, чей субагент сделал этот шаг. */ parent?: string }
+  // Файлы, которые агент приложил к ответу (show_files): размер и время — на момент показа
+  | { k: "files"; id: string; t: number; files: ShownFile[] }
+  // Мысль агента (сводка программы); ms — сколько думал, если программа отдала её потоком
+  | { k: "think"; id: string; t: number; text: string; streaming: boolean; ms?: number }
+  // План агента: один на запуск, закреплён над лентой
+  | { k: "todos"; id: "todos"; t: number; items: TodoLine[] }
   | { k: "ask"; id: string; t: number; questions: AskQuestion[]; answers?: Record<string, string>; state: "open" | "answered" | "expired" }
   // runGrant — что с этой карточки можно разрешить до конца запуска: программы деплоя или сайт для загрузки файлов
   // (runGrantRule есть только у загрузки); hint — почему разрешение не подошло
   // runGrantWhat — у категории рутины (серверы, чтение вне проекта) что разрешается, словами: кнопка подписывается им
-  | { k: "permission"; id: string; t: number; tool: string; title: string; detail: string; state: "open" | "allowed" | "denied" | "expired"; by?: Access; runGrant?: string[]; runGrantRule?: string; runGrantWhat?: string; hint?: string }
+  | { k: "permission"; id: string; t: number; tool: string; title: string; detail: string; state: "open" | "allowed" | "denied" | "expired"; by?: Access; runGrant?: string[]; runGrantRule?: string; runGrantWhat?: string; hint?: string; /** Почему программа спрашивает, её словами. */ reason?: string; /** Разрешать одной клавишей нельзя. */ noQuick?: true; /** Разрешить издалека: home — нельзя, proof — с отпечатком. */ away?: "home" | "proof"; diff?: StepDiff }
   // held — план утверждён, но правки ждут, пока в папке проекта закончит исполнитель другого ведущего (blockedBy в снимке)
   | { k: "plan"; id: string; t: number; plan: string; state: "open" | "approved" | "revise" | "expired"; feedback?: string; held?: true }
   // spec — мини-ТЗ, с которым пойдёт запуск: карточка показывает его текст. expired — помощник, чья карточка, закрыт
-  | { k: "proposal"; role?: WorkerRole; id: string; t: number; projectId: string; project: string; task: string; title: string; model: string; requested?: string; selected?: string; offer?: { guard: string | null; access: Access }; effort?: string; mode: Mode; why: string; state: "open" | "started" | "declined" | "expired"; runId?: string; browser?: boolean; spec?: SpecData & { id: string } }
+  | { k: "proposal"; role?: WorkerRole; id: string; t: number; projectId: string; project: string; task: string; title: string; model: string; requested?: string; selected?: string; offer?: { guard: string | null; access: Access }; effort?: string; /** Скорость первого хода. */ speed?: "fast"; /** Переключатели, с которыми пойдёт запуск. */ modes?: string[]; mode: Mode; why: string; state: "open" | "started" | "declined" | "expired"; runId?: string; browser?: boolean; spec?: SpecData & { id: string } }
   // Черновик правок от консультанта; id — идентификатор черновика, по нему панель читает дифф. error — почему не собран, problem — почему клик не лёг на проект
   | { k: "draft"; id: string; t: number; consultant: string; title: string; projectId: string; project: string; task: string; state: "running" | "ready" | "failed" | "applied" | "reverted" | "declined"; effort?: string; summary?: string; files?: DraftFileView[]; patch?: FileRef; error?: string; problem?: string }
-  | { k: "delegation"; outcome?: WorkResult; id: string; t: number; runId: string; projectId: string; project: string; title: string; role: WorkerRole; model: string; requested?: string; effort?: string; state: "queued" | "running" | "waiting" | "done" | "error" | "stopped"; summary?: string }
+  | { k: "delegation"; outcome?: WorkResult; id: string; t: number; runId: string; projectId: string; project: string; title: string; role: WorkerRole; model: string; requested?: string; effort?: string; /** Переключатели запуска (id режимов). */ on?: string[]; state: "queued" | "running" | "waiting" | "done" | "error" | "stopped"; summary?: string }
   | { k: "actions"; id: string; t: number; title?: string; items: SuggestedAction[]; picked?: number }
   // Лист опроса Джарвиса; closedWhy — почему закрыт без ответа (владелец, новый разговор)
   // wave — номер листа по задаче (второй — уточнение); у листов до 2026-11-25 его нет
@@ -286,15 +357,18 @@ export type RunItem =
   // Пересменка ведущего: что перенесено из прошлого разговора from и почему (why), pack — текст, который ушёл модели;
   // restored — разговор, в который владелец вернул прошлую сессию
   | { k: "handoff"; id: string; t: number; lead: string; from: string; why: "auto" | "manual"; ctx: number; pauseMin: number | null; summary: string; pack: string; said?: string[]; restored?: string; points?: string[]; program?: string }
+  // Начат новый разговор: прошлый (from) сохранён, title — чем его назвать; restored — его уже вернули
+  | { k: "past"; id: string; t: number; lead: string; from: string; title: string; ctx: number; restored?: string }
   // Отчёт исполнителя или черновика в ленте ведущего: тот же текст, что ушёл модели; from — запуск или черновик.
-  // wait — отчёт ещё ждёт остальных исполнителей (пачка отчётов): срок и кто его разберёт
-  | { k: "report"; reportId?: string; attempt?: string; delivery?: keyof typeof deliveryLabels; id: string; t: number; from: string; title: string; text: string; wait?: { until: number; by: string; why?: string } }
+  // wait — отчёт ещё ждёт остальных исполнителей (пачка отчётов): срок и кто его разберёт; files — что исполнитель приложил
+  | { k: "report"; reportId?: string; attempt?: string; delivery?: keyof typeof deliveryLabels; id: string; t: number; from: string; title: string; text: string; wait?: { until: number; by: string; why?: string }; files?: ShownFile[] }
   // Письмо между ведущими: копия у отправителя (out) и у получателя (in). state — только у входящего: unread — модель
   // получателя его не видела, read — ушло ей с ходом, moved — уехало в новый разговор получателя
   | { k: "letter"; id: string; t: number; from: string; fromName: string; to: string; toName: string; text: string; dir: "in" | "out"; state?: "unread" | "read" | "moved" }
   // grant — команда прошла по разрешению владельца «до конца запуска», а не по белому списку безопасных
   // by и rule — вызов пропустил уровень допуска вкладки (Авто или Турбо), а не белый список: какой уровень и по какому правилу
-  | { k: "auto"; id: string; t: number; tool: string; command: string; label: string; grant?: string; by?: Access; rule?: string }
+  // step — id шага этого вызова (в старых журналах поля нет)
+  | { k: "auto"; id: string; t: number; tool: string; command: string; label: string; step?: string; grant?: string; by?: Access; rule?: string }
   | { k: "note"; id: string; t: number; tone: "plain" | "lime" | "amber" | "coral"; text: string }
   // Исполнители, оборванные перезапуском ядра: «Продолжить оборванные (N)» (core/runner.ts)
   | { k: "resume"; id: string; t: number; runs: { id: string; title: string; lead: string; wait?: boolean }[]; state: "open" | "done" | "expired"; started?: number }
@@ -350,6 +424,7 @@ export interface StepDetail {
   err?: boolean;
   images?: number;
   source?: "transcript" | "saved";
+  diff?: StepDiff;
   sub?: boolean;
 }
 /** Описание вложения из ядра. encoding — кодировка исходного текста; masked — сколько ключей хранилища заменено. */
@@ -467,6 +542,7 @@ export interface TimelineEvent {
  * выбор (пусто — идёт выбор), until — когда откроется выбор, закрытый квотой; waiting — резерва нет, ждёт сброса выбора.
  */
 export interface RouteView {
+  modelVersion?: string;
   model: string | null;
   label?: string;
   why: string;
@@ -511,6 +587,7 @@ export interface Settings {
   /** Папка памяти, выбранная владельцем; нет — обычное место. Работает после перезапуска ядра, до него отличается от FoldersView.memory. */
   memoryDir?: string;
   projectStatus: Record<string, Exclude<ProjectStatus, "active">>;
+  pinnedSessions?: string[];
   /** Сайты, страницы которых Джарвис открывает без вопроса. */
   webDomains?: string[];
   /** Браузер агентов (профиль Chrome «Агенты Jarvis»): выключатель. Ядро до этой сборки поля не присылает. */
@@ -531,6 +608,8 @@ export interface Settings {
   setupDone?: boolean;
   /** Раз в день сверять версии программ. */
   updateCheck?: boolean;
+  autoCleanup?: boolean;
+  cleanupSummary?: string;
 }
 
 /** Уровень модели — core/engines/tiers.ts: старшая, рабочая, лёгкая. */
@@ -545,6 +624,8 @@ export interface RolePick {
   effort: string;
   /** Резервы по порядку: на них роль переходит, когда кончился лимит. Пусто — ждать сброса. */
   fallbacks: string[];
+  /** Переключатели запусков роли; бывают только у «Работы». */
+  on?: string[];
 }
 export interface RoleView {
   id: RoleId;
@@ -580,8 +661,9 @@ export interface FoldersView {
 }
 
 /** Обновления программ — core/updates.ts. */
-export type UpdateId = "sdk" | "claude" | "codex" | "agy" | "jarvis";
+export type UpdateId = "sdk" | "claude" | "codex" | "agy" | "caddy" | "jarvis";
 export interface UpdateItem {
+  engine?: string;
   id: UpdateId;
   title: string;
   installed: string | null;
@@ -596,6 +678,7 @@ export interface UpdateItem {
   note: string | null;
 }
 export interface UpdatesView {
+  capabilities?: import("../../../core/updates.ts").UpdatesView["capabilities"];
   on: boolean;
   items: UpdateItem[];
   checkedAt: number | null;
@@ -647,7 +730,10 @@ export interface ModelOption {
   value: string;
   label: string;
   hint: string;
+  /** Уровни мышления, которые можно поставить; все режимы с ценой и причинами отказа — modes. */
   efforts?: readonly string[];
+  minEffort?: string;
+  modes?: readonly ModeView[];
   group?: string;
   leadWhy?: string;
   classifier?: boolean;
@@ -680,6 +766,7 @@ export interface EngineInfo {
   card?: boolean;
   /** Свой порог лимита подписки (%); нет — действует общий «Лимит программ». */
   guardPct?: number;
+  minEffort?: string;
   /** Назначение уровней моделей, которое владелец меняет здесь: семья на уровне (null — без уровня) и семьи на выбор. */
   tiers?: { picks: Record<ModelTier, string | null>; families: string[] };
 }
@@ -712,6 +799,8 @@ export interface Indexing {
   total: number;
   lastScanMs: number;
   firstRun: boolean;
+  /** Что досчитывает первый проход: first — истории ещё не видно, renew — видна прежняя, пока считается новая; null — ничего. */
+  building?: "first" | "renew" | null;
 }
 
 export interface SystemInfo {
@@ -724,6 +813,8 @@ export interface SystemInfo {
 }
 
 export interface Snapshot {
+  /** Номер последнего события потока, которое снимок уже учёл: более поздние ложатся поверх него. */
+  seq: number;
   generatedAt: number;
   contextWindow: number;
   limits: Limits | null;
@@ -736,6 +827,8 @@ export interface Snapshot {
   arsenal: { skills: number; agents: number; mcp: number; plugins: number } | null;
   indexing: Indexing;
   runs: RunView[];
+  /** Последние запуски команд проектов. Ядро, запущенное до этой сборки, поля не присылает. */
+  actions?: ActionRun[];
   /** Машина владельца. Ядро, запущенное до этой сборки, поля не присылает. */
   machine?: MachineView;
   /** Ведущие: Джарвис первым, дальше помощники. */
@@ -750,12 +843,71 @@ export interface Snapshot {
   updates?: UpdatesView;
 }
 
+/** Команда проекта — CommandView в core/actions/index.ts. */
+export interface CommandView {
+  id: string;
+  title: string;
+  command: string;
+  dir: string;
+  from: "own" | "files";
+  edited: boolean;
+  expands: { name: string; text: string }[];
+  seen: string;
+  problem: string | null;
+  gone?: true;
+}
+export interface CommandList {
+  root: string;
+  commands: CommandView[];
+  more: { title: string; command: string; dir: string }[];
+  hidden: number;
+  problem: string | null;
+}
+/** Последний запуск команды — ActionRun в core/actions/index.ts. */
+export interface ActionRun {
+  project: string;
+  projectName: string;
+  command: string;
+  title: string;
+  text: string;
+  state: "running" | "stopping" | "left" | "done";
+  startedAt: number;
+  endedAt: number | null;
+  code: number | null;
+  outcome: "ok" | "failed" | "stopped" | "restart" | "unknown" | null;
+  note: string | null;
+  urls: string[];
+  left: string[];
+  gb: number | null;
+}
+/** Файл правил или памяти — ContextFile в core/context-files.ts. */
+export interface ContextFile {
+  path: string;
+  name: string;
+  from: string;
+  load: "start" | "part" | "demand" | "off";
+  why: string | null;
+  bytes: number;
+  tokens: number;
+  via: string | null;
+  locked: string | null;
+  viewOnly: string | null;
+}
+export interface ContextSet {
+  program: "claude" | "codex" | "gemini" | "jarvis";
+  title: string;
+  note: string;
+  files: ContextFile[];
+  tokens: number;
+  leads?: ContextSet[];
+}
+
 export type Item =
   | { k: "prompt"; i: number; t: number; text: string }
-  | { k: "text"; i: number; t: number; text: string; model?: string; ctx?: number }
-  | { k: "thinking"; i: number; t: number; chars: number }
-  | { k: "tool"; i: number; t: number; id: string; name: string; target: string }
-  | { k: "result"; i: number; id: string; err: boolean; preview: string; bytes: number }
+  | { k: "text"; i: number; t: number; text: string; model?: string; ctx?: number; uuid?: string }
+  | { k: "thinking"; i: number; t: number; text: string }
+  | { k: "tool"; i: number; t: number; id: string; name: string; target: string; file?: string; line?: number }
+  | { k: "result"; i: number; id: string; err: boolean; preview: string; bytes: number; diff?: StepDiff }
   | { k: "compact"; i: number; t: number; pre: number | null };
 
 export interface Page {
@@ -821,3 +973,45 @@ export interface KeyView { id: string; name: string; service: string; label: str
 export interface KeysPayload { state: "empty" | "loading" | "ready" | "locked"; lockReason: string | null; keys: KeyView[] }
 export interface GrantPlan { keyId: string; keyName: string; projectId: string; project: string; dir: string; file: string; varName: string; existing: "none" | "same" | "old" | "jarvis" | "foreign"; replacesKey?: string; problem: string | null }
 export interface LineResult { project: string; file: string; result: string }
+
+// ---------- доступ издалека (core/remote/) ----------
+
+export interface RemoteDevice {
+  id: string;
+  name: string;
+  kind: "passkey" | "password";
+  createdAt: number;
+  lastAt: number;
+  /** Сейчас вошло. */
+  inside: boolean;
+  /** Это то самое устройство, с которого смотрят. */
+  here: boolean;
+  /** Новое: владелец дома ещё не сказал «это я». */
+  fresh: boolean;
+  /** Ждёт «Это я»: подключено, но не видит ничего. */
+  waits: boolean;
+  /** Ключом этого устройства вошли из незнакомого браузера. */
+  strange: boolean;
+}
+export interface RemoteView {
+  on: boolean;
+  origin: string | null;
+  port: number | null;
+  problem: string | null;
+  /** Чем телефон доходит до этого компьютера; null — ещё не выбрано. */
+  via: import("../../../core/remote/link.ts").Via | null;
+  /** Программа связи (Caddy) для своего сервера. fine — стоит и менять нечего; version null при ready — стоит чужая. */
+  program: { ready: boolean; fine: boolean; version: string | null; latest: string; going: { got: number; total: number } | null; problem: string | null };
+  tunnel: import("../../../core/remote/link.ts").LinkView;
+  /** Готовое значение записи CAA; null — аккаунта у центра сертификатов ещё нет. Издалека — всегда null. */
+  caa: string | null;
+  /** Записи домена; null — связи со своим сервером нет. Издалека — всегда null. */
+  dns: import("../../../core/remote/tunnel.ts").DnsView | null;
+  /** Сервер связи; издалека — всегда null. */
+  server: string | null;
+  devices: RemoteDevice[];
+  password: { codesLeft: number } | null;
+  closedUntil: number | null;
+  pairingUntil: number | null;
+  log: { t: number; what: string; name?: string }[];
+}

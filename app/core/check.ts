@@ -1,67 +1,62 @@
 // Запускаемые проверки ядра без фреймворка. Темы лежат в core/checks/, общие заготовки и счётчик — core/checks/kit.ts.
 //   node core/check.ts                  — все темы, четырьмя процессами рядом (входит в npm run check)
-//   node core/check.ts engines leads    — только названные темы, здесь же, с полным выводом и без повтора
-// Новая тема — импорт и имя в самой короткой дорожке LANES: дорожки держат примерно равное время.
+//   node core/check.ts worker talk      — только названные темы, здесь же, с полным выводом и без повтора
+// Какой риск держит каждая тема — docs/checks-risks.md. Новая тема — импорт и имя в самой короткой дорожке LANES: дорожки держат примерно равное время.
 import "./checks/env.ts";
 import { fork } from "node:child_process";
 import { count } from "./checks/kit.ts";
-import { checkAdmission } from "./checks/admission.ts";
-import { checkDeliveryAck } from "./checks/delivery-ack.ts";
-import { taskReliability } from "./checks/task-reliability.ts";
-import { checkTaskState } from "./checks/task-state.ts";
-import { basics } from "./checks/basics.ts";
-import { commands } from "./checks/commands.ts";
-import { workersProtocol } from "./checks/workers-protocol.ts";
-import { units } from "./checks/units.ts";
-import { workers } from "./checks/workers.ts";
-import { panelTasks } from "./checks/panel-tasks.ts";
-import { workersDelivery } from "./checks/workers-delivery.ts";
-import { commandsGrants } from "./checks/commands-grants.ts";
-import { security } from "./checks/security.ts";
-import { consultants } from "./checks/consultants.ts";
-import { limitsEffort } from "./checks/limits-effort.ts";
-import { browser } from "./checks/browser.ts";
-import { limitsUsage } from "./checks/limits-usage.ts";
-import { panelSurvey } from "./checks/panel-survey.ts";
-import { panel } from "./checks/panel.ts";
-import { panelSettings } from "./checks/panel-settings.ts";
-import { engines } from "./checks/engines.ts";
-import { engineService } from "./checks/engine-service.ts";
-import { codexEngine } from "./checks/codex.ts";
-import { equalEngines } from "./checks/equal-engines.ts";
-import { codexSession } from "./checks/codex-session.ts";
-import { leads } from "./checks/leads.ts";
-import { leadsProjects } from "./checks/leads-projects.ts";
-import { tiers } from "./checks/tiers.ts";
-import { docs } from "./checks/docs.ts";
-import { diskWrites } from "./checks/disk-writes.ts";
-import { owned } from "./checks/owned.ts";
-import { machine } from "./checks/machine.ts";
-import { resources } from "./checks/resources.ts";
-import { access } from "./checks/access.ts";
-import { quota } from "./checks/quota.ts";
-import { claim } from "./checks/claim.ts";
-import { fallbacks } from "./checks/fallbacks.ts";
-import { alarms } from "./checks/alarms.ts";
-import { roles } from "./checks/roles.ts";
-import { roleDesk } from "./checks/role-desk.ts";
-import { roleView } from "./checks/role-view.ts";
-import { oneSubscription } from "./checks/one-subscription.ts";
-import { updates } from "./checks/updates.ts";
-import { coreData } from "./checks/core-data.ts";
-import { lifecycle } from "./checks/lifecycle.ts";
-import { models } from "./checks/models.ts";
-import { refusals } from "./checks/refusals.ts";
-import { turns } from "./checks/turns.ts";
-import { arsenal } from "./checks/arsenal.ts";
+import { start } from "./checks/start.ts";
+import { keys } from "./checks/keys.ts";
+import { secrets } from "./checks/secrets.ts";
 import { httpRoutes } from "./checks/http.ts";
-import { folders } from "./checks/folders.ts";
+import { remote } from "./checks/remote.ts";
+import { tunnel } from "./checks/tunnel.ts";
+import { push } from "./checks/push.ts";
+import { viewer } from "./checks/viewer.ts";
+import { access } from "./checks/access.ts";
+import { commands } from "./checks/commands.ts";
+import { commandsGrants } from "./checks/commands-grants.ts";
+import { cleanup } from "./checks/cleanup.ts";
+import { owned } from "./checks/owned.ts";
+import { browser } from "./checks/browser.ts";
+import { enginePolicy } from "./checks/engine-policy.ts";
+import { arsenal } from "./checks/arsenal.ts";
+import { roles } from "./checks/roles.ts";
+import { worker } from "./checks/worker.ts";
+import { codexRun } from "./checks/codex-run.ts";
+import { gemini } from "./checks/gemini.ts";
+import { neon } from "./checks/neon.ts";
+import { processes } from "./checks/processes.ts";
+import { claim } from "./checks/claim.ts";
+import { taskReliability } from "./checks/task-reliability.ts";
+import { changesSafety } from "./checks/changes-safety.ts";
+import { actions } from "./checks/actions.ts";
+import { talk } from "./checks/talk.ts";
+import { answers } from "./checks/answers.ts";
+import { reports } from "./checks/reports.ts";
+import { turns } from "./checks/turns.ts";
+import { flow } from "./checks/flow.ts";
+import { helpers } from "./checks/helpers.ts";
+import { alarms } from "./checks/alarms.ts";
+import { calls } from "./checks/calls.ts";
+import { saved } from "./checks/saved.ts";
+import { verdicts } from "./checks/verdicts.ts";
+import { checkDeliveryAck } from "./checks/delivery-ack.ts";
+import { memory } from "./checks/memory.ts";
+import { notes } from "./checks/notes.ts";
+import { limits } from "./checks/limits.ts";
+import { quota } from "./checks/quota.ts";
+import { checkAdmission } from "./checks/admission.ts";
+import { long } from "./checks/long.ts";
+import { basics } from "./checks/basics.ts";
+import { markdown } from "./checks/markdown.ts";
+import { docs } from "./checks/docs.ts";
 
 const LANES: Record<string, () => unknown>[] = [
-  { security, "task-reliability": taskReliability, "panel-tasks": panelTasks, basics, "disk-writes": diskWrites, commands, units, docs, "core-data": coreData },
-  { engines, admission: checkAdmission, "commands-grants": commandsGrants, resources, "task-state": checkTaskState, alarms, owned, browser, "limits-usage": limitsUsage, panel, "panel-settings": panelSettings },
-  { "codex-session": codexSession, workers, "delivery-ack": checkDeliveryAck, quota, tiers, claim, roles, "role-desk": roleDesk, "role-view": roleView, models, updates, "workers-protocol": workersProtocol, "equal-engines": equalEngines, "limits-effort": limitsEffort, folders },
-  { "workers-delivery": workersDelivery, leads, consultants, "panel-survey": panelSurvey, "leads-projects": leadsProjects, access, codex: codexEngine, fallbacks, machine, lifecycle, turns, arsenal, refusals, http: httpRoutes, "engine-service": engineService, "one-subscription": oneSubscription },
+  { cleanup, start, basics, markdown, docs, viewer, roles, arsenal, secrets, notes, neon, push },
+  { turns, reports, saved, calls, verdicts, "changes-safety": changesSafety, commands, "engine-policy": enginePolicy, http: httpRoutes, memory, long },
+  { keys, admission: checkAdmission, worker, talk, "task-reliability": taskReliability, owned, "commands-grants": commandsGrants, quota, helpers, alarms },
+  { "codex-run": codexRun, gemini, "delivery-ack": checkDeliveryAck, answers, flow, limits, access, browser, actions, claim, processes, remote, tunnel },
 ];
 const TOPICS = Object.assign({}, ...LANES) as Record<string, () => unknown>;
 
@@ -109,9 +104,10 @@ if (asked.length) {
   for (const n of asked) {
     const was = count();
     await TOPICS[n]!();
-    process.send?.([n, count() - was]);
+    await new Promise<void>((next) => (process.send ? process.send([n, count() - was], () => next()) : next()));
   }
-  console.log(`ядро: ${count()} проверок прошли`);
+  // Выход явный: запасной таймер остановки команд проекта (12 секунд) держал бы процесс впустую
+  process.stdout.write(`ядро: ${count()} проверок прошли\n`, () => process.exit());
 } else {
   const done = await Promise.allSettled(LANES.map((l) => lane(Object.keys(l))));
   const failed = done.filter((d) => d.status === "rejected");

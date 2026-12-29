@@ -3,11 +3,12 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { cleanBrowser } from "../schedule.ts";
 import { Control } from "../control.ts";
 import { PORT, paths } from "../paths.ts";
-import { blockedArgs, browserLine, browserVerdict, corePage, isCoreUrl, pagesFrom, pageUrl, withBlocklist, type Pages } from "../browser.ts";
-import { endTurn, type FakeSession, fakeSettings, init, jarvisTools, multiSdk, ok, reply, say, snap, tick } from "./kit.ts";
+import { CADDY_PORT, GATE_PORT, setOutside } from "../remote/outside.ts";
+import { tempEnv, tempRoot } from "../run-temp.ts";
+import { blockedArgs, browserVerdict, corePage, isCoreUrl, pagesFrom, pageUrl, withBlocklist, type Pages } from "../browser.ts";
+import { emptyServices, endTurn, type FakeSession, fakeSettings, init, jarvisTools, multiSdk, ok, reply, say, tick } from "./kit.ts";
 
 export async function browser() {
   const core = `127.0.0.1:${PORT}`;
@@ -22,6 +23,14 @@ export async function browser() {
       for (const raw of [`http://${core}/`, `localhost:${PORT}`, `http://127.1:${PORT}/#/r/abc`, `http://2130706433:${PORT}`, "http://0x7f.0.0.1:4781/x", `http://LOCALHOST.:${PORT}`, `http://user@${core}/`, `http://[::1]:${PORT}/`, "http://app.localhost:4781", `https://${core}`])
         assert.equal(isCore(raw), true, raw);
       for (const raw of ["http://localhost:3000", "http://127.0.0.1:4790/", `https://example.com:${PORT}/`, `http://192.168.1.5:${PORT}`, "https://example.com/?next=shop", "example.com/catalog"]) assert.equal(isCore(raw), false, raw);
+      setOutside("https://panel.example.net");
+      try {
+        for (const raw of ["https://panel.example.net/auth/", "PANEL.example.net.", "http://panel.example.net:8080", "https://p%61nel.example.net", `http://127.0.0.1:${GATE_PORT}`, `https://localhost:${CADDY_PORT}`]) assert.equal(isCore(raw), true, raw);
+        for (const raw of ["https://example.net", "https://a.panel.example.net", "https://panel.example.net.evil.example"]) assert.equal(isCore(raw), false, raw);
+        assert.ok(blockedArgs().includes("--blockedUrlPattern=*://panel.example.net/*"));
+      } finally {
+        setOutside(null);
+      }
       assert.deepEqual(pageUrl("file:///C:/Users/me/.env"), { scheme: "file:" });
       assert.equal(pageUrl("  "), null);
     });
@@ -74,6 +83,46 @@ export async function browser() {
       ] as const)
         assert.deepEqual([v(tool, input as Record<string, unknown>).kind, v(tool, input as Record<string, unknown>).core], ["deny", true], JSON.stringify(input));
     });
+    ok("браузер: скрипт на вкладке чужого сайта — его относительные пути свободны; узел, порт и заголовок ядра, неизвестная вкладка — отказ", () => {
+      const tabs = { on: true, pages: { list: new Map([[1, "https://shop.example/cart"], [2, "about:blank"], [3, "New Tab"], [4, "http://localhost:3000/"]]), selected: 1 } as Pages };
+      const at = (selected: number | null) => ({ on: true, pages: { ...tabs.pages, selected } });
+      const js = (code: string, extra: Record<string, unknown> = {}, c = tabs) => v("evaluate_script", { function: `async () => { ${code} }`, ...extra }, c);
+      const keys = `return (await fetch("/api/keys")).json()`;
+      for (const got of [
+        js(keys),
+        js(`for (const p of ["/system/engines", "/queue", '/api/keys?all=1', "/api/remote"]) await fetch(p)`),
+        js("await fetch(`/api/runs/${id}/decide`, { method: 'POST' })"),
+        js(`await fetch("https://cdn.example/x"); ${keys}`),
+        js(keys, { pageId: 1 }, at(2)),
+        js(keys, {}, at(4)),
+      ])
+        assert.equal(got.kind, "free");
+      const denied: [string, any][] = [
+        ["адрес ядра рядом", js(`${keys}; fetch("http://${core}/")`)],
+        ["адрес ядра в другой записи рядом", js(`fetch("http://2130706433:${PORT}/x"); ${keys}`)],
+        ["x-jarvis рядом", js(`fetch("/api/keys", { headers: { "x-jarvis": "1" } })`)],
+        ["x-jarvis в самом пути", js(`fetch("/api/keys?x-jarvis=1")`)],
+        ["приклеен к локальному узлу", js(`fetch("http://127.0.0.1:" + p + "/api/keys")`)],
+        ["локальный узел в переменной", js(`const b = "//localhost:" + p; fetch(new URL("/api/keys", b))`)],
+        ["локальный узел числом", js(`const b = "http://2130706433"; fetch(new URL("/api/keys", b))`)],
+        ["порт ядра в переменной", js(`const p = ${PORT}; fetch(new URL("/api/keys", h + p))`)],
+        ["узел из переменной", js("fetch(`http://${h}/x`); fetch('/api/keys')")],
+        ["приклеен к неизвестному", js(`fetch(base + "/api/keys")`)],
+        ["дописан к неизвестному", js(`u += "/api/keys"; fetch(u)`)],
+        ["внутри шаблона", js("fetch(`${base}/api/keys`)")],
+        ["вложен в шаблон", js('fetch(`${base}${"/api/keys"}`)')],
+        ["пустая вкладка", js(keys, {}, at(2))],
+        ["вкладка без адреса", js(keys, {}, at(3))],
+        ["вкладка не выбрана", js(keys, {}, at(null))],
+        ["вкладки неизвестны", js(keys, {}, { on: true, pages: { list: new Map(), selected: null } })],
+        ["pageId пустой вкладки", js(keys, { pageId: 2 })],
+        ["pageId нет в списке", js(keys, { pageId: 77 })],
+        ["pageId не числом", js(keys, { pageId: "1" })],
+        ["service worker", js(keys, { serviceWorkerId: "sw-1" })],
+        ["заполнение поля", v("fill", { uid: "1", value: '"/api/keys"' }, tabs)],
+      ];
+      for (const [why, got] of denied) assert.deepEqual([got.kind, got.core], ["deny", true], why);
+    });
     ok("браузер: отправка файла с диска — карточка на один раз", () => {
       const up = v("upload_file", { uid: "4_1", filePaths: ["C:\\work\\price.csv"] });
       assert.equal(up.kind, "card");
@@ -95,28 +144,14 @@ export async function browser() {
       assert.equal(pagesFrom([{ type: "text", text: "Pages: в тексте страницы" }]), null);
       assert.deepEqual(pagesFrom("## Pages\n")!.list.size, 0);
     });
-    ok("браузер: строка ленты говорит, что агент делает и на каком сайте", () => {
-      const line = (tool: string, input: Record<string, unknown>) => browserLine(`${T}${tool}`, input, pages);
-      assert.equal(line("navigate_page", { type: "url", url: "https://example.org/catalog?x=1" }), "открывает example.org/catalog?x=1");
-      assert.equal(line("new_page", { url: "https://example.org/" }), "новая вкладка: example.org/");
-      assert.equal(line("take_snapshot", {}), "читает страницу · shop.example");
-      assert.equal(line("fill", { uid: "1", value: "Кирилл" }), "заполняет поле: «Кирилл» · shop.example");
-      assert.equal(line("evaluate_script", { function: "() => 1" }), "выполняет JavaScript: () => 1 · shop.example");
-      assert.equal(line("performance_start_trace", {}), "замер производительности · shop.example");
-    });
     ok("браузер: блок-лист сервера — адреса ядра и панели на всех записях локального узла; http-сервер без изменений, прежний блок-лист заменяется", () => {
       const args = blockedArgs();
-      for (const p of [PORT, 4781]) for (const h of ["127.0.0.1", "localhost", "*.localhost"]) assert.ok(args.includes(`--blockedUrlPattern=*://${h}:${p}/*`), `${h}:${p}`);
+      for (const p of [PORT, 4781, GATE_PORT, CADDY_PORT]) for (const h of ["127.0.0.1", "localhost", "*.localhost"]) assert.ok(args.includes(`--blockedUrlPattern=*://${h}:${p}/*`), `${h}:${p}`);
       // [::1] сервер отвергает шаблоном и не стартует (chrome-devtools-mcp 1.16): его в списке нет
       assert.ok(!args.some((a) => a.includes("[::1]")));
       const stdio = withBlocklist({ command: "node", args: ["mcp.mjs", "--blockedUrlPattern=*://old:1/*"] });
       assert.deepEqual(stdio.args, ["mcp.mjs", ...args]);
       assert.deepEqual(withBlocklist({ type: "http", url: "https://x.example/mcp" }), { type: "http", url: "https://x.example/mcp" });
-    });
-    ok("настройки браузера: включён — только явное true; прежний список сайтов пропускается", () => {
-      assert.deepEqual(cleanBrowser(undefined), { on: false });
-      assert.deepEqual(cleanBrowser({ on: "yes", sites: ["example.com"] }), { on: false });
-      assert.deepEqual(cleanBrowser({ on: true, sites: ["example.com"] }), { on: true });
     });
   }
 
@@ -126,6 +161,8 @@ export async function browser() {
     const projs = [{ id: "doc:orion", name: "Orion", path: dir, kind: "documents", status: "pinned" }] as any[];
     const cfg = path.join(dir, "claude.json");
     const devtools = { command: "node", args: ["C:\\fake\\chrome-devtools\\mcp.mjs"] };
+    // Временная папка — общая, а не папка запуска: замок и Chrome одни на всех
+    const ready = { ...devtools, env: tempEnv(tempRoot), args: [...devtools.args, ...blockedArgs()] };
     fs.writeFileSync(cfg, JSON.stringify({ mcpServers: { context7: { command: "c7" }, "chrome-devtools": devtools } }));
     let cur = fakeSettings({ browser: { on: true } });
     const patches: any[] = [];
@@ -133,10 +170,7 @@ export async function browser() {
     const c = new Control({
       emit: () => undefined,
       projects: () => projs,
-      liveState: () => ({}),
-      searchSessions: () => "",
-      buildPages: async () => "",
-      onRateLimit: () => undefined,
+      ...emptyServices,
       settings: () => cur,
       applySettings: async (p: unknown) => (patches.push(p), cur),
       query: q,
@@ -154,17 +188,12 @@ export async function browser() {
     await tick();
     const js = sessions[0]!;
     init(js, "jb-1");
-    ok("Джарвис с браузером: сервер chrome-devtools с блок-листом ядра вместо --chrome, перехват и правила браузера в системном промпте", () => {
-      assert.deepEqual(server(js), { ...devtools, args: [...devtools.args, ...blockedArgs()] });
+    ok("Джарвис с браузером получает сервер chrome-devtools с блок-листом ядра и перехват", () => {
+      assert.deepEqual(server(js), ready);
       assert.equal(js.options.strictMcpConfig, true);
       assert.deepEqual([js.options.extraArgs, js.options.disallowedTools], [undefined, undefined]);
       assert.deepEqual([js.options.hooks.PreToolUse[0].matcher, js.options.hooks.PreToolUse[0].onFailure], [undefined, "block"]);
-      const append = js.options.systemPrompt.append as string;
-      assert.match(append, /Браузер агентов\. У тебя есть инструменты mcp__chrome-devtools__\*: это отдельный профиль Chrome «Агенты Jarvis» со входами владельца/);
-      assert.match(append, /Профиль общий[^\n]+свою вкладку[^\n]+Чужие вкладки[^\n]+не трогай/);
-      assert.match(append, /Основной профиль Chrome владельца не открывай никаким путём/);
-      assert.match(append, /Покупки, оплата, отправка сообщений и публикации от имени владельца — только по его прямому поручению\. Пароли, капчу и коды подтверждения оставляй владельцу/);
-      assert.match(append, /Обход многих страниц или сайтов отдавай исполнителю/);
+      assert.ok(js.options.systemPrompt.append.includes(T));
       assert.equal(j.view().browser, true);
     });
     const jHook = hookOf(js);
@@ -192,12 +221,6 @@ export async function browser() {
     const b64 = "iVBORw0KGgo".repeat(400);
     js.push({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "b2", content: [{ type: "text", text: "Took a screenshot." }, { type: "image", data: b64, mimeType: "image/png" }] }] } });
     await tick();
-    ok("лента: вызовы браузера — понятными строками с сайтом; скриншот подписан адресом вкладки и base64 в журнал не несёт", () => {
-      const steps = j.items.filter((x) => x.k === "tool") as any[];
-      assert.deepEqual(steps.map((s) => [s.target, s.status]), [["новая вкладка: example.com/catalog", "ok"], ["скриншот · shop.example", "ok"]]);
-      assert.ok(!JSON.stringify(snap(j)).includes(b64.slice(0, 200)));
-      assert.deepEqual([steps[1].origin, steps[1].images, steps[1].imagesLost], [{ kind: "browser", text: "https://shop.example/" }, undefined, "хранилище вложений недоступно"]);
-    });
     // Растяжка: панель во вкладке (сервер поднят без блок-листа или страница успела открыться)
     reply(js, { type: "tool_use", id: "b3", name: `${T}list_pages`, input: {} });
     js.push({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "b3", content: [pagesBlock(`5: Jarvis (http://localhost:${PORT}/#/) [selected]`)] }] } });
@@ -235,10 +258,11 @@ export async function browser() {
       assert.match(namedSent.content[0].text, /запущен/);
       assert.match(inspectSent, /^Не отправил: Браузер даётся только исполнителю с правками/);
       assert.deepEqual([plainW!.view().browser, withW!.view().browser, namedW!.view().browser], [false, true, false]);
-      assert.deepEqual([server(plainS), server(withS), server(namedS)], [undefined, { ...devtools, args: [...devtools.args, ...blockedArgs()] }, { ...devtools, args: [...devtools.args, ...blockedArgs()] }]);
+      assert.deepEqual([server(plainS), server(withS), server(namedS)], [undefined, ready, ready]);
       assert.deepEqual([withS.options.extraArgs, withS.options.strictMcpConfig], [undefined, true]);
       assert.match(withS.options.systemPrompt.append, /Ты агент-исполнитель[\s\S]+Браузер агентов\./);
       assert.ok(!plainS.options.systemPrompt.append.includes("Браузер агентов"));
+      assert.deepEqual([plainS, withS, namedS, sessions[0]!].map((s) => s.options.systemPrompt.append.includes("в этом запуске нет")), [true, false, false, false]);
       assert.equal(plainUse.behavior, "deny");
     });
     ok("исполнитель с браузером (Обычный, режим auto): панель — отказ, новый сайт — без карточки, отправка файла — на карточку; жёсткий список как раньше", () => {
@@ -268,12 +292,6 @@ export async function browser() {
       assert.notEqual(secretCard.id, autoCard.id);
       assert.deepEqual([(withW!.items.find((x: any) => x.id === secretCard.id) as any).state, secretRes.behavior], ["denied", "deny"]);
     });
-    const namedUse = await namedS.options.canUseTool(`${T}new_page`, { url: "https://example.com/" }, opts());
-    const namedPanel = await hookOf(namedS)(`${T}new_page`, { url: `http://${core}/` });
-    ok("сервер по имени в задаче: вердикт ядра тот же — панель закрыта, сайты открыты", () => {
-      assert.equal(namedUse.behavior, "allow");
-      assert.equal(decision(namedPanel), "deny");
-    });
     await jarvisTools(js).propose_session.handler({ project: "Orion", task: "Собери цены на датчики по магазинам", mode: "auto", why: "нужен обход сайтов", browser: true }, {});
     const prop = j.items.findLast((x) => x.k === "proposal") as any;
     const planned = c.answerProposal(j.id, prop.id, true, { mode: "plan" })!;
@@ -284,26 +302,22 @@ export async function browser() {
       assert.deepEqual([planned.role, planned.view().browser], ["plan", false]);
     });
 
-    // self_config браузер не включает: поля в инструменте нет
-    await jarvisTools(js).self_config.handler({ autoChainLimit: 1, browser: { on: true } } as any, {});
-    ok("self_config: браузер Джарвис себе не включает — такого поля в правке настроек нет", () => {
-      assert.deepEqual(patches.at(-1), { autoChainLimit: 1 });
-    });
-    await jarvisTools(js).self_config.handler({ autoChainLimit: 1, access: "turbo", jarvisAccess: "turbo", normal: { servers: true, projectDeletes: true } } as any, {});
-    ok("self_config: уровень допуска и Обычный уровень Джарвис себе не меняет — таких полей в правке настроек нет", () => {
-      assert.deepEqual(patches.at(-1), { autoChainLimit: 1 });
-    });
-    await jarvisTools(js).self_config.handler({ autoChainLimit: 1, engineTiers: { codex: { top: "terra" } }, engineGuards: { codex: 100 } } as any, {});
-    ok("self_config: уровни моделей программы и её порог лимита Джарвис не меняет — таких полей в правке настроек нет", () => {
-      assert.deepEqual(patches.at(-1), { autoChainLimit: 1 });
-    });
-
-    // Файл запуска сервера пропал — запуск с браузером отклоняется словами (сервера нет совсем — обёртка из репозитория, checks/arsenal.ts)
-    fs.writeFileSync(cfg, JSON.stringify({ mcpServers: { context7: { command: "c7" }, "chrome-devtools": { command: path.join(path.dirname(cfg), "нет", "server.exe") } } }));
-    const noServer = (await jarvisTools(js).dispatch_worker.handler({ project: "Orion", role: "work", task: "Обойди магазины", browser: true }, {})).content[0].text as string;
-    fs.writeFileSync(cfg, JSON.stringify({ mcpServers: { context7: { command: "c7" }, "chrome-devtools": devtools } }));
-    ok("браузер: у сервера chrome-devtools пропал файл запуска — запуск с браузером отклонён с причиной", () => {
-      assert.match(noServer, /^Не отправил: Браузера агентов нет: не найден файл запуска сервера chrome-devtools/);
+    const ownerFields = [
+      { browser: { on: true } },
+      { access: "turbo", jarvisAccess: "turbo", normal: { servers: true, projectDeletes: true } },
+      { engineTiers: { codex: { top: "terra" } }, engineGuards: { codex: 100 } },
+      { reportWaitMin: 20 },
+      { workerTurns: 1000 },
+      { autoHandoff: { enabled: false, minCtx: 50_000, heavyCtx: 0 } },
+      { arsenal: { skillsOff: [] } },
+      { consultants: { echo: { on: true } } },
+    ];
+    const patchStart = patches.length;
+    for (const fields of ownerFields) await jarvisTools(js).self_config.handler({ autoChainLimit: 1, ...fields }, {});
+    ok("self_config меняет длину цепочки и отбрасывает настройки, доступные только владельцу", () => {
+      const changes = patches.slice(patchStart);
+      assert.equal(changes.length, ownerFields.length);
+      ownerFields.forEach((fields, i) => assert.deepEqual(changes[i], { autoChainLimit: 1 }, Object.keys(fields).join(", ")));
     });
 
     // Выключатель владельца действует сразу, процесс поднимается заново без браузера

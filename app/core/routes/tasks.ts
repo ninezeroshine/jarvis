@@ -16,9 +16,9 @@ const TASK_MAX = 4000;
 
 export function taskRoutes({ control, tasks, changed }: TaskDeps): Route[] {
   return [
-    { method: "GET", path: "/api/tasks", need: "open", run: () => tasks.list() },
+    { method: "GET", away: "open", path: "/api/tasks", need: "open", run: () => tasks.list() },
     {
-      method: "POST", path: "/api/tasks",
+      method: "POST", away: "open", path: "/api/tasks",
       run: ({ b }) => {
         const text = str(b.text, TASK_MAX + 1);
         // Обрезать молча нельзя: конец задачи владельца пропал бы, а закрытие по обрезанному тексту не нашло бы пункт
@@ -30,10 +30,10 @@ export function taskRoutes({ control, tasks, changed }: TaskDeps): Route[] {
     },
     // Разбор «От тебя»: отметки без слов закрывает ядро, остальное — одним сообщением Джарвису; отмена — по id из ответа.
     // Пунктов до 200, и со словами владельца они больше обычных 64 КБ
-    { method: "POST", path: "/api/tasks/review", body: MB, run: ({ b }) => control.reviewTasks(b) },
-    { method: "POST", path: "/api/tasks/review/([\\w-]{8,60})/undo", run: ({ at }) => control.undoReview(at[0]) },
+    { method: "POST", away: "open", path: "/api/tasks/review", body: MB, run: ({ b }) => control.reviewTasks(b) },
+    { method: "POST", away: "open", path: "/api/tasks/review/([\\w-]{8,60})/undo", run: ({ at }) => control.undoReview(at[0]) },
     // «Сохранить»: пункты со словами уйдут со следующим сообщением владельца своему ведущему (ownerSend); снять — saved/drop
-    { method: "POST", path: "/api/tasks/review/save", body: MB, run: ({ b }) => control.saveReview(b) },
-    { method: "POST", path: "/api/tasks/review/saved/drop", run: ({ b }) => control.dropSaved(b) },
+    { method: "POST", away: "open", path: "/api/tasks/review/save", body: MB, run: ({ b }) => control.saveReview(b) },
+    { method: "POST", away: "open", path: "/api/tasks/review/saved/drop", run: ({ b }) => control.dropSaved(b) },
   ];
 }

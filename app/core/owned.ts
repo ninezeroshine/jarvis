@@ -29,7 +29,7 @@ export function settingRoots(cwd: string): string[] {
 }
 
 /** Общая папка репозитория (.git основной копии) по корню рабочей копии, или null. */
-function commonDir(root: string): string | null {
+export function commonDir(root: string): string | null {
   const dotgit = path.join(root, ".git");
   try {
     if (fs.statSync(dotgit).isDirectory()) return fs.realpathSync(dotgit);

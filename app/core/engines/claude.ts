@@ -7,11 +7,13 @@ import path from "node:path";
 import { query as sdkQuery, type Options, type Query, type SDKUserMessage, type SpawnOptions, type SpawnedProcess } from "@anthropic-ai/claude-agent-sdk";
 import { cleanEnv, cliEnv, onPath } from "../env.ts";
 import { paths } from "../paths.ts";
+import type { Capture } from "../capabilities.ts";
 import { EFFORTS, validEffort } from "../effort.ts";
+import { deepMode, extraMode, levelModes } from "./modes.ts";
 import { SignInError, signInText } from "./signin.ts";
 import type { Tier } from "./tiers.ts";
 import type { QuotaSignal, QuotaWindow } from "../quota.ts";
-import type { Engine, EngineAsk, EngineEvent, EngineModel, EngineProcHooks, EngineSession, EngineStatus } from "./types.ts";
+import type { Engine, EngineAsk, EngineEvent, EngineLive, EngineModel, EngineProcHooks, EngineSession, EngineStatus, LiveMethod } from "./types.ts";
 
 /** Хвост stderr процесса, который дописывается к ошибке сессии: со своим порождением SDK его больше не собирает. */
 const STDERR_TAIL = 4000;
@@ -126,16 +128,26 @@ function signInWord(e: { error?: unknown; isApiErrorMessage?: unknown; message?:
 }
 
 /**
+ * Отказ по правилам Anthropic. Claude Code присылает его сбоем запроса («API Error: … safeguards flagged this session»), а
+ * саму причину кладёт в stop_reason и stop_details ответа (запись 2026-12-10). null — сбой другой или отказ субагенту.
+ */
+function policyOf(e: { error?: unknown; isApiErrorMessage?: unknown; parent_tool_use_id?: unknown; message?: { stop_reason?: unknown; stop_details?: unknown } }): EngineEvent | null {
+  if (!(e.error || e.isApiErrorMessage) || e.parent_tool_use_id || e.message?.stop_reason !== "refusal") return null;
+  const d = (e.message.stop_details ?? {}) as { category?: unknown; explanation?: unknown };
+  return { type: "failure", kind: "policy", text: typeof d.explanation === "string" ? d.explanation : "", ...(typeof d.category === "string" ? { category: d.category } : {}) };
+}
+
+/**
  * Поток Claude Code на языке шва, одно событие — одно или два: rate_limit_event становится сигналом квоты; перед репликой
- * «не вошёл» идёт причина failure; перед итогом хода — окно контекста, если программа назвала его впервые или оно другое.
- * Остальное — как есть.
+ * «не вошёл» и отказом по правилам идёт причина failure; перед итогом хода — окно контекста, если программа назвала его
+ * впервые или оно другое. Остальное — как есть.
  */
 function translator(notes: Notes): (m: unknown) => EngineEvent[] {
   /** Модель основного разговора: в расходе итога рядом лежат модели субагентов, их окно — не окно разговора. */
   let main = "";
   let known = 0;
   return (m) => {
-    const e = m as { type?: unknown; rate_limit_info?: unknown; error?: unknown; isApiErrorMessage?: unknown; parent_tool_use_id?: unknown; message?: { model?: unknown }; modelUsage?: Record<string, { contextWindow?: unknown } | undefined> };
+    const e = m as { type?: unknown; rate_limit_info?: unknown; error?: unknown; isApiErrorMessage?: unknown; parent_tool_use_id?: unknown; message?: { model?: unknown; stop_reason?: unknown; stop_details?: unknown }; modelUsage?: Record<string, { contextWindow?: unknown } | undefined> };
     if (e?.type === "rate_limit_event" && e.rate_limit_info && typeof e.rate_limit_info === "object") return [{ type: "quota", signal: claudeQuota(e.rate_limit_info) }];
     const same = m as EngineEvent;
     if (e?.type === "assistant") {
@@ -143,6 +155,8 @@ function translator(notes: Notes): (m: unknown) => EngineEvent[] {
       if (word !== null) notes.signedIn(word);
       if (word === false) return [{ type: "failure", kind: "auth", text: signInText(SUBSCRIPTION) }, same];
       if (word && !e.parent_tool_use_id) main = String(e.message!.model);
+      const policy = policyOf(e);
+      if (policy) return [policy, same];
     }
     if (e?.type === "result" && e.modelUsage && typeof e.modelUsage === "object") {
       let own = 0;
@@ -236,7 +250,7 @@ async function askClaude(raw: SdkQuery, o: EngineAsk, notes: Notes): Promise<unk
       prompt: o.prompt,
       options: {
         cwd: o.cwd, model: o.model, env: cleanEnv(), settingSources: [], strictMcpConfig: true, mcpServers: {}, tools: [], skills: [], persistSession: false, maxTurns: 3,
-        systemPrompt: o.system, outputFormat: { type: "json_schema", schema: o.schema as Record<string, unknown> }, abortController: abort, ...(o.effort ? { effort: o.effort } : {}),
+        systemPrompt: o.system, outputFormat: { type: "json_schema", schema: o.schema as Record<string, unknown> }, abortController: abort, ...(o.effort ? { effort: o.effort as Options["effort"] } : {}),
       },
     });
     for await (const m of q) {
@@ -295,25 +309,84 @@ function session(q: Query, notes: Notes, tail?: { text: string }): EngineSession
     },
     interrupt: async () => void (await q.interrupt()),
     close: () => q.close(),
-    setPermissionMode: async (mode) => void (await q.setPermissionMode(mode)),
+    setPermissionMode: async (mode) => (await q.setPermissionMode(mode))?.mode,
     ...(q.setModel ? { setModel: async (model?: string) => void (await q.setModel(model)) } : {}),
-    // Уровень мышления живому процессу — через слой настроек сессии, только в режиме потокового ввода
-    setEffort: async (effort) => void (await q.applyFlagSettings?.({ effortLevel: effort } as Parameters<Query["applyFlagSettings"]>[0])),
+    // Живому процессу — через слой настроек сессии, только в режиме потокового ввода. Уровень и Ultra Code — всегда вместе:
+    // уровень без ключа ultracode выключает режим (проба 2026-12-26)
+    setModes: async (m) => void (await q.applyFlagSettings?.({ effortLevel: m.effort, ...ultra(m.on, m.word) } as Parameters<Query["applyFlagSettings"]>[0])),
+    // Действующее — после файлов настроек, окружения и понижения под модель. Просьбу включить ultracode программа принимает и у
+    // модели, где его нет, поэтому верить можно только этому ответу. Подмена в проверках метода не имеет
+    ...((q as SettingsQuery).getSettings
+      ? {
+          modesNow: async () => {
+            const now = (await (q as SettingsQuery).getSettings!())?.applied;
+            return { effort: now?.effort ?? null, on: now?.ultracode === true ? [ULTRA] : [], ...(now?.ultracodeAvailable === false ? { why: "у этой модели или в этой программе его нет" } : {}) };
+          },
+        }
+      : {}),
     // Субагенты с их моделями (проба 2026-12-06: у каждого model — псевдоним, полный id, inherit или нет поля)
     agents: async () => (await q.supportedAgents?.()) ?? [],
+    stopTask: async (id) => void (await q.stopTask(id)),
+    ...live(q),
   };
+}
+
+/** getSettings есть в коде пакета, а в типах SDK 0.3.358 его нет. */
+type SettingsQuery = Query & { getSettings?: () => Promise<{ applied?: { effort?: string | null; ultracode?: boolean; ultracodeAvailable?: boolean } } | null> };
+
+const ULTRA = "ultracode";
+/**
+ * Ключи Ultra Code. Слово «ultracode» в тексте само включает Workflow на ход, а в Jarvis текст бывает и чужим: отчёт, файл,
+ * задача ведущего. Поэтому слово работает, только когда его написал владелец (null — как в его настройках программы).
+ */
+const ultra = (on: readonly string[], word = false) => ({ ultracode: on.includes(ULTRA), workflowKeywordTriggerEnabled: word ? null : false });
+
+/** Настройки запуска вместе с ключами Ultra Code: процесс поднимается сразу с тем, что видит владелец. */
+const started = (p: Parameters<Engine["query"]>[0]): Options => {
+  const s = p.options.settings;
+  if (typeof s === "string" || !p.run) return p.options;
+  return { ...p.options, settings: { ...s, ...ultra(p.run.modes ?? []) } as Options["settings"] };
+};
+
+/** Просьбы EngineLive и методы SDK, которые их исполняют. compact здесь нет: своего метода у SDK нет, это команда разговора. */
+const LIVE = {
+  backgroundTasks: "backgroundTasks",
+  rewindFiles: "rewindFiles",
+  // В типах SDK 0.3.357 метода нет, в коде пакета есть
+  cancelMessage: "cancelAsyncMessage",
+  supportedCommands: "supportedCommands",
+  mcpServerStatus: "mcpServerStatus",
+  reconnectMcpServer: "reconnectMcpServer",
+  getContextUsage: "getContextUsage",
+} as const satisfies Partial<Record<LiveMethod, string>>;
+
+/** Метода в пакете нет — просьбы у сессии тоже нет, и панель о ней не узнает (RunView.can). */
+function live(q: Query): Partial<EngineLive> {
+  const sdk = q as unknown as Record<string, ((...a: unknown[]) => unknown) | undefined>;
+  return Object.fromEntries(Object.entries(LIVE).flatMap(([ours, theirs]) => (typeof sdk[theirs] === "function" ? [[ours, (...a: unknown[]) => sdk[theirs]!(...a)]] : [])));
 }
 
 export function claude(d: ClaudeDeps = {}): Engine {
   const raw = d.query ?? sdkQuery;
+  let capture: Capture | undefined;
   /** resolved — во что Claude Code раскрывает строку списка (resolvedModel): по нему узнаётся семья «default». */
-  let cache: { at: number; list: (EngineModel & { resolved?: string })[] } | null = null;
+  let cache: { at: number; list: (EngineModel & { resolved?: string; fast?: boolean })[] } | null = null;
   // Хвост варианта в скобках («fable[1m]») имени не меняет: семья, уровень и свой лимит — как у модели без него
   const known = (m: string) => {
     const base = m.replace(SUFFIX, "");
     return ALIASES.includes(base) || MODEL_RE.test(base) || !!cache?.list.some((x) => x.id === m || x.id === base);
   };
   const familyNow = (model: string): string | null => familyOf(model) ?? familyOf(cache?.list.find((x) => x.id === model || x.id === model.replace(SUFFIX, ""))?.resolved ?? "");
+  /**
+   * Строка списка про эту модель: своя, та, что раскрывается в неё, а псевдониму семьи («haiku») — строка его семьи, даже
+   * когда программа назвала её полным id. Полный id другой версии чужих уровней не берёт.
+   */
+  const rowOf = (model: string) => {
+    const base = model.replace(SUFFIX, "");
+    const list = cache?.list ?? [];
+    return list.find((x) => x.id === model) ?? list.find((x) => x.id === base || x.resolved === base)
+      ?? (ALIASES.includes(base) && base !== "default" ? list.find((x) => familyNow(x.id) === base) : undefined);
+  };
   const declared = (model: string) => {
     const fam = familyNow(model);
     return fam ? FAMILIES.find((f) => f.family === fam) : undefined;
@@ -331,22 +404,31 @@ export function claude(d: ClaudeDeps = {}): Engine {
   /** Идущий вопрос о списке: одновременные вызовы ждут его, а не поднимают процесс каждый. */
   let refreshing: Promise<void> | null = null;
   const refresh = () =>
-    (refreshing ??= (async () => {
-      // Тариф — тем же процессом: от него зависит, входит ли старшая модель в подписку, а знать это надо до первого запуска
-      const list = await serviceProcess(raw as SdkQuery, async (q) => {
-        const models = await q.supportedModels();
-        plan = (await Promise.resolve(q.accountInfo?.()).catch(() => undefined))?.subscriptionType ?? plan;
-        return models;
-      }, 25e3, "timeout");
+    (refreshing ??= serviceProcess(raw as SdkQuery, async q => {
+      // Тариф и список команд из того же ответа инициализации. Устаревший тариф не подтверждает вход.
+      const list = await q.supportedModels();
+      const account = await Promise.resolve(q.accountInfo?.()).catch(() => undefined);
+      plan = account?.subscriptionType ?? plan;
       const mapped = list.map((m) => ({
         id: m.value, title: m.displayName || m.value, hint: m.description || "", efforts: m.supportsEffort ? (m.supportedEffortLevels ?? []).filter(validEffort) : [],
-        ...(m.resolvedModel ? { resolved: m.resolvedModel } : {}),
+        ...(m.resolvedModel ? { resolved: m.resolvedModel } : {}), fast: m.supportsFastMode === true,
       }));
       if (!mapped.length) return;
       cache = { at: Date.now(), list: mapped };
       // уровень и свой лимит — после записи кэша: «default» узнаётся по resolvedModel из этого же списка
       for (const m of mapped) Object.assign(m, { tier: tierOf(m.id) }, declared(m.id)?.ownLimit ? { ownLimit: declared(m.id)!.ownLimit } : {});
-    })()
+      if (account?.subscriptionType && (!account.apiKeySource || account.apiKeySource === "none") && (!account.apiProvider || account.apiProvider === "firstParty")) {
+        await capture?.(bundledVersion(), async () => {
+          const commands = await q.supportedCommands();
+          if (!commands?.length || !list.every((m, i) => m.supportsEffort === undefined || m.supportsEffort === false ||
+            (m.supportsEffort && mapped[i]!.efforts.length && m.supportedEffortLevels?.length === mapped[i]!.efforts.length))) return null;
+          return {
+            models: mapped.map(m => ({ id: m.id, title: m.title, resolved: m.resolved, levels: m.efforts, speeds: m.fast ? ["fast"] : [] })),
+            commands: commands.map(c => c.name), methods: [],
+          };
+        });
+      }
+    }, 25e3, "timeout")
       // Claude Code не отдал список: прежний или запасной
       .catch(() => undefined)
       .finally(() => (refreshing = null)));
@@ -377,6 +459,7 @@ export function claude(d: ClaudeDeps = {}): Engine {
   };
   return {
     id: "claude",
+    watchCapabilities: fn => void (capture = fn),
     title: "Claude",
     about:
       "Подписка Claude через Claude Code: Джарвис, помощники, исполнители, «коротко» по проектам, утренний обход и замер лимита. " +
@@ -384,7 +467,7 @@ export function claude(d: ClaudeDeps = {}): Engine {
     // Нет записи владельца — включён: так было до выключателя (Settings.engines)
     defaultOn: true,
     metered: true,
-    traits: { classifier: true, browser: true, subagents: true, transcript: true, plan: true, readOnly: true, lead: true, worker: true, ownerMcp: true, nativePdf: true, skills: "native", projectRules: true },
+    traits: { classifier: true, browser: true, subagents: true, transcript: true, plan: true, readOnly: true, lead: true, worker: true, ownerMcp: true, nativePdf: true, skills: "native", projectRules: true, live: [...Object.keys(LIVE) as LiveMethod[], "compact", "compactHint", "branch"] },
     advice: {
       lead: { effort: "medium", why: "Джарвис раздаёт работу, а не копает сам" },
       work: { effort: "medium", why: "с него Anthropic советует начинать работу с кодом" },
@@ -434,7 +517,22 @@ export function claude(d: ClaudeDeps = {}): Engine {
      * а недоступный Claude Code сам понизит до ближайшего.
      */
     efforts(model) {
-      return cache?.list.find((x) => x.id === model)?.efforts ?? EFFORTS;
+      return rowOf(model)?.efforts ?? EFFORTS;
+    },
+    /**
+     * Ultracode — свойство запуска на модели с уровнем xhigh. Быстрый режим есть не у каждой модели и списывает деньги сверх
+     * подписки (документация Claude Code, fast mode): он виден с причиной, но не включается никем.
+     */
+    modes(model) {
+      if (!cache) return null;
+      const row = rowOf(model);
+      const levels = row?.efforts ?? EFFORTS;
+      return [
+        ...levelModes(levels),
+        deepMode(levels),
+        ...(row ? [extraMode("fast", { money: "yes", off: row.fast ? "списывает деньги сверх подписки, поэтому Jarvis его не включает" : "у этой модели быстрого режима нет" })] : []),
+        ...(levels.includes("xhigh") ? [extraMode("ultracode")] : []),
+      ];
     },
     async available() {
       return signedIn ? { ok: true } : { ok: true, auth: signInText(SUBSCRIPTION) };
@@ -447,9 +545,10 @@ export function claude(d: ClaudeDeps = {}): Engine {
     ask: (o) => askClaude(raw as SdkQuery, o, notes),
     // Учёт процесса — только настоящему Claude Code: подменённый SDK в проверках процессов не порождает
     query: (p) => {
-      if (!p.proc || d.query) return session(raw(p), notes);
+      const options = started(p);
+      if (!p.proc || d.query) return session(raw({ ...p, options }), notes);
       const tail = { text: "" };
-      return session(raw({ prompt: p.prompt, options: { ...p.options, spawnClaudeCodeProcess: spawnTracked(p.proc, tail) } }), notes, tail);
+      return session(raw({ prompt: p.prompt, options: { ...options, spawnClaudeCodeProcess: spawnTracked(p.proc, tail) } }), notes, tail);
     },
   };
 }

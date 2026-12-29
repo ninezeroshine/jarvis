@@ -7,19 +7,23 @@
 // Вход — способ A в своём профиле (program.ts): account/login/start {type: "chatgpt"} даёт ссылку, владелец открывает
 // её сам, программа сообщает account/login/completed. Токены хранит сама программа в профиле; Jarvis их не читает.
 // Аккаунт не типа chatgpt (ключ API, Bedrock) — отказ: с ним программа тратила бы деньги по счёту, а не подписку.
-import { EFFORTS, validEffort } from "../../effort.ts";
+import fs from "node:fs";
+import type { Capture } from "../../capabilities.ts";
+import { protocolMethods } from "./schema.ts";
+import { EFFORTS, ordinaryEffort, validEffort, withFloor } from "../../effort.ts";
+import { deepMode, extraMode, levelMode, newSpeed } from "../modes.ts";
 import { TIERS } from "../tiers.ts";
 import type { Engine, EngineLimit, EngineStatus } from "../types.ts";
 import { refused } from "../types.ts";
 import { SignInError, signInText } from "../signin.ts";
 import { askCodex } from "./ask.ts";
 import { FRAME } from "./frame.ts";
-import { readLimits, type CodexLimits } from "./limits.ts";
-import { CODEX_FAMILIES, CODEX_TIERS, familyOf, tierOfFamily, tierPlan, versionOf } from "./tiers.ts";
+import { codexLong, fastOff, readLimits, type CodexLimits } from "./limits.ts";
+import { CODEX_FAMILIES, CODEX_TIERS, familyOf, fastRate, tierOfFamily, tierPlan, versionOf } from "./tiers.ts";
 import { codexEnv, codexExe, codexHome, killTree, prepareHome, startServer, type CodexDeps } from "./program.ts";
-import { CodexRpc } from "./rpc.ts";
+import { CodexRpc, listModels, METHODS } from "./rpc.ts";
 import { openSession } from "./session.ts";
-import { accountOf, limitRows, obj } from "./translate.ts";
+import { accountOf, limitRows, obj, quotaOf } from "./translate.ts";
 
 export type { CodexDeps } from "./program.ts";
 export { accountOf } from "./translate.ts";
@@ -72,49 +76,97 @@ export function codex(d: CodexDeps = {}): Engine {
   const exe = () => codexExe(codexEnv(d, home()));
 
   /** Служебный процесс сервера протокола: поднимается по первому вопросу и снимается после простоя. */
-  let live: { rpc: CodexRpc; ready: Promise<void>; version: string | null; err: string; gone: boolean } | null = null;
+  let live: { rpc: CodexRpc; ready: Promise<void>; version: string | null; /** Файл программы, из которого он поднят. */ of: string; err: string; gone: boolean } | null = null;
   let idle: NodeJS.Timeout | undefined;
   const login: { pending: boolean; id: string | null; url: string | null; error: string | null; timer?: NodeJS.Timeout } = { pending: false, id: null, url: null, error: null };
   let asking: Promise<EngineStatus> | null = null;
   /** Модели из последнего удачного model/list (id программы, без скрытых): по ним уровень находит свою модель. */
   let catalog: string[] = [];
-  /** Те же модели для списка панели: название, описание каталога и уровни мышления. at — когда каталог пришёл. */
-  let rows: { id: string; title: string; hint: string; efforts: string[]; effort: string | null }[] = [];
+  /** Те же модели для списка панели: название, описание каталога, уровни мышления и скорости со словами программы. */
+  let rows: { id: string; title: string; hint: string; efforts: { id: string; said: string }[]; speeds: { id: string; title: string; said: string }[]; effort: string | null }[] = [];
   let catalogAt = 0;
+  const minimum = () => {
+    const value = d.minEffort?.();
+    return ordinaryEffort(value) ? value : "high";
+  };
+  const effectiveEffort = (model: string | null, value: string | null) => {
+    const levels = rows.find(m => m.id === model)?.efforts.map(e => e.id);
+    return withFloor(value, minimum(), levels?.length ? levels : EFFORTS);
+  };
+  /** Файл программы, от которого каталог: обновилась программа — список спрашивается заново, не дожидаясь суток. */
+  let catalogOf = "";
+  const build = () => {
+    const file = exe();
+    const s = file ? fs.statSync(file, { throwIfNoEntry: false }) : undefined;
+    return s ? `${file}|${s.size}|${s.mtimeMs}` : "";
+  };
   /** Когда каталог не дался (не вошёл, программа молчит): до конца паузы список моделей программу заново не поднимает. */
   let failedAt = 0;
-  /** Разобрать ответ model/list. Каталог обновляется только непустым ответом: сбой прежний каталог не стирает. */
-  const takeCatalog = (list: Raw | null): string[] => {
+  let capture: Capture | undefined;
+  /** Для сравнения нужен каталог того же процесса, который подтвердил вход и версию. */
+  const takeCatalog = (list: Raw | null, of: string, version?: string | null): string[] => {
     const shown = (Array.isArray(list?.data) ? list.data : []).map(obj).filter((o): o is Raw => !!o && o.hidden !== true);
     const got = shown
       .map((o) => {
         const id = str(o.model, 80) ?? str(o.id, 80) ?? "";
-        // Уровни вне списка ядра (EFFORTS) настройки и запуск не принимают — в меню их нет
-        const efforts = (Array.isArray(o.supportedReasoningEfforts) ? o.supportedReasoningEfforts : []).map((e) => obj(e)?.reasoningEffort).filter(validEffort);
-        return { id, title: str(o.displayName, 60) ?? id, hint: str(o.description, 200) ?? "", efforts, effort: str(o.defaultReasoningEffort, 20) };
+        // Уровень, которого ядро не знает, тоже в списке: что с ним можно, решают engines/modes.ts и mode-rights.ts
+        const said = (v: unknown) => (Array.isArray(v) ? v : []).map(obj).filter((x): x is Raw => !!x);
+        const efforts = said(o.supportedReasoningEfforts).flatMap((e) => (validEffort(e.reasoningEffort) ? [{ id: e.reasoningEffort, said: str(e.description, 160) ?? "" }] : []));
+        const speeds = said(o.serviceTiers).flatMap((t) => { const tier = str(t.id, 40); return tier ? [{ id: tier, title: str(t.name, 40) ?? tier, said: str(t.description, 160) ?? "" }] : []; });
+        return { id, title: str(o.displayName, 60) ?? id, hint: str(o.description, 200) ?? "", efforts, speeds, effort: str(o.defaultReasoningEffort, 20) };
       })
       .filter((m) => m.id);
     if (got.length) {
       rows = got;
       catalog = got.map((m) => m.id);
       catalogAt = Date.now();
+      catalogOf = of;
       failedAt = 0;
+      if (version) void capture?.(version, async () => {
+        const file = exe();
+        if (!file || !Array.isArray(list?.data) || !list.data.every(x => typeof obj(x)?.hidden === "boolean")
+          || shown.length !== got.length || !shown.every((o, i) => Array.isArray(o.supportedReasoningEfforts)
+            && o.supportedReasoningEfforts.length === got[i]!.efforts.length && got[i]!.efforts.length
+            && Array.isArray(o.serviceTiers) && o.serviceTiers.length === got[i]!.speeds.length)) return null;
+        const models = got.map(m => ({
+          id: m.id, title: m.title, levels: m.efforts.map(e => e.id),
+          speeds: m.speeds.filter(s => s.id !== "default").map(s => s.id === "priority" ? "fast" : s.id),
+        }));
+        // Схема — независимый источник. При её сбое сохраняем модели, но не выдаём пустоту за исчезновение методов.
+        const methods = await (d.methods ? d.methods() : protocolMethods(d, file, version)).catch(() => []);
+        if (of !== build()) return null;
+        return { models, commands: [], methods, methodsMissing: !methods.length };
+      });
     }
     return shown.map((o) => str(o.displayName, 60) ?? str(o.model, 60) ?? "").filter(Boolean);
   };
   /** Последний замер лимита (карточка, limits, сессия): срок отказа, когда ход упал по лимиту без нового замера. */
   let lastLimits: CodexLimits | null = null;
+  /** Кому сказать, что режимы моделей теперь описаны иначе (watchModels). */
+  let relisted: (() => void) | null = null;
+  /** Доплата за режим: на аккаунте есть купленные кредиты или про них неизвестно — риск есть. */
+  const moneyOf = (credits = lastLimits?.credits) => (!credits ? ("unknown" as const) : credits.has || credits.unlimited ? ("possible" as const) : ("none" as const));
+  /** Новый замер. Сменилась из-за него цена или причина у режимов — список моделей в панели пора собрать заново. */
+  const setLimits = (lim: CodexLimits | null) => {
+    const words = () => `${moneyOf()} ${fastOff(lastLimits)}`;
+    const was = words();
+    lastLimits = lim;
+    if (rows.length && words() !== was) relisted?.();
+  };
   /** Кому отдавать замер, который пришёл не по запросу limits (сессия: перед ходом и уведомлением программы). */
   const watchers: ((list: EngineLimit[]) => void)[] = [];
   const noteLimits = (lim: CodexLimits, quiet = false) => {
-    lastLimits = lim;
+    setLimits(lim);
     const rows = limitRows(lim, catalog);
     if (!quiet && rows.length) for (const fn of watchers) fn(rows);
     return rows;
   };
   /** Последнее, что программа сказала о входе: false — не вошла. */
   let signedIn = true;
-  const noteSignIn = (yes: boolean) => void (signedIn = yes);
+  const noteSignIn = (yes: boolean) => {
+    signedIn = yes;
+    if (!yes) setLimits(null);
+  };
   /** Окна моделей, которые программа назвала в ходах: id → токены. */
   const windows = new Map<string, number>();
   const plan = () => tierPlan(d.tiers?.());
@@ -161,12 +213,17 @@ export function codex(d: CodexDeps = {}): Engine {
 
   const notify = (method: string, p: Raw) => {
     if (method === "account/login/completed" && login.pending && (p.loginId == null || p.loginId === login.id)) {
-      if (p.success === true) failedAt = 0;
+      if (p.success === true) {
+        failedAt = 0;
+        setLimits(null);
+      }
       endLogin(p.success === true ? null : (str(p.error, 400) ?? "вход не удался"));
     }
   };
 
   const open = async (): Promise<NonNullable<typeof live>> => {
+    // Программу обновили, а процесс прежний: спрашивать его о моделях нечего. Идущие вызовы и вход он доводит сам
+    if (live && !live.gone && live.of !== build() && busy <= 1 && !login.pending) close();
     if (live && !live.gone) {
       await live.ready;
       return live;
@@ -174,8 +231,9 @@ export function codex(d: CodexDeps = {}): Engine {
     const file = exe();
     if (!file) throw new Error(NOT_FOUND);
     prepareHome(home());
+    const of = build();
     const child = startServer(d, file, home());
-    const me: NonNullable<typeof live> = { rpc: null as unknown as CodexRpc, ready: Promise.resolve(), version: null, err: "", gone: false };
+    const me: NonNullable<typeof live> = { rpc: null as unknown as CodexRpc, ready: Promise.resolve(), version: null, of, err: "", gone: false };
     me.rpc = new CodexRpc(child, {
       notify,
       exit: (_code, err) => {
@@ -232,21 +290,23 @@ export function codex(d: CodexDeps = {}): Engine {
       if (account && !problem) {
         const [lim, list] = await Promise.all([
           p.rpc.call("account/rateLimits/read", undefined).then(readLimits, (e: Error) => e),
-          p.rpc.call<Raw>("model/list", { limit: 100 }).catch(() => null),
+          listModels(p.rpc).catch(() => null),
         ]);
         const warn: string[] = [];
         if (lim instanceof Error) warn.push(`Лимит не прочитан: ${lim.message.slice(0, 200)}`);
         else {
           out.windows = lim.windows.map((w) => ({ group: w.title ?? w.limit, window: w.window, usedPct: w.usedPct, resetsAt: w.resetsAt }));
           account.plan ??= lim.plan;
+          if (quotaOf(lim).rejected) out.exhausted = "Лимит ChatGPT исчерпан. Дождись сброса.";
           if (lim.reached) warn.push(`Программа говорит, что лимит достигнут (${lim.reached}).`);
           if (lim.credits?.has && !lim.credits.unlimited)
             warn.push("На аккаунте есть купленные кредиты: если лимит плана кончится посреди хода, Codex начнёт тратить их. Из Jarvis это не запретить — выключи использование кредитов в настройках ChatGPT.");
         }
         out.warning = warn.join(" ") || null;
-        out.models = takeCatalog(list);
+        out.models = takeCatalog(list, p.of, p.version);
         // Замер карточки — и в общий учёт: «Топливо» и порог видят то же, что карточка
-        if (!(lim instanceof Error)) noteLimits(lim);
+        if (lim instanceof Error) setLimits(null);
+        else noteLimits(lim);
       }
       out.tiers = TIERS.map((tier) => ({ tier, family: plan()[tier], model: tierModel(tier) }));
     } catch (e) {
@@ -258,12 +318,19 @@ export function codex(d: CodexDeps = {}): Engine {
 
   /** Идущий вопрос о каталоге: одновременные вызовы ждут его, а не спрашивают программу каждый. */
   let loading: Promise<void> | null = null;
-  /** Каталог для списка моделей: служебные account/read и model/list, модель не вызывается. Вход не через ChatGPT — каталога нет. */
+  /** Вместе с каталогом узнаём допуск к Fast. Если замер недоступен, модель остаётся в списке. */
   const loadCatalog = () =>
     (loading ??= use(async (p) => {
       const { account, problem } = accountOf(await p.rpc.call("account/read", { refreshToken: false }));
       noteSignIn(!!account);
-      if (account && !problem) takeCatalog(await p.rpc.call<Raw>("model/list", { limit: 100 }));
+      if (account && !problem) {
+        const [list, limits] = await Promise.all([
+          listModels(p.rpc),
+          p.rpc.call("account/rateLimits/read", undefined, 4000).then(readLimits, () => null),
+        ]);
+        setLimits(limits);
+        takeCatalog(list, p.of, p.version);
+      }
     }).finally(() => (loading = null)));
 
   /** Готова ли песочница Windows. Программа ответила незнакомым состоянием — это «не удалось узнать», а не «нет». */
@@ -276,6 +343,8 @@ export function codex(d: CodexDeps = {}): Engine {
 
   const engine: Engine = {
     id: "codex",
+    usedMethods: METHODS,
+    watchCapabilities: fn => void (capture = fn),
     title: "ChatGPT (Codex)",
     about:
       "Подписка ChatGPT через программу Codex в отдельном профиле Jarvis (~/.jarvis/engines/codex): вход, тариф и остаток лимитов. " +
@@ -286,19 +355,14 @@ export function codex(d: CodexDeps = {}): Engine {
     // программы не признаёт, всё, что дошло до решения запуска, судит политика ядра. subagents: false — это субагенты,
     // которых объявляет ядро (консультант); свои субагенты программы у исполнителя с правками есть (session.ts).
     // Режима плана с утверждением нет (plan): план — роль «план» итоговым текстом. Правила ведущего — припиской ядра.
-    traits: { classifier: false, browser: true, subagents: false, transcript: false, plan: false, readOnly: true, lead: true, worker: true, ownerMcp: true, skills: "index", projectRules: false },
+    traits: { classifier: false, browser: true, subagents: false, transcript: false, plan: false, readOnly: true, lead: true, worker: true, ownerMcp: true, skills: "index", projectRules: false, live: ["compact", "mcpServerStatus"] },
     mcpKinds: ["stdio", "http"],
     frame: FRAME,
     // Уровень задаётся явно: по умолчанию рабочая и старшая модели ChatGPT идут на low
-    advice: {
-      lead: { effort: "medium", why: "Джарвис раздаёт работу, а не копает сам" },
-      work: { effort: "medium", why: "high нужен только миграциям и многошаговым задачам" },
-      plan: { effort: "high", why: "ошибка в плане дороже токенов" },
-      inspect: { effort: "medium", why: "работа с чёткими границами на лёгкой модели" },
-      review: { effort: "medium", why: "старшая модель сильна и на среднем, а лимит тратит быстро" },
-      consult: { effort: "medium", why: "старшая модель сильна и на среднем, а лимит тратит быстро" },
-      service: { effort: "low", why: "короткая сводка по готовым данным" },
-      morning: { effort: "medium", why: "сводит картину по проектам, а не копает" },
+    get minEffort() { return minimum(); },
+    get advice() {
+      const base = { effort: minimum(), why: "наименьший уровень мышления в настройках ChatGPT" };
+      return { lead: base, helper: base, work: base, plan: base, inspect: base, review: base, consult: base, service: base, morning: base };
     },
     account: SUBSCRIPTION,
     // Порог лимита ChatGPT по умолчанию 90 %, владелец меняет его в карточке (Settings.engineGuards)
@@ -317,17 +381,36 @@ export function codex(d: CodexDeps = {}): Engine {
       if (rows.length) return (rows.find((m) => m.id === name) ?? rows.find((m) => m.id.toLowerCase() === low || m.title.toLowerCase() === low))?.id ?? null;
       return /^gpt-\d+(?:\.\d+)?-[a-z]+$/.test(name) && CODEX_FAMILIES.includes(familyOf(name) ?? "") ? name : null;
     },
-    /** Список — у самой программы (model/list), кэш на сутки; не вошёл или программа молчит — прежний список и пауза до новой попытки. */
+    /** Список — у самой программы (model/list), кэш на сутки или до её обновления; не вошёл или программа молчит — прежний список и пауза до новой попытки. */
     async models(force = false) {
-      if (force || ((!catalogAt || Date.now() - catalogAt > 86400e3) && Date.now() - failedAt > RETRY_MS)) {
+      if (force || ((!catalogAt || Date.now() - catalogAt > 86400e3 || build() !== catalogOf) && Date.now() - failedAt > RETRY_MS)) {
         const before = catalogAt;
         await loadCatalog().catch(() => undefined);
         if (catalogAt === before) failedAt = Date.now();
       }
-      return rows.map((m) => ({ id: m.id, title: m.title, hint: m.hint, efforts: [...m.efforts], tier: tierOfFamily(plan(), familyOf(m.id)), window: windows.get(m.id) ?? null }));
+      return rows.map((m) => ({ id: m.id, title: m.title, hint: m.hint, efforts: m.efforts.map((e) => e.id), tier: tierOfFamily(plan(), familyOf(m.id)), window: windows.get(m.id) ?? null }));
     },
     /** Пока каталог не пришёл, ядро про уровни не знает: допустим любой, негодный программа отклонит сама при старте. */
-    efforts: (model) => (rows.length ? (rows.find((m) => m.id === model)?.efforts ?? []) : EFFORTS),
+    efforts: (model) => (rows.length ? (rows.find((m) => m.id === model)?.efforts.map((e) => e.id) ?? []) : EFFORTS),
+    /**
+     * Уровни и скорости модели словами каталога. Доплату программа отдельно не называет: на аккаунте есть купленные
+     * кредиты или про них неизвестно — риск есть. Стандартная скорость (default) — отсутствие выбора, а не режим.
+     */
+    modes(model) {
+      if (!rows.length) return null;
+      const row = rows.find((m) => m.id === model);
+      if (!row) return [];
+      const money = moneyOf();
+      return [
+        ...row.efforts.map((e) => levelMode(e.id, e.said, e.id === "ultra" ? { money, off: undefined } : e.id === codexLong.level ? { money, long: true } : {})),
+        deepMode(row.efforts.map((e) => e.id)),
+        ...row.speeds.filter((s) => s.id !== "default").map((s) => {
+          if (s.id !== "priority") return newSpeed(s.id, s.title, s.said);
+          const rate = fastRate(row.id);
+          return extraMode("fast", { money, off: fastOff(lastLimits), ...(rate ? { rate } : {}) });
+        }),
+      ];
+    },
     async available() {
       if (!exe()) return { ok: false, error: NOT_FOUND };
       return signedIn ? { ok: true } : { ok: true, auth: signInText(SUBSCRIPTION) };
@@ -336,17 +419,24 @@ export function codex(d: CodexDeps = {}): Engine {
      * Лимит подписки для общего учёта: служебный вызов, модель не вызывается. Не вошёл или вошёл не через ChatGPT —
      * отказ словами (панель покажет его у строки лимита), а не пустой замер.
      */
+    long: codexLong,
+    jobReading: () => lastLimits,
     limits: () =>
       use(async (p) => {
         const { account, problem } = accountOf(await p.rpc.call("account/read", { refreshToken: false }));
         noteSignIn(!!account);
         if (!account) throw new SignInError(SUBSCRIPTION);
         if (problem) throw new Error(problem);
-        return noteLimits(readLimits(await p.rpc.call("account/rateLimits/read", undefined)), true);
+        const lim = await p.rpc.call("account/rateLimits/read", undefined).then(readLimits, (error) => {
+          setLimits(null);
+          throw error;
+        });
+        return noteLimits(lim, true);
       }),
     watchLimits(fn) {
       watchers.push(fn);
     },
+    watchModels: (fn) => void (relisted = fn),
     /** Несколько вкладок панели спрашивают разом — программе уходит один набор вопросов. */
     status() {
       asking ??= readStatus().finally(() => (asking = null));
@@ -373,7 +463,7 @@ export function codex(d: CodexDeps = {}): Engine {
       if (!file) throw new Error(NOT_FOUND);
       o.signal.throwIfAborted();
       prepareHome(home());
-      return askCodex(o, { d, home: home(), exe: file, signedIn: noteSignIn });
+      return askCodex(o, { d, home: home(), exe: file, signedIn: noteSignIn, effectiveEffort });
     },
     // Разговор ведущего или исполнителя: режим песочницы и перехват — по запуску (q.run), session.ts
     query: (q) => {
@@ -384,6 +474,7 @@ export function codex(d: CodexDeps = {}): Engine {
       } catch (e) {
         return refused(`Профиль Codex не подготовлен: ${(e as Error).message}`);
       }
+      const of = build();
       return openSession(q, {
         d,
         home: home(),
@@ -395,14 +486,17 @@ export function codex(d: CodexDeps = {}): Engine {
             if (!busy && !login.pending) close();
             return askSandbox();
           }),
+        effectiveEffort,
         defaultEffort: (model, list) => {
-          if (list !== undefined) takeCatalog(list as Raw);
+          if (list !== undefined) takeCatalog(list as Raw, of);
           return rows.find((m) => m.id === model)?.effort;
         },
         tierModel: (tier, list) => {
-          if (list !== undefined) takeCatalog(list as Raw);
+          if (list !== undefined) takeCatalog(list as Raw, of);
           return tierModel(tier);
         },
+        hasPersistent: (model) => !!rows.find(m => m.id === model)?.efforts.some(x => x.id === codexLong.level),
+        hasFast: (model) => !!rows.find((m) => m.id === model)?.speeds.some((s) => s.id === "priority"),
         onLimits: (lim) => void noteLimits(lim),
         lastLimits: () => lastLimits,
         signedIn: noteSignIn,

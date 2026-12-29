@@ -1,8 +1,9 @@
-// Инструменты ядра у исполнителя (сервер owner): лист опроса владельцу и сообщение о проблеме среды. Кроме листа в ленте,
-// заметки ведущему и пункта «Жду», они ничего не делают. Кому какой дан, решает ядро (workerInit в core/control.ts).
+// Инструменты ядра у исполнителя (сервер owner): показ файлов и лист опроса владельцу, сообщение о проблеме среды. Кроме
+// карточек и листа в ленте, заметки ведущему и пункта «Жду», они ничего не делают. Кому какой дан, решает ядро (workerInit в core/control.ts).
 import { z } from "zod";
 import { RUN_MIN } from "../alarms.ts";
 import { SURVEY } from "../survey.ts";
+import { showFiles } from "./files.ts";
 import { defineTool, type JarvisTool, type Shape, type ToolCtx } from "./types.ts";
 
 /** Как устроен лист: общая часть описания инструмента у Джарвиса и у исполнителя. */
@@ -61,6 +62,15 @@ const reportProblem = defineTool<typeof PROBLEM_SHAPE, ToolCtx>({
   run: async (a, { run, host }) => host.reportProblem(run, a),
 });
 
+const job = defineTool({
+  name: "job",
+  description: "Перед концом хода сообщи итог. done — цель достигнута, more — осталось сделать (inMin — отложить), blocked — нужен человек. В note укажи сделанное, доказательство и следующий шаг.",
+  shape: { state: z.enum(["done", "more", "blocked"]), note: z.string().trim().min(1).max(2000), inMin: z.number().positive().max(2880).optional() },
+  scope: "worker",
+  morning: "Недоступно",
+  run: async (a, { run }: ToolCtx) => run.job ? { ok: true, text: run.job.report(a) } : { ok: false, text: "Нет долгой работы" },
+});
+
 const WAKE_SHAPE = {
   inMin: z.number().min(RUN_MIN.min).max(RUN_MIN.max).optional().describe(`через сколько минут разбудить, ${RUN_MIN.min}–${RUN_MIN.max}`),
   note: z.string().max(300).optional().describe("что сделать после пробуждения — вернётся тебе в сообщении будильника"),
@@ -85,9 +95,9 @@ const wakeMe = defineTool<typeof WAKE_SHAPE, ToolCtx>({
 });
 
 /**
- * Инструменты сервера owner для исполнителя: survey — тем, у кого владелец рядом, report_problem — исполнителям ведущего,
+ * Инструменты сервера owner для исполнителя: show_files — каждому, survey — тем, у кого владелец рядом, report_problem — исполнителям ведущего,
  * wake_me — исполнителям ведущего, которых запустил его разговор (утреннему обходу будить некого).
  */
-export function workerTools(give: { survey: boolean; problem: boolean; wake?: boolean }): JarvisTool<Shape, ToolCtx>[] {
-  return [...(give.survey ? [survey] : []), ...(give.problem ? [reportProblem] : []), ...(give.wake ? [wakeMe] : [])] as JarvisTool<Shape, ToolCtx>[];
+export function workerTools(give: { survey: boolean; problem: boolean; wake?: boolean; job?: boolean }): JarvisTool<Shape, ToolCtx>[] {
+  return [showFiles, ...(give.survey ? [survey] : []), ...(give.problem ? [reportProblem] : []), ...(give.job ? [job] : []), ...(give.wake ? [wakeMe] : [])] as JarvisTool<Shape, ToolCtx>[];
 }

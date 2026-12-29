@@ -7,5 +7,8 @@ const POPS = ".smenu-pop, .cmenu, .palette, dialog[open], .selbar:not([data-hidd
 /** Поверх окна открыто меню, палитра, просмотр картинки или плашка выделенного текста. */
 export const popOpen = () => !!document.querySelector(POPS);
 
+/** Esc уже нужен другому слою: меню, открытому окну или боковой панели — её он закрывает и тогда, когда ведущий в ней отвечает. */
+export const escTaken = () => !!document.querySelector(`.modal, .drawer, ${POPS}`);
+
 /** Поверх боковой панели открыто то же самое или само окно (новая сессия, новый помощник, проекты в фокусе). */
 export const overDrawer = () => !!document.querySelector(`.modal, ${POPS}`);

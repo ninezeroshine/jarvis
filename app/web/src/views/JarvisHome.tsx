@@ -1,14 +1,14 @@
+import { SessionTools } from "../ui/SessionTools.tsx";
 // Главный экран Jarvis: спокойный разговор с помощником по центру и компактная колонка фокуса справа.
 // Вся телеметрия и графики сохранены во вкладке «Монитор» (#/monitor).
 import { AnimatePresence, motion } from "motion/react";
 import {
   ArrowUpRight,
   Bot,
-  Brain,
   Cpu,
+  Ellipsis,
   FolderKanban,
   Hourglass,
-  ClipboardList,
   ListChecks,
   Loader2,
   MessageSquarePlus,
@@ -28,26 +28,32 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { ProjectSummary } from "../lib/types.ts";
 import { completeTask, ensureThread, interruptRun, loadThread, openFocusPicker, openNewSession, queuedWords, runModelLabel, updateSettings, useModels, useThread, useUi } from "../lib/control.ts";
 import { SENIOR, askLead, handoffLead, leadDot, leadDraft, leadProjects, leadStateText, markSeen, newLeadThread, openCardsOf, setActiveLead, setLeadAccess, useLead, useLeadName, useLeadRun, useLeads } from "../lib/leads.ts";
-import { agentRows, ctxWindowOf, heavyTalk, leadHref, leadName, leadOf } from "../lib/derive.ts";
-import { ago, tok } from "../lib/format.ts";
+import { agentRows, ctxWindowOf, decisionsOf, questionsOf, heavyTalk, leadHref, leadName, leadOf } from "../lib/derive.ts";
+import { ago, plural, tok } from "../lib/format.ts";
+import { PHONE, touch } from "../lib/phone.ts";
 import { go, href } from "../lib/router.ts";
 import { sentLead, toWhom } from "../lib/review.ts";
 import { useLeadPick } from "../lib/rolestart.ts";
 import { useStore } from "../lib/store.ts";
+import { PastCard, onlyPast } from "../ui/ReturnTalk.tsx";
 import { RunThread } from "../ui/RunThread.tsx";
 import { SubscriptionFuel } from "../ui/SubscriptionFuel.tsx";
 import { ATTACH_HINT, Composer, type ComposerHandle, type ComposerMessage } from "../ui/Composer.tsx";
 import { SavedReviewRow } from "../ui/SavedReviewRow.tsx";
 import { HandoffChip } from "../ui/HandoffChip.tsx";
 import { AlarmChip } from "../ui/AlarmChip.tsx";
+import { TurnChips } from "../ui/TurnChips.tsx";
+import { sendTurn, useLeadTurn } from "../lib/turn.ts";
 import { JarvisPrefs } from "../ui/JarvisPrefs.tsx";
-import { ACCESS_MENU, AUTONOMY_MENU, changeLeadFallbacks, useEffortMenu, useModelMenu } from "../ui/settings/jarvis.tsx";
+import { ACCESS_MENU, AUTONOMY_MENU, LeadModes, changeLeadFallbacks, useModelMenu } from "../ui/settings/jarvis.tsx";
 import { FallbackMenu, fallbacksLabel } from "../ui/Fallbacks.tsx";
 import { ACCESS, type Access } from "../../../core/access.ts";
-import { CloseLead, LeadRoute, LeadTabs, LeadZone, NewLeadButton, useScrollMemory } from "../ui/LeadTabs.tsx";
-import { LoadError, Reveal, SelectMenu, SwapText, ease, useNow } from "../ui/primitives.tsx";
+import { LeadColumn, LeadSwitch, useHasHelpers, useLeadsNarrow } from "../ui/LeadList.tsx";
+import { CloseLead, LeadRoute, LeadZone, NewLeadButton, useScrollMemory } from "../ui/LeadTools.tsx";
+import { LoadError, Reveal, SelectMenu, SwapText, ease, useMedia, useNow } from "../ui/primitives.tsx";
 import { SnapshotWait } from "../ui/SnapshotWait.tsx";
 import { MenuButton, menuProps, useReplyTarget } from "../ui/ContextMenu.tsx";
+import { DecisionRow, QuestionRow } from "../ui/Decisions.tsx";
 
 const isNothing = (s: string | null | undefined) => !s || /^ничего/i.test(s.trim());
 
@@ -92,8 +98,9 @@ const STARTERS: Starter[] = [
  * leadId — чей разговор на экране: Джарвис (#/) или помощник (#/a/<id>). Смена вкладки страницу не перемонтирует:
  * по id ведущего пересоздаются лента, поле ввода и тело разговора, а прокрутка каждого возвращается из памяти.
  * at — шаг разговора из ссылки (?at=<шаг>): лента прокручивает к нему и подсвечивает.
+ * side — телефон: на экране колонка фокуса («Сводка»), разговор под ней остаётся на своём месте.
  */
-export function JarvisHome({ at, lead: routeLead }: { at?: string; lead?: string }) {
+export function JarvisHome({ at, lead: routeLead, side }: { at?: string; lead?: string; side?: boolean }) {
   const leadId = routeLead ?? SENIOR;
   const snap = useStore((s) => s.snap);
   const leads = useLeads();
@@ -107,6 +114,9 @@ export function JarvisHome({ at, lead: routeLead }: { at?: string; lead?: string
   const [empty, setEmpty] = useState(true);
   const [attached, setAttached] = useState<ProjectSummary | null>(null);
   const [prefsOpen, setPrefsOpen] = useState(false);
+  // Телефон: редкие действия шапки и строки под полем раскрываются по «⋯»
+  const phone = useMedia(PHONE);
+  const [more, setMore] = useState<"head" | "foot" | null>(null);
   const composer = useRef<ComposerHandle>(null);
   const body = useRef<HTMLDivElement>(null);
 
@@ -120,6 +130,7 @@ export function JarvisHome({ at, lead: routeLead }: { at?: string; lead?: string
   // Помощника нет в снимке, хотя снимок пришёл: закрыт или адрес чужой. Пока снимка нет — это загрузка, а не «не найден».
   const missing = !senior && !!snap && !lead;
   // Снимка ещё нет или у разговора есть id, а запуска или ленты нет — загрузка, а не пустой разговор с подсказками
+  const past = onlyPast(thread?.items);
   const loadingThread = !snap || !!lead?.runId && (!run || (!thread?.loaded && !thread?.error));
 
   // Открытая вкладка — адресат строки внизу и боковой панели на других страницах; её ответы прочитаны
@@ -133,6 +144,7 @@ export function JarvisHome({ at, lead: routeLead }: { at?: string; lead?: string
   useEffect(() => {
     setAttached(null);
     setPrefsOpen(false);
+    setMore(null);
     setEmpty(true);
   }, [leadId]);
 
@@ -140,18 +152,26 @@ export function JarvisHome({ at, lead: routeLead }: { at?: string; lead?: string
     if (run) ensureThread(run.id);
   }, [run?.id]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  // На телефоне фокус поднимает клавиатуру на пол-экрана: пришли прочитать — курсор ставит только прямая просьба
+  const asked = useRef(focusDock);
   useEffect(() => {
+    if (touch() && asked.current === focusDock) return;
+    asked.current = focusDock;
     requestAnimationFrame(() => composer.current?.focus());
   }, [focusDock, leadId]);
 
   useScrollMemory(leadId, body, !!run && !!thread?.loaded && thread.items.length > 0);
+
+  // Модель и мышление Джарвиса — в его роли, помощника — в его профиле (меняются через /api/leads/:id)
+  const { model: modelValue, effort: effortValue, fallbacks } = useLeadPick(lead, senior);
+  const turn = useLeadTurn(leadId, modelValue, effortValue, () => composer.current?.focus());
 
   /** Сообщение из поля ввода. Ядро не приняло — поле само вернёт текст и вложения, а здесь возвращается чип проекта. */
   const send = async (m: ComposerMessage): Promise<boolean> => {
     const project = attached;
     const head = project ? `[Я говорю про проект ${project.name}, страница #/p/${project.id}]` : "";
     setAttached(null);
-    const ok = (await askLead(leadId, [head, m.text].filter(Boolean).join("\n"), m.attachments)) !== null;
+    const ok = (await sendTurn(leadId, turn, (t) => askLead(leadId, [head, m.text].filter(Boolean).join("\n"), m.attachments, t, m.sendId))) !== null;
     if (!ok) setAttached(project);
     return ok;
   };
@@ -172,13 +192,11 @@ export function JarvisHome({ at, lead: routeLead }: { at?: string; lead?: string
 
   const attachProject = (p: ProjectSummary) => {
     setAttached(p);
+    if (side) return go(leadHref(leadId));
     requestAnimationFrame(() => composer.current?.focus());
   };
 
-  // Модель и мышление Джарвиса — в его роли, помощника — в его профиле (меняются через /api/leads/:id)
-  const { model: modelValue, effort: effortValue, fallbacks } = useLeadPick(lead, senior);
   const { options: modelOptions, change: onModelChange, footer: modelMenuFooter } = useModelMenu(modelValue, undefined, lead);
-  const effortMenu = useEffortMenu(modelValue, effortValue, undefined, lead, run?.appliedEffort);
   const starters = senior ? STARTERS : STARTERS.filter((s) => !s.senior);
   // Уровень допуска вкладки: с ним идут её разговор и исполнители. Турбо — после подтверждения с последствием
   const access: Access = lead?.access ?? "normal";
@@ -214,44 +232,50 @@ export function JarvisHome({ at, lead: routeLead }: { at?: string; lead?: string
   const sentTasks = useMemo(() => waitingAll.filter((t) => !!sentLead(t, leads)), [waitingAll, leads]);
   const shownTasks = useMemo(() => [...waitingTasks, ...sentTasks], [waitingTasks, sentTasks]);
   const savedCount = waitingAll.filter((t) => t.saved).length;
-  // Открытые листы опроса — Джарвиса и исполнителей: строка на каждый над задачами «Жду», свежие сверху
-  const sheets = useMemo(() => (snap?.runs ?? []).filter((r) => !!r.survey).sort((a, b) => b.updatedAt - a.updatedAt), [snap?.runs]);
-  // Лист ведущего открытой вкладки лежит в разговоре на этом же экране: клик прокручивает к нему, а не переходит по адресу.
-  // Лист другого ведущего — переход на его вкладку.
-  const openChatSheet = (e: React.MouseEvent, id: string) => {
-    const el = document.querySelector(`[data-survey="${CSS.escape(id)}"]`);
-    if (!el) return;
-    e.preventDefault();
-    el.scrollIntoView({ behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth", block: "start" });
-  };
+  // Кто стоит без моего ответа — карточки и листы опроса: строка на каждого над делами «Жду», число то же, что у острова.
+  // В «Агентах» их уже нет: один запуск — одна строка
+  const decisions = useMemo(() => decisionsOf(snap?.runs), [snap?.runs]);
+  const questions = questionsOf(snap?.live);
+  const waitingCount = decisions.length + questions.length;
+  const busy = agents.rows.filter((x) => x.state !== "waiting");
   const models = useModels();
   const pname = (id: string | null) => (id ? (snap?.projects.find((p) => p.id === id)?.name ?? id) : "—");
 
+  // Помощники есть — слева столбец; на телефоне ему нет места, и список открывается из имени в шапке
+  const [narrow, setNarrow] = useLeadsNarrow();
+  const column = useHasHelpers() && !phone;
+  const openLead = (id: string) => go(leadHref(id));
+
   return (
-    <div className="page jhome">
+    <div className={`page jhome ${column ? (narrow ? "has-rail" : "has-leads") : ""} ${side ? "is-side" : ""}`}>
+      {column && <LeadColumn current={leadId} onPick={openLead} narrow={narrow} onNarrow={setNarrow} />}
       {/* ---------- Центр: разговор ведущего — Джарвиса или помощника ---------- */}
       <Reveal as="section" className="card jhome-chat">
-        <LeadTabs current={leadId} onPick={(id) => go(leadHref(id))} />
         {missing ? (
           <div className="lead-missing" role="status">
             <span className="drawer-orb" />
             <h1>Помощник закрыт или не найден</h1>
-            <p className="muted">Его вкладки больше нет. Разговор, если он был, остался в истории сессий.</p>
+            <p className="muted">В списке его больше нет. Разговор, если он был, остался в истории сессий.</p>
             <a className="btn" href="#/">
               К Джарвису
             </a>
           </div>
         ) : (
           <>
-        <header className="jhome-head">
+        <header className={`jhome-head ${more === "head" ? "is-more" : ""}`}>
           <span className={leadDot(lead)} />
           <div className="drawer-title">
-            <span>{name}</span>
+            {phone ? <LeadSwitch current={leadId} name={name} onPick={openLead} /> : <span>{name}</span>}
             <SwapText className="faint" text={coreDown ? "ядро не отвечает" : leadStateText(lead, run, "готов — слушаю тебя", loadingThread)} />
           </div>
+          {phone && (
+            <button type="button" className={`btn btn-ghost btn-icon ${more === "head" ? "is-active" : ""}`} onClick={() => (setMore(more === "head" ? null : "head"), setPrefsOpen(false))} aria-expanded={more === "head"} aria-label="Действия с разговором">
+              <Ellipsis />
+            </button>
+          )}
           <div className="jhome-head-actions">
-            {/* «+» живёт в полосе вкладок; пока помощников нет и полосы нет — здесь */}
-            {leads.length < 2 && <NewLeadButton label />}
+            {/* «Новый помощник» стоит в списке; пока помощников нет и списка нет — здесь */}
+            {leads.length < 2 && <NewLeadButton />}
             {/* Проекты и зона помощника — меню в шапке: выбор сохраняется, когда меню закрыто */}
             {lead && !lead.senior && <LeadZone lead={lead} />}
             {run?.ctx ? (
@@ -308,7 +332,7 @@ export function JarvisHome({ at, lead: routeLead }: { at?: string; lead?: string
               Шага из ссылки нет в этом разговоре: он был в прошлом разговоре или журнал его уже не хранит (последние 600 событий).
             </div>
           )}
-          {run && thread && thread.items.length > 0 ? (
+          {run && thread && thread.items.length > 0 && !past ? (
             <RunThread runId={run.id} items={thread.items} working={working} doing={run.doing} quiet onReuse={(t) => composer.current?.setText(t)} focusStep={at} />
           ) : run && thread?.error ? (
             <LoadError title="Разговор не загрузился" error={thread.error} onRetry={() => void loadThread(run.id)} />
@@ -320,6 +344,7 @@ export function JarvisHome({ at, lead: routeLead }: { at?: string; lead?: string
             </SnapshotWait>
           ) : (
             <div className="jhome-empty">
+              {run && past && <PastCard runId={run.id} it={past} />}
               <div className="jhome-intro">
                 <span className="drawer-orb" />
                 <div>
@@ -405,16 +430,20 @@ export function JarvisHome({ at, lead: routeLead }: { at?: string; lead?: string
 
           <SavedReviewRow leadId={leadId} />
           <HandoffChip leadId={leadId} />
+          {run && <SessionTools key={run.id} run={run} section="lead" />}
           <AlarmChip leadId={leadId} />
+          <TurnChips turn={turn} />
           {/* Черновик у каждой вкладки свой */}
           <Composer
             key={leadId}
             ref={composer}
             draftKey={leadDraft(leadId, true)}
+            history={thread?.items}
+            onReturned={turn.restore}
             className="jhome-composer"
             dropZone=".jhome-chat"
             placeholder={
-              working ? "Можно писать — сообщение уйдёт следующим…" : attached ? `Что сделать в ${attached.name}?` : senior ? "Скажи Джарвису задачу, мысль или попроси что-то проверить…" : lead ? `Задача или мысль для помощника ${name}…` : "Задача или мысль для помощника…"
+              phone && !attached ? (working ? "Уйдёт следующим…" : "Сообщение…") : working ? "Можно писать — сообщение уйдёт следующим…" : attached ? `Что сделать в ${attached.name}?` : senior ? "Скажи Джарвису задачу, мысль или попроси что-то проверить…" : lead ? `Задача или мысль для помощника ${name}…` : "Задача или мысль для помощника…"
             }
             hint={ATTACH_HINT}
             working={working}
@@ -423,14 +452,17 @@ export function JarvisHome({ at, lead: routeLead }: { at?: string; lead?: string
             onState={(s) => setEmpty(s.empty)}
           />
 
-          <div className="jhome-controls">
+          <div className={`jhome-controls ${more === "foot" ? "is-more" : ""}`}>
             {/* До снимка выбор неизвестен: меню показало бы модель, на которой разговор не идёт */}
             {snap && (
               <SelectMenu
                 value={modelValue}
                 onChange={(v) => void onModelChange(v)}
                 options={modelOptions}
+                // На телефоне модель и допуск стоят в одной строке: место — названию модели, уровень виден в меню
+                label={phone ? modelOptions.find((o) => o.value === modelValue)?.label.split(" — сейчас ").at(-1) : undefined}
                 icon={<Cpu size={13} />}
+                className="jc-keep"
                 ariaLabel={senior ? "Модель Джарвиса" : `Модель помощника ${name}`}
                 side="up"
                 width={296}
@@ -449,9 +481,7 @@ export function JarvisHome({ at, lead: routeLead }: { at?: string; lead?: string
                 onSave={(next) => changeLeadFallbacks(next, fallbacksLabel(models, next), undefined, lead)}
               />
             )}
-            {(settings || lead) && (
-              <SelectMenu value={effortValue} onChange={(v) => void effortMenu.change(v)} options={effortMenu.options} icon={<Brain size={13} />} ariaLabel={senior ? "Уровень мышления Джарвиса" : `Уровень мышления помощника ${name}`} side="up" width={300} />
-            )}
+            {(settings || lead) && <LeadModes model={modelValue} effort={effortValue} lead={lead} turn={turn} side="up" />}
             {lead && (
               <SelectMenu
                 value={access}
@@ -459,10 +489,11 @@ export function JarvisHome({ at, lead: routeLead }: { at?: string; lead?: string
                 options={ACCESS_MENU}
                 icon={ACCESS_MENU.find((o) => o.value === access)?.icon}
                 ariaLabel={senior ? "Уровень допуска Джарвиса" : `Уровень допуска помощника ${name}`}
-                className={access === "turbo" ? "access-turbo" : undefined}
+                className={`jc-keep ${access === "turbo" ? "access-turbo" : ""}`}
                 tip={ACCESS[access].tip}
                 side="up"
                 width={340}
+                tall
               />
             )}
             {/* Автономность — общая настройка, её меняют у Джарвиса */}
@@ -476,9 +507,14 @@ export function JarvisHome({ at, lead: routeLead }: { at?: string; lead?: string
                 width={310}
               />
             )}
-            <button type="button" className="btn btn-ghost btn-sm jhome-new-sess" onClick={() => openNewSession(attached?.id)} data-tip-end data-tip="Запустить рабочую сессию в проекте напрямую">
-              <Play size={12} /> Сессия
+            <button type="button" className="btn btn-ghost btn-sm jhome-new-sess" onClick={() => openNewSession(attached?.id)} aria-label="Новая сессия" data-tip-end data-tip="Запустить рабочую сессию в проекте напрямую">
+              <Play size={12} /> <span>Сессия</span>
             </button>
+            {phone && (
+              <button type="button" className={`btn btn-ghost btn-icon jc-keep jc-more ${more === "foot" ? "is-active" : ""}`} onClick={() => setMore(more === "foot" ? null : "foot")} aria-expanded={more === "foot"} aria-label="Мышление, резервы и новая сессия">
+                <SlidersHorizontal />
+              </button>
+            )}
           </div>
           {/* Под выбором модели: на какой модели пойдёт следующий ход, если не на выбранной, почему и когда выбор откроется */}
           <LeadRoute lead={lead} />
@@ -496,6 +532,82 @@ export function JarvisHome({ at, lead: routeLead }: { at?: string; lead?: string
         </aside>
       ) : (
       <aside className="jhome-side" aria-label="Фокус">
+        {/* Кто и что ждёт меня — первым: видно без прокрутки */}
+        {shownTasks.length + waitingCount > 0 && (
+          <Reveal i={1} as="section" className="card jside-card">
+            <div className="jside-head">
+              <span className="card-title">
+                <Hourglass size={14} className="amber" /> От тебя
+              </span>
+              <span className="jside-head-end">
+                {waitingTasks.length > 0 && (
+                  <a className="btn btn-sm" href={href.waiting()} data-tip-below data-tip-end data-tip="Отметить каждый пункт: сделано, ещё нужно или уже не актуально — и сказать словами">
+                    <ListChecks size={13} /> Разобрать
+                  </a>
+                )}
+              </span>
+            </div>
+            {/* Два разных счёта не складываются: решения держат агентов, дела из «Жду» — нет */}
+            {waitingCount > 0 && (
+              <>
+                <div className="jside-sub">
+                  Ждут решения <span className="chip chip-amber">{waitingCount}</span>
+                </div>
+                <ul className="jside-list">
+                  {questions.map((session) => <QuestionRow key={session.sessionId} session={session} />)}
+                  {decisions.map((r) => (
+                    <DecisionRow key={r.id} r={r} />
+                  ))}
+                </ul>
+              </>
+            )}
+            {waitingCount > 0 && shownTasks.length > 0 && (
+              <div className="jside-sub">
+                Дела <span className="faint num">{waitingTasks.length}</span>
+              </div>
+            )}
+            <ul className="pp-tasks">
+              <AnimatePresence initial={false}>
+                {shownTasks.slice(0, 5).map((t) => {
+                  const away = sentLead(t, leads);
+                  return (
+                    <motion.li
+                      key={t.text}
+                      layout="position"
+                      className={away ? "is-sent" : undefined}
+                      initial={{ opacity: 0, height: 0 }}
+                      animate={{ opacity: 1, height: "auto" }}
+                      exit={{ opacity: 0, height: 0 }}
+                      transition={{ duration: 0.2, ease }}
+                    >
+                      <button type="button" className="task-check" onClick={() => void completeTask(t.ref ?? t.text)} aria-label={`Закрыть: ${t.title}`} />
+                      <span className="clip-2">
+                        {t.title.replace(/^Владелец:\s*/i, "").replace(/`/g, "")}
+                        {t.author && <span className="faint"> · от {t.author}</span>}
+                        {away && (
+                          <span className="lime">
+                            {" "}
+                            · <Send size={11} aria-hidden /> ушло {toWhom(away)}, ждёт разбора
+                          </span>
+                        )}
+                      </span>
+                    </motion.li>
+                  );
+                })}
+              </AnimatePresence>
+            </ul>
+            {(shownTasks.length > 5 || savedCount > 0) && (
+              <div className="jside-foot">
+                <a className="faint link" href={href.waiting()}>
+                  {shownTasks.length > 5 && `Ещё ${shownTasks.length - 5} — разобрать все`}
+                  {shownTasks.length > 5 && savedCount > 0 && " · "}
+                  {savedCount > 0 && `сохранено ${savedCount} — уйдут с сообщением`} <ArrowUpRight size={12} />
+                </a>
+              </div>
+            )}
+          </Reveal>
+        )}
+
         <Reveal i={1} as="section" className="card jside-card">
           <div className="jside-head">
             <span className="card-title">
@@ -553,25 +665,23 @@ export function JarvisHome({ at, lead: routeLead }: { at?: string; lead?: string
           <div className="jside-head">
             <span className="card-title">Агенты</span>
             <span className="faint num" style={{ fontSize: "var(--t-12)" }}>
-              {agents.working} раб. · {agents.waiting} ждут{agents.queued ? ` · ${agents.queued} ждут старта` : ""}
+              {[agents.working && `${agents.working} ${plural(agents.working, ["работает", "работают", "работают"])}`, agents.queued && `${agents.queued} ${plural(agents.queued, ["ждёт", "ждут", "ждут"])} старта`].filter(Boolean).join(" · ")}
             </span>
           </div>
-          {agents.rows.length === 0 ? (
+          {busy.length === 0 ? (
             <p className="faint" style={{ fontSize: "var(--t-12)" }}>
-              Сейчас тихо — агенты отдыхают.
+              {waitingCount ? "Никто не работает: кто ждёт твоего решения — выше, в «От тебя»." : "Сейчас тихо — агенты отдыхают."}
             </p>
           ) : (
             <ul className="jside-list">
-              {agents.rows.map(({ key, state, run: w, live: l }) =>
+              {busy.map(({ key, state, run: w, live: l }) =>
                 w ? (
                   <li key={key} className="menu-host" {...menuProps("run", w)}>
                     <a href={href.run(w.id)} className="jside-agent">
-                      <span className={`dot ${state === "waiting" ? "dot-amber" : state === "queued" ? "" : "dot-lime is-live"}`} />
+                      <span className={`dot ${state === "queued" ? "" : "dot-lime is-live"}`} />
                       <span className="jside-agent-body">
                         <span className="clip">{pname(w.projectId)} · {w.title}{leadOf(w) !== SENIOR ? ` · ${leadName(leadOf(w), leads)}` : ""}</span>
-                        <span className={`clip ${state === "waiting" ? "amber" : "faint"}`}>
-                          {state === "waiting" ? (w.pending > 0 ? "ждёт решения (можно ответить в чате)" : w.survey ? `ждёт твоих ответов на опрос «${w.survey.title}»` : "ждёт решения") : state === "queued" ? queuedWords(w) : (w.doing ?? "работает…")}
-                        </span>
+                        <span className="clip faint">{state === "queued" ? queuedWords(w) : (w.doing ?? "работает…")}</span>
                         <span className="faint clip">
                           {runModelLabel(w, models)}
                           {w.access && w.access !== "normal" && <span className={w.access === "turbo" ? "amber" : undefined}> · {ACCESS[w.access].label}</span>}
@@ -598,88 +708,6 @@ export function JarvisHome({ at, lead: routeLead }: { at?: string; lead?: string
             </ul>
           )}
         </Reveal>
-
-        {shownTasks.length + sheets.length > 0 && (
-          <Reveal i={3} as="section" className="card jside-card">
-            <div className="jside-head">
-              <span className="card-title">
-                <Hourglass size={14} className="amber" /> От тебя
-              </span>
-              <span className="jside-head-end">
-                {waitingTasks.length > 0 && (
-                  <a className="btn btn-sm" href={href.waiting()} data-tip-below data-tip-end data-tip="Отметить каждый пункт: сделано, ещё нужно или уже не актуально — и сказать словами">
-                    <ListChecks size={13} /> Разобрать
-                  </a>
-                )}
-                {waitingTasks.length + sheets.length > 0 && <span className="chip chip-amber">{waitingTasks.length + sheets.length}</span>}
-              </span>
-            </div>
-            {sheets.length > 0 && (
-              <ul className="jside-list">
-                {sheets.map((r) => (
-                  <li key={r.survey!.id} className="menu-host" {...menuProps("run", r)}>
-                    {/* лист ведущего — в его разговоре: открытой вкладки — здесь же, другого — на его вкладке; лист исполнителя — на странице его запуска */}
-                    <a
-                      href={r.kind === "jarvis" ? leadHref(leadOf(r)) : href.run(r.id)}
-                      className="jside-agent"
-                      onClick={r.kind === "jarvis" && leadOf(r) === leadId ? (e) => openChatSheet(e, r.survey!.id) : undefined}
-                    >
-                      <ClipboardList size={14} className="amber" />
-                      <span className="jside-agent-body">
-                        <span className="clip">Опрос «{r.survey!.title}»</span>
-                        <span className="faint clip">
-                          {r.survey!.count} вопр. · {r.kind === "jarvis" ? leadName(leadOf(r), leads) : pname(r.projectId)}
-                          {r.kind === "worker" && leadOf(r) !== SENIOR ? ` · ${leadName(leadOf(r), leads)}` : ""}
-                        </span>
-                      </span>
-                      <ArrowUpRight size={13} className="faint" />
-                    </a>
-                    <MenuButton kind="run" subject={r} label={`Опрос «${r.survey!.title}»`} />
-                  </li>
-                ))}
-              </ul>
-            )}
-            <ul className="pp-tasks">
-              <AnimatePresence initial={false}>
-                {shownTasks.slice(0, 5).map((t) => {
-                  const away = sentLead(t, leads);
-                  return (
-                    <motion.li
-                      key={t.text}
-                      layout="position"
-                      className={away ? "is-sent" : undefined}
-                      initial={{ opacity: 0, height: 0 }}
-                      animate={{ opacity: 1, height: "auto" }}
-                      exit={{ opacity: 0, height: 0 }}
-                      transition={{ duration: 0.2, ease }}
-                    >
-                      <button type="button" className="task-check" onClick={() => void completeTask(t.ref ?? t.text)} aria-label={`Закрыть: ${t.title}`} />
-                      <span className="clip-2">
-                        {t.title.replace(/^Владелец:\s*/i, "").replace(/`/g, "")}
-                        {t.author && <span className="faint"> · от {t.author}</span>}
-                        {away && (
-                          <span className="lime">
-                            {" "}
-                            · <Send size={11} aria-hidden /> ушло {toWhom(away)}, ждёт разбора
-                          </span>
-                        )}
-                      </span>
-                    </motion.li>
-                  );
-                })}
-              </AnimatePresence>
-            </ul>
-            {(shownTasks.length > 5 || savedCount > 0) && (
-              <div className="jside-foot">
-                <a className="faint link" href={href.waiting()}>
-                  {shownTasks.length > 5 && `Ещё ${shownTasks.length - 5} — разобрать все`}
-                  {shownTasks.length > 5 && savedCount > 0 && " · "}
-                  {savedCount > 0 && `сохранено ${savedCount} — уйдут с сообщением`} <ArrowUpRight size={12} />
-                </a>
-              </div>
-            )}
-          </Reveal>
-        )}
 
         <Reveal i={4}>
           {/* Все окна каждой подписки, а не самое занятое: тесным может оказаться любое */}

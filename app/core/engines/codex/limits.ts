@@ -5,6 +5,24 @@
 // нет или его id в ней не встречается: иначе одно окно посчиталось бы дважды. Прежний вид без id при непустой карте —
 // тот же повтор без имени: он пропускается.
 import { ENGINE_WINDOWS } from "../../limits.ts";
+import type { LongEngine } from "../../long-types.ts";
+
+export const codexLong: LongEngine = {
+  level: "persistent",
+  problem(role, mode, levels, speed) {
+    if (!levels.some(m => m.id === this.level)) return "Модель не предлагает Persistent";
+    if ((role && role !== "work") || mode === "plan" || speed) return "Persistent доступен для работы без ускорения";
+    return null;
+  },
+  select(lim, guard, now) {
+    const windows = lim.windows.filter(w => w.limit === "codex" && Number.isFinite(w.usedPct) && (!w.resetsAt || w.resetsAt > now));
+    const week = windows.find(w => w.window === "weekly" && !!w.resetsAt);
+    // Держим именно исчерпанное окно. Если отказ без процентов, уточняем по следующему замеру.
+    const blocked = windows.filter(w => w.usedPct >= guard || w.usedPct >= 100)
+      .sort((a, b) => b.usedPct - a.usedPct || (b.resetsAt ?? 0) - (a.resetsAt ?? 0))[0];
+    return { windows, week, blocked };
+  },
+};
 
 export interface CodexWindow {
   /** id лимита у программы («codex»); у прежнего вида без id — «codex». */
@@ -83,9 +101,17 @@ export function readLimits(response: unknown): CodexLimits {
       windows.push({ limit, title: text(s.limitName), window: windowId(num(w.windowDurationMins)), usedPct: Math.max(0, Math.min(100, used)), resetsAt: resetMs(w.resetsAt) });
     }
     const c = obj(s.credits);
-    if (c) Object.assign(credits, { seen: true, has: credits.has || c.hasCredits === true, unlimited: credits.unlimited || c.unlimited === true });
+    if (c && (c.hasCredits === true || c.unlimited === true || (c.hasCredits === false && c.unlimited === false && limit === "codex")))
+      Object.assign(credits, { seen: true, has: credits.has || c.hasCredits === true, unlimited: credits.unlimited || c.unlimited === true });
     if (limit === "codex") reached ??= text(s.rateLimitReachedType) ?? (s.spendControlReached === true ? "spend_control_reached" : null);
     plan ??= text(s.planType);
   }
   return { windows, credits: credits.seen ? { has: credits.has, unlimited: credits.unlimited } : null, reached, plan };
+}
+
+/** Меню смотрит последний замер. Перед turn/start решение принимается заново, по свежему ответу. */
+export function fastOff(lim: CodexLimits | null): string | undefined {
+  if (!lim?.credits) return "Codex не подтвердил отсутствие купленных кредитов";
+  if (lim.credits.has || lim.credits.unlimited) return "на подписке есть кредиты, Codex может их потратить";
+  return undefined;
 }

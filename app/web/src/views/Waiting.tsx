@@ -7,6 +7,7 @@ import { ArrowLeft, ArrowUpRight, Bookmark, Check, CircleSlash, Hourglass, Loade
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import type { SurveyQuestion, TaskLine } from "../lib/types.ts";
+import { touch } from "../lib/phone.ts";
 import { href } from "../lib/router.ts";
 import { leadHref } from "../lib/derive.ts";
 import { announce, useStore } from "../lib/store.ts";
@@ -252,6 +253,9 @@ export function WaitingPage() {
           ) : (
           <>
           <Reveal i={1} className="card rv-how">
+            {/* На телефоне правила занимали бы весь первый экран раньше самих пунктов */}
+            <details open={!touch()}>
+            <summary>Как разбирать</summary>
             <p>
               <b>Без слов</b> «Сделано» и «Уже не актуально» ядро закроет само — модель не зовётся; «Не сделано» без слов — пункт просто останется.
             </p>
@@ -266,9 +270,12 @@ export function WaitingPage() {
                 <b>С вариантами</b> — у некоторых пунктов Джарвис приложил, что могло выйти. Выбранный вариант уйдёт ему в том же сообщении: ядро такой пункт само не закрывает, по выбранному решает Джарвис.
               </p>
             )}
-            <p className="faint rv-keys">
-              <kbd>↑</kbd> <kbd>↓</kbd> пункт · <kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd> отметка · <kbd>0</kbd> снять · <kbd>Enter</kbd> к полю · <kbd>Ctrl+Enter</kbd> отправить
-            </p>
+            {!touch() && (
+              <p className="faint rv-keys">
+                <kbd>↑</kbd> <kbd>↓</kbd> пункт · <kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd> отметка · <kbd>0</kbd> снять · <kbd>Enter</kbd> к полю · <kbd>Ctrl+Enter</kbd> отправить
+              </p>
+            )}
+            </details>
             {sheets > 0 && (
               <p className="faint">
                 Опросы исполнителей ({sheets}) сюда не входят: открой их из «От тебя» на <a className="link" href={href.jarvis()}>главном экране</a>.

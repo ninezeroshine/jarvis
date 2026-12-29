@@ -1,5 +1,6 @@
 // Чип вложения: один и тот же в лотке поля ввода (прогресс, ошибка, крестик) и в ленте (клик открывает).
 import { AlertTriangle, FileArchive, FileText, Image as ImageIcon, Loader2, RotateCw, Undo2, X } from "lucide-react";
+import { useState } from "react";
 import type { AttachmentKind } from "../lib/types.ts";
 
 const ICON: Record<AttachmentKind, typeof FileText> = { image: ImageIcon, pdf: FileText, text: FileText, file: FileArchive };
@@ -13,8 +14,10 @@ export interface ChipProps {
   pct?: number;
   /** Причина отказа словами; показывается вместо подробностей. */
   error?: string;
-  /** Адрес миниатюры для готового изображения. */
+  /** Адрес миниатюры: картинка или первая страница PDF. */
   thumb?: string;
+  /** Адрес видео: миниатюра — его кадр. */
+  clip?: string;
   /** Янтарное предупреждение: ключ заменён, большой PDF. */
   warn?: string;
   /** Файл удалён по сроку: чип тусклый и не открывается. */
@@ -26,13 +29,17 @@ export interface ChipProps {
   onRestore?: () => void;
 }
 
-export function AttachmentChip({ name, kind, sub, state = "ready", pct = 0, error, thumb, warn, dim, onOpen, onRemove, onRetry, onRestore }: ChipProps) {
+export function AttachmentChip({ name, kind, sub, state = "ready", pct = 0, error, thumb, clip, warn, dim, onOpen, onRemove, onRetry, onRestore }: ChipProps) {
   const Icon = ICON[kind];
+  // Миниатюра не нарисовалась (PDF под паролем, незнакомый кодек) — остаётся значок
+  const [bare, setBare] = useState(false);
   const busy = state === "prep" || state === "up";
   const body = (
     <>
-      {thumb && state === "ready" ? (
-        <img className="att-thumb" src={thumb} alt="" loading="lazy" />
+      {thumb && state === "ready" && !bare ? (
+        <img className="att-thumb" src={thumb} alt="" loading="lazy" onError={() => setBare(true)} />
+      ) : clip && state === "ready" && !bare ? (
+        <video className="att-thumb" src={clip} preload="metadata" muted playsInline tabIndex={-1} onError={() => setBare(true)} />
       ) : (
         <span className="att-icon">{busy ? <Loader2 size={15} className="spin" /> : state === "error" ? <AlertTriangle size={15} /> : <Icon size={15} />}</span>
       )}

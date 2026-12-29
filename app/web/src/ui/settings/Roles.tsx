@@ -8,6 +8,8 @@ import { href } from "../../lib/router.ts";
 import { allAuto, hasFallbacks, isLeadRole, leadTalkMenu, roleEffortMenu, roleModelMenu, roleNow, roleTarget, splitPreview, type RoleChange } from "../../lib/settings.ts";
 import { useStore } from "../../lib/store.ts";
 import { FallbackMenu, RouteLine, fallbacksLabel } from "../Fallbacks.tsx";
+import { SWITCH_ROLE } from "../../../../core/roles.ts";
+import { ULTRA, UltraSwitch } from "../UltraCode.tsx";
 import { SelectMenu } from "../primitives.tsx";
 import { RefreshModelsButton } from "./jarvis.tsx";
 import { useNames } from "./names.ts";
@@ -31,7 +33,7 @@ function RoleMenus({ r, c, save }: { r: RoleView; c: Ctx; save: RowSave }) {
   return (
     <>
       <SelectMenu value={r.pick.model} onChange={(m) => set({ model: m })} options={model} ariaLabel={`Модель: ${r.title}`} width={300} footer={<RefreshModelsButton />} />
-      <SelectMenu value={r.pick.effort} onChange={(e) => set({ effort: e })} options={effort} icon={<Brain size={12} />} ariaLabel={`Мышление: ${r.title}`} tip={r.advice ? `Совет: ${r.advice}` : undefined} width={260} />
+      <SelectMenu {...effort} onChange={(e) => set({ effort: e })} icon={<Brain size={12} />} ariaLabel={`Мышление: ${r.title}`} tip={r.advice ? `Совет: ${r.advice}` : undefined} width={260} />
     </>
   );
 }
@@ -77,6 +79,17 @@ export function RoleRow({ r, c, change }: { r: RoleView; c: Ctx; change?: RoleCh
             )}
           </div>
           <p className="role-now faint">{roleNow(r, names, many)}</p>
+          {r.id === SWITCH_ROLE && (
+            <div className="role-spare">
+              <UltraSwitch
+                model={roleTarget(r.id, c.s, c.models) ?? ""}
+                place={SWITCH_ROLE}
+                on={!!r.pick.on?.includes(ULTRA)}
+                onChange={(on) => void save({ roles: { [r.id]: { on: on ? [ULTRA] : [] } } })}
+                aria={`Ultra Code: ${r.title}`}
+              />
+            </div>
+          )}
           {open && (
             <div className="role-spare">
               <FallbackMenu
@@ -149,7 +162,7 @@ export function RolesTable({ c }: { c: Ctx }) {
           </>
         ) : (
           <>
-            <button type="button" className="btn btn-sm" onClick={() => void preset("auto")} disabled={allAuto(roles)} data-tip={allAuto(roles) ? "Всё уже стоит на «Авто»" : "Модель, мышление и запасные каждой роли вернутся на «Авто»"}>
+            <button type="button" className="btn btn-sm" onClick={() => void preset("auto")} disabled={allAuto(roles)} data-tip={allAuto(roles) ? "Всё уже стоит на «Авто»" : "Модель, мышление и запасные каждой роли вернутся на «Авто», Ultra Code выключится"}>
               {many ? "Всё на основной" : "Всё на «Авто»"}
             </button>
             {split && (

@@ -14,6 +14,10 @@ import { announce } from "../lib/store.ts";
 import { Markdown } from "../ui/Markdown.tsx";
 import { Weeks } from "../ui/meters.tsx";
 import { LoadError, Reveal, SelectMenu, ease, useJson, useNow } from "../ui/primitives.tsx";
+import { pinnedFirst } from "../lib/derive.ts";
+import { usePins } from "../lib/session-list.ts";
+import { ContextFiles } from "../ui/ContextFiles.tsx";
+import { ProjectCommands } from "../ui/ProjectCommands.tsx";
 import { SessionRow } from "./Sessions.tsx";
 
 interface ProjectResponse {
@@ -41,6 +45,7 @@ export function ProjectPage({ id, to }: { id: string; to?: ProjectSection }) {
   const [v, setV] = useState(0);
   const projectLive = useStore((s) => s.snap?.projects.find((x) => x.id === id));
   const { data, error, loading, reload } = useJson<ProjectResponse>(`/api/projects/${encodeURIComponent(id)}?v=${v}-${projectLive?.lastAt ?? 0}-${projectLive?.brief?.at ?? 0}`);
+  const pins = usePins();
   const live = useStore((s) => s.snap?.live);
   // «Коротко» пишет программа, которой может не быть: чего оно ждёт — словами ядра
   const briefWait = useStore((s) => s.snap?.settings?.briefs?.waiting ?? null);
@@ -81,7 +86,7 @@ export function ProjectPage({ id, to }: { id: string; to?: ProjectSection }) {
     );
 
   const p = projectLive ?? data.project;
-  const liveIds = new Set((live ?? []).map((l) => l.sessionId));
+  const liveIds = new Map((live ?? []).map((l) => [l.sessionId, l]));
   const h = health(p, now);
   const b = p.brief;
   const stageTotal = p.stage?.[1] ?? p.stages.length;
@@ -238,6 +243,19 @@ export function ProjectPage({ id, to }: { id: string; to?: ProjectSection }) {
         </section>
       </Reveal>
 
+      {p.path && (
+        <div className="grid" style={{ marginTop: 16 }}>
+          {p.kind === "documents" && (
+            <Reveal i={2} className="span-7">
+              <ProjectCommands id={p.id} />
+            </Reveal>
+          )}
+          <Reveal i={2} className={p.kind === "documents" ? "span-5" : "span-12"}>
+            <ContextFiles id={p.id} />
+          </Reveal>
+        </div>
+      )}
+
       <div className="grid" style={{ marginTop: 16 }}>
         <Reveal i={2} className="span-7">
           <section className="card" id="pp-map">
@@ -285,8 +303,8 @@ export function ProjectPage({ id, to }: { id: string; to?: ProjectSection }) {
               </div>
             ) : (
               <ul className="srows compact">
-                {data.sessions.slice(0, 30).map((s) => (
-                  <SessionRow key={s.id} s={s} live={liveIds.has(s.id)} window={snap && sessionWindow(s.id, snap)} now={now} hideProject />
+                {pinnedFirst(data.sessions, pins).slice(0, 30).map((s) => (
+                  <SessionRow key={s.id} s={s} live={liveIds.get(s.id)} window={snap && sessionWindow(s.id, snap)} now={now} hideProject />
                 ))}
               </ul>
             )}

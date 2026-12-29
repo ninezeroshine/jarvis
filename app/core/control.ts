@@ -14,11 +14,13 @@ import {
   roleLabel,
   specCopy,
   squeeze,
+  tokens as countTokens,
   type RunDeps,
 } from "./runner.ts";
 import type { Author, CutPlan, Decision, Mode, Model, RunBrowser, RunConsult, RunInit, RunItem, RunView, SpecRef, SuggestedAction, TurnCut, WorkerRole } from "./run-types.ts";
 import type { ControlDeps, DispatchArgs, LeadView, ProposalItem, RouteView } from "./contract.ts";
-import { journalDirs, paths, refuseLost } from "./paths.ts";
+import { readDigests, readJournal, whole, type Digest, type SavedRun } from "./journals.ts";
+import { insideDir, journalDir, journalDirs, paths, placeKey, refuseLost } from "./paths.ts";
 import { CARD_RULE, inspectPolicyWith, jarvisPolicy, type PolicyResult } from "./policy.ts";
 import { engineList } from "./engines/index.ts";
 import { claudeTierRef } from "./engines/claude.ts";
@@ -61,13 +63,20 @@ import { isBrowserMcp, mcpAskProblem, mcpRefusal, missingLauncher, ownerMcp, pic
 import { AGENT_BROWSER } from "./browser.ts";
 import { catalog, runSkills, skillUsage, type RunSkills } from "./skills.ts";
 import { cleanEnv } from "./env.ts";
+import { FlowGate } from "./flow-gate.ts";
 import { CPU_BUSY_PCT, Resources, brakeSet, type RunUsage, type StartInfo } from "./resources.ts";
 
 import { ABOUT_MAX, Leads, projectList } from "./leads.ts";
 import { inJarvisRepo, isTracked, projectIdFor, type Project } from "./projects.ts";
 import { grantTicket } from "./vault.ts";
 import { validEffort, type Effort } from "./effort.ts";
+import { RUN_SWITCHES, cleanSwitches, dialOf, saysUltracode, switchTitle, type TurnSettings } from "./engines/modes.ts";
+import { placeOf, placeOfRun, type ModePlace } from "./mode-rights.ts";
 import { fail, failCode } from "./errors.ts";
+import type { From } from "./http.ts";
+import { checkSlash } from "./session-tools.ts";
+import { bindLong, initial, LONG_CARD, type LongState } from "./long.ts";
+import { HISTORY_ENGINE, resumeSource, resumeTitle, validOrigin, type ResumeSource, type ResumeView } from "./resume.ts";
 import { ARSENAL_DEFAULT, AUTONOMY_MODES, DEFAULT_SETTINGS, hostOf, localDate, roleTurns, validAutonomy, type ArsenalPrefs, type AutonomyMode, type Settings } from "./schedule.ts";
 import { ACCESS, ACCESS_KEYS, cleanAccess, isAccess, type Access } from "./access.ts";
 
@@ -108,7 +117,51 @@ function staleField(b: Record<string, unknown>) {
   if ("projectId" in b) throw fail("Панель устарела: обнови страницу (проекты помощника теперь списком)", 400);
 }
 
+/** Сколько остановленный или оборванный запуск держит свои файлы от автоуборки. */
+const CUT_GRACE_MS = 14 * 86400_000;
+
 export class Control {
+  private longLevel(model: string, level: unknown): level is string {
+    return typeof level === "string" && this.engines.program(model)?.long?.level === level;
+  }
+
+  private longOutcome(run: Run, data: LongState, restoring: boolean) {
+    if (!data.outcome) return this.updateDelegation(run, "waiting", data.reason);
+    const done = data.outcome === "done";
+    const title = data.outcome === "paused" ? "Долгая работа на паузе" : "Долгая работа завершена";
+    if (done) {
+      run.review.complete(run);
+      this.scheduleSave(run);
+    }
+    this.updateDelegation(run, done ? "done" : data.outcome === "paused" ? "waiting" : "stopped", data.reason.slice(0, 600));
+    this.d.onNotice?.({ tone: done ? "lime" : "amber", title, detail: maskVault(data.reason).slice(0, 300), href: "#/r/" + run.id });
+    if (run.parentRunId) {
+      const body = [data.reason, run.reportReply(), run.takeConsultLine()].filter(Boolean).join("\n");
+      this.queueReport(run, done ? "done" : "cut", this.reportText(run, body), null, restoring);
+    }
+  }
+
+  private watchLong(run: Run, data: LongState, restored = false) {
+    const engine = this.engines.program(run.model);
+    if (!engine?.long) throw fail("Программа не поддерживает долгую работу", 400);
+    bindLong(run, data, {
+      engine: engine.long,
+      outcome: d => this.longOutcome(run, d, restored),
+      reset: () => { if (!this.closing && this.limitBlocked(run.model)) this.onQuota({ rejected: false, scope: "all", untilMs: null, windows: [] }, run.model); },
+      clock: Date.now,
+      guard: () => this.guardPctOf(this.engines.idOf(run.model)),
+      save: () => { if (this.d.persist !== false) run.save(undefined, true); },
+      emit: () => this.emitRuns(),
+      read: async () => {
+        const engine = this.engines.of(run.model)?.engine;
+        if (!engine || !await this.engineLimits(engine.id)) return null;
+        return engine.jobReading?.() ?? null;
+      },
+      send: text => this.sendWorker(run, text, [], [], undefined, "system"),
+      halt: () => { this.res?.stopping(run.id); run.stop(); },
+    }, restored);
+    restored = false;
+  }
   runs = new Map<string, Run>();
   /**
    * Исчерпанная квота (core/quota.ts): подписка движка и свой лимит модели — до какого времени. Ставит сигнал квоты
@@ -127,7 +180,61 @@ export class Control {
   /** Захват папки проекта (core/claim.ts): кто держит право записи, отметки ожидания и «Запустить всё равно». */
   private readonly claims = new Claims(this.runs);
   private readonly writeGuard = new WriteGuard();
+  /** Место для Workflow — одно на весь Jarvis (core/flow-gate.ts). */
+  readonly flows = new FlowGate(() => this.flowShort());
   private archivedStats: HistoryStat[] = [];
+  /** Сессия → запуск, которого в памяти нет: страница сессии ведёт в него, а не предлагает начать копию. */
+  private readonly awaySessions = new Map<string, string>();
+  private readonly archivedDirs = new Map<string, Pick<RunView, "createdAt" | "updatedAt" | "cwd" | "cleanupReady">>();
+
+  private rememberDir({ id, createdAt, updatedAt, cwd, cleanupReady }: RunView) {
+    this.archivedDirs.set(id, { createdAt, updatedAt, cwd, cleanupReady });
+  }
+
+  private holdsFiles(r: Run) {
+    return r.isAlive || r.cleanupReady !== true || this.alarms.ofRun(r.id) || this.leadOf(r)?.hasPendingReport(r.id);
+  }
+
+  finishedBefore(id: string, createdAt: number, before: number): boolean {
+    const live = this.runs.get(id);
+    const r = live ?? this.archivedDirs.get(id);
+    if (!r || r.createdAt !== createdAt || !r.cleanupReady || live?.isAlive || this.alarms.ofRun(id) || (live && this.leadOf(live)?.hasPendingReport(id))) return false;
+    // Остановленный или оборванный запуск владелец может продолжить: ему ещё две недели сверх срока
+    return r.updatedAt < before - (r.cleanupReady === "cut" ? CUT_GRACE_MS : 0);
+  }
+
+  folderBusy(dir: string, repo?: string): boolean {
+    const name = path.basename(dir).toLowerCase();
+    const mentions = (s: string) => s.toLowerCase().includes(name);
+    for (const [id, r] of this.archivedDirs) {
+      // У старых журналов отметки нет вовсе: без срока они держали бы свои копии вечно
+      if (r.cleanupReady !== true && r.updatedAt > Date.now() - CUT_GRACE_MS && !this.runs.has(id) && insideDir(r.cwd, dir)) return true;
+    }
+    for (const r of this.runs.values()) {
+      if (!this.holdsFiles(r)) continue;
+      const cwd = placeKey(r.cwd);
+      if (insideDir(cwd, dir) || (repo && r.kind === "worker" && insideDir(cwd, repo) &&
+        (r.isAlive || r.isActive || r.status === "queued" || r.waitsSomething))) return true;
+      // Исполнитель может оставаться в основной папке и указывать копию в команде.
+      if (mentions(r.title) || r.items.some(x => x.k === "tool" ? mentions(x.file ?? "") || mentions(x.target)
+        : x.k === "user" ? mentions(x.full ?? x.text) : x.k === "text" && mentions(x.text))) return true;
+    }
+    return false;
+  }
+  /** Проверки из старых журналов, где в самом итоге ещё не было reviewId. */
+  private readonly priorChecks = new Map<string, { id: string; createdAt: number }>();
+
+  priorReview(run: string, result: string) {
+    return this.priorChecks.get(run + "/" + result)?.id;
+  }
+  /** Версии задач у исполнителей, которых в памяти нет (away): по ним узнаётся устаревшее продолжение. */
+  private readonly awayTasks = new Map<string, Pick<Run, "id" | "taskId" | "requirementVersion" | "lead" | "projectId">>();
+  /** Файлы журналов, которые не прочитались при старте. */
+  private readonly badJournals: string[] = [];
+  /** Запуски, поднятые с диска по обращению: их открыли или продолжили, до перезапуска ядра они остаются в памяти. */
+  private readonly reopened = new Set<string>();
+  /** Когда последний раз выгружались законченные запуски. */
+  private unloadedAt = Date.now();
   /** Ящик отчётов на диске (core/outbox.ts): от постановки в очередь ведущего до передачи его модели. */
   private readonly outbox: Outbox;
   /** Ядро выключается: остановка запусков меняет их состояние, но ожидающие старта и отчёты на это уже не реагируют. */
@@ -162,7 +269,8 @@ export class Control {
     this.res = deps.resources ?? (deps.machine ? new Resources({ machine: deps.machine, kill: async () => undefined }) : null);
     // Выключатель владельца у каждого движка, читается на каждый вопрос к реестру; нет записи — Engine.defaultOn
     this.engines = new Engines(
-      deps.engines ?? engineList({ claude: { query: deps.query }, tiers: (id) => this.getSettings().engineTiers?.[id], geminiModels: deps.geminiModelsFile }),
+      deps.engines ?? engineList({ claude: { query: deps.query }, tiers: (id) => this.getSettings().engineTiers?.[id],
+        minEffort: (id) => this.getSettings().engineMinEffort?.[id], geminiModels: deps.geminiModelsFile }),
       (id) => this.getSettings().engines?.[id]?.on,
     );
     this.catalog = new ModelCatalog(this.engines, { settings: () => this.getSettings(), guardPctOf: (id) => this.guardPctOf(id), onListed: () => this.listed() });
@@ -182,7 +290,7 @@ export class Control {
     const emitTasks = (list: ReturnType<typeof tasks.list>) => deps.emit("tasks", list);
     const tasksFile = () => this.tasksFile();
     const findProject = (q: string) => this.findProject(q);
-    this.review = new ReviewDesk({ leads: this.leads, tasksFile, emitTasks, sendLead: (id, text, files, shown) => this.sendLead(id, text, files, shown) });
+    this.review = new ReviewDesk({ leads: this.leads, tasksFile, emitTasks, sendLead: (...a) => this.sendLead(...a) });
     this.keys = new KeysDesk({ vault: deps.vault, findProject });
     this.tidy = new TidyDesk({
       agentDir: deps.agentDir, attachments: deps.attachments, leads: this.leads, tasksFile, emitTasks,
@@ -296,6 +404,7 @@ export class Control {
       workers: (lead) => [...this.runs.values()].filter((r) => r.kind === "worker" && r.lead === lead),
       open: (lead, resume, id, model) => this.openLead(lead, resume, id, model),
       moved: (lead, run) => this.leadMoved(lead, run),
+      past: (id) => this.pastTalk(id),
       autonomousProblem: (run, pct) => this.autonomousProblem(run, pct),
       routeWait: (lead) => {
         const d = this.leadRoute(lead);
@@ -330,9 +439,25 @@ export class Control {
     };
   }
 
-  /** «Вернуть прошлый разговор» под заметкой пересменки (POST /api/leads/:id/restore, x-jarvis). */
+  /** «Вернуть прошлый разговор» (POST /api/leads/:id/restore, x-jarvis). Модель и мышление — те, что у вкладки сейчас. */
   restoreLead(id: string, from: string): Run {
-    return this.leads.open(id).restore(from);
+    const lead = this.leads.open(id);
+    const run = lead.restore(from);
+    void this.syncLeadChoice(lead).catch((e: Error) => run.note(`Модель вкладки к возвращённому разговору не применилась: ${e.message}`, "amber"));
+    return run;
+  }
+
+  /** Можно ли сейчас вернуть прошлый разговор ведущего: null или причина словами. */
+  returnProblem(id: string, from: string): string | null {
+    return this.leads.open(id).returnProblem(from);
+  }
+
+  /** Прошлый разговор ведущего. Одну сессию вели несколько запусков (подъём после ошибки, возврат до 2026-12-28) — последний из них. */
+  private pastTalk(id: string): Run | undefined {
+    const run = this.seek(id);
+    if (run?.kind !== "jarvis" || !run.sessionId) return run;
+    const twins = [...this.runs.values()].filter((r) => r.kind === "jarvis" && r.lead === run.lead && r.sessionId === run.sessionId);
+    return twins.reduce((a, r) => (r.createdAt > a.createdAt ? r : a), run);
   }
 
   // Прежние имена состояния Джарвиса — обращения к старшему ведущему. В ядре их читает только jarvisId; запись jarvisId
@@ -375,9 +500,14 @@ export class Control {
     return lead.senior ? this.roles.refs("lead") : [lead.profile.model, ...(lead.profile.fallbacks ?? [])];
   }
 
-  /** Мышление разговора ведущего на этой модели: у Джарвиса — роль, у помощника — выбор в профиле. */
+  /**
+   * Мышление разговора ведущего на этой модели: у Джарвиса — роль, у помощника — выбор в профиле. Списка программы ещё нет — годится ли необычный уровень, не сказать: выбор остаётся
+   * как есть, его сверит подъём процесса (Run.start).
+   */
   private leadEffort(lead: Lead, model: string): Effort | null {
-    return lead.senior ? this.roles.effort("lead", model) : this.catalog.effortOr(model, lead.profile.effort);
+    const chosen = lead.senior ? this.roles.pick("lead").effort : lead.profile.effort;
+    if (validEffort(chosen) && this.engines.modes(model) === null) return this.catalog.effectiveEffort(model, chosen);
+    return lead.senior ? this.roles.effort("lead", model) : this.catalog.effortOr(model, lead.profile.effort, "lead");
   }
 
   /** Факты о моделях для маршрута (core/route.ts): пригодность для роли (problem), квота, уровень. */
@@ -436,9 +566,10 @@ export class Control {
     await run.setModel(now);
     // Уровень мышления Джарвиса, которого у новой модели нет, возвращается к «по умолчанию», как при смене модели в панели
     const level = this.roles.pick("lead").effort;
-    if (level && !this.catalog.effortAllowed(now, level)) {
+    if (level && this.catalog.effortProblem(now, level, "lead")) {
       await this.d.applySettings?.({ roles: { lead: { effort: "" } } }).catch(() => undefined);
-      await run.setEffort(this.roles.effort("lead", now));
+      // Отказ программы уже назван в ленте разговора
+      await run.setEffort(this.roles.effort("lead", now)).catch(() => undefined);
     }
     // Заметка — только если модель сменилась: та же семья («opus» и «claude-opus-5-5») — не смена (приёмка 06.12)
     const same = was === now || (!!this.engines.family(was) && this.engines.family(was) === this.engines.family(now));
@@ -463,10 +594,16 @@ export class Control {
       const ref = this.leadRefs(lead)[0];
       if (!ref) continue;
       const id = this.engines.idOf(ref);
-      if (this.engines.blind(ref) && this.engines.idOf(lead.current()!.model) === id) needed.add(id);
+      if ((this.engines.blind(ref) || this.levelUnread(lead, ref)) && this.engines.idOf(lead.current()!.model) === id) needed.add(id);
     }
     if (needed.size) await this.engines.models(false, needed);
     for (const lead of leads) await this.syncLeadChoice(lead);
+  }
+
+  /** Программа списка ещё не прислала, а выбран уровень не из пяти обычных: годится ли он, пока не сказать. */
+  private levelUnread(lead: Lead, ref: string): boolean {
+    const chosen = lead.senior ? this.roles.pick("lead").effort : lead.profile.effort;
+    return !!chosen && this.engines.modes(ref) === null && !!this.catalog.effortProblem(ref, chosen, "lead");
   }
 
   private async syncLeadChoice(lead: Lead) {
@@ -484,9 +621,10 @@ export class Control {
     }
     if (run.model !== want) await run.setModel(want);
     if (run.isActive || run.isAlive || lead.current() !== run) return;
+    // Уровень проверит только список программы: придёт он — выбор сверится снова
+    if (this.engines.blind(ref) || this.levelUnread(lead, ref)) this.coldLeads.set(run.id, ref);
     const effort = this.leadEffort(lead, want);
-    if (this.engines.blind(ref)) this.coldLeads.set(run.id, ref);
-    if (run.effort !== effort) await run.setEffort(effort);
+    if (run.effort !== effort) await run.setEffort(effort).catch(() => undefined);
   }
 
   private async retryColdLeads() {
@@ -529,11 +667,8 @@ export class Control {
   launchProblem(model: string, role: WorkerRole | null, mode: string, browser: boolean) {
     return this.catalog.launchProblem(model, role, mode, browser);
   }
-  effortsOf(model: string) {
-    return this.catalog.effortsOf(model);
-  }
-  effortAllowed(model: string, effort: string): effort is Effort {
-    return this.catalog.effortAllowed(model, effort);
+  effortProblem(model: string, effort: string, place: ModePlace | null) {
+    return this.catalog.effortProblem(model, effort, place);
   }
   engineList() {
     return this.catalog.engineList();
@@ -611,14 +746,32 @@ export class Control {
         this.emitRuns();
       },
       onQuota: (signal, model) => this.onQuota(signal, model),
+      guardPct: (model) => this.guardPctOf(this.engines.idOf(model)),
+      // Сообщение владельца — на диск сразу. Запуск, которого ещё нет в списке, запишет обычный порядок
+      saveNow: (run) => {
+        if (this.d.persist !== false && !this.closing && this.runs.get(run.id) === run) run.save();
+      },
+      onSave: () => this.d.onProblems?.(),
+      modelLabel: (model) => this.catalog.modelLabel(model),
       program: (model) => this.engines.of(model)?.engine.title ?? null,
       windowOf: (model) => this.engines.windowOf(model),
       subscription: (model) => {
         const e = this.engines.of(model)?.engine;
         return e ? this.engines.subscriptionName(e) : null;
       },
+      ...(this.d.changes ? { changes: this.d.changes } : {}),
       nativePdf: (model) => this.engines.of(model)?.engine.traits.nativePdf === true,
+      effortProblem: (run) => this.catalog.effortProblem(run.model, run.effort ?? "", placeOfRun(run)),
+      effectiveEffort: (model, value) => this.catalog.effectiveEffort(model, value),
+      // Списка режимов ещё нет (ядро только поднялось) — решает сама программа: запуск сверит её ответ на подъёме
+      modeProblem: (run, id) => (this.engines.modes(run.model) === null ? null : this.catalog.switchProblem(run.model, id, placeOfRun(run))),
+      turnProblem: (run, turn) => this.catalog.turnRefusal(run.model, turn, placeOfRun(run)),
+      modesReady: async (run) => void (this.engines.modes(run.model) === null && (await this.models())),
+      can: (model) => this.engines.of(model)?.engine.traits.live ?? [],
       writeGuard: this.writeGuard,
+      flows: this.flows,
+      flowGraceMs: this.d.flowGraceMs,
+      flowStopMs: this.d.flowStopMs,
       onTurnEnd: (run) => this.handleTurnEnd(run),
       onDelivery: (run, event) => this.leadOf(run)?.delivery(run, event),
       hasInFlightReports: (run) => run.kind === "jarvis" && !!this.leadOf(run)?.hasInFlightReports(run),
@@ -724,7 +877,7 @@ export class Control {
   }
 
   /** Что панель уже знает о ролях и о маршрутах вкладок (rolesChanged). */
-  private sent = { roles: "", routes: "" };
+  private sent = { roles: "", routes: "", models: "" };
 
   /**
    * Роли могли смениться — из-за настроек, входа, списка моделей или лимита. Событие уходит, только когда панели есть что
@@ -735,6 +888,11 @@ export class Control {
     return quietly("roles", async () => {
       await this.catalog.checkReady();
       if (this.closing) return;
+      // Список уходит целиком: если сменились только цена или причина режима, по ролям этого не видно
+      if (this.catalog.stamp !== this.sent.models) {
+        this.sent.models = this.catalog.stamp;
+        this.d.emit("models", this.catalog.list);
+      }
       const roles = this.roles.view();
       const now = JSON.stringify([roles, this.catalog.stamp]);
       if (now !== this.sent.roles) {
@@ -769,7 +927,7 @@ export class Control {
   }
 
   /** Отдельная карточка продолжения действует на один текст и условия, которые видел владелец. */
-  private readonly continuations = new WeakMap<Run, { stamp: string; text: string; until: number }>();
+  private readonly continuations = new WeakMap<Run, { stamp: string; speed?: string; text: string; until: number }>();
 
   private autonomousProblem(run: Run, pct?: number): string | null {
     if (this.limitBlocked(run.model)) return this.quotaWords(run.model);
@@ -780,7 +938,7 @@ export class Control {
   }
 
   private launchStamp(w: Run): string {
-    return JSON.stringify([w.lead, w.model, w.role, w.mode, w.effort, w.access, this.getSettings().autonomy]);
+    return JSON.stringify([w.lead, w.model, w.role, w.mode, w.effort, w.on, w.access, this.getSettings().autonomy]);
   }
 
   private approvalStamp(w: Run): string {
@@ -798,23 +956,34 @@ export class Control {
   }
 
   /** Терять подтверждение при неизвестном исходе безопаснее, чем применять его к следующему поручению. */
-  private admitMessage(w: Run, text: string, origin: "owner" | "lead" | "system") {
+  private admitMessage(w: Run, text: string, origin: "owner" | "lead" | "system", speed?: string) {
     const ticket = this.continuations.get(w);
     this.continuations.delete(w);
-    const approved = origin === "owner" || (origin === "lead" && !!ticket && ticket.until > Date.now() && ticket.text === text && ticket.stamp === this.approvalStamp(w));
+    const approved = origin === "owner" || (origin === "lead" && !!ticket && ticket.until > Date.now() && ticket.speed === speed && ticket.text === text && ticket.stamp === this.approvalStamp(w));
     if (origin === "lead" && ticket && ticket.text === text && !approved)
       throw fail("Условия продолжения изменились. Нужно актуальное решение владельца.", 409);
-    const guard = this.workerGuard(w.model);
-    if (origin === "lead" && !approved && !this.steering(w) && guard)
+    // Поправка идущему ходу и ход ядра продолжают работу, режимы которой уже разрешены; новый ход ведущего — нет
+    const same = origin === "system" || this.steering(w);
+    const guard = same ? null : (this.modeCard(w.role, w.mode, w.model, { effort: w.effort, speed, on: w.on }) ?? this.workerGuard(w.model));
+    if (origin === "lead" && !approved && guard)
       throw fail(`${guard} Продолжение требует нового подтверждения владельца.`, 409);
-    this.guardInput(w, approved);
+    this.guardInput(w, approved, { same });
   }
 
-  private guardInput(w: Run, approved: boolean, reserve = false) {
+  /** Режимы, которые ведущий берёт только карточкой, словами с ценой; null — карточка из-за них не нужна. */
+  private modeCard(role: WorkerRole | null | undefined, mode: string, model: string, want: { effort?: string | null; speed?: string; on?: readonly string[] }): string | null {
+    if (this.longLevel(model, want.effort)) return LONG_CARD;
+    return this.catalog.modeApproval(model, want, this.roles.pick(jobOf(role ?? null, mode)));
+  }
+
+  /** reserve — запуск ушёл на резерв роли; same — ход продолжает работу, режимы которой уже разрешены. */
+  private guardInput(w: Run, approved: boolean, { reserve = false, same = false } = {}) {
     const launch = this.launchStamp(w);
     const stamp = approved ? this.approvalStamp(w) : null;
     const measured = approved ? this.engineOver(w.model)?.pct : undefined;
-    w.admissionCheck = (pct) => {
+    w.admissionCheck = (pct, during) => {
+      // Согласие на уже начатый ход не отзывается следующим замером. Полный запрет проверяет движок.
+      if (during && approved) return null;
       if (this.limitBlocked(w.model)) return this.quotaWords(w.model);
       const off = this.catalog.engineOff(w);
       if (off) return off;
@@ -827,6 +996,9 @@ export class Control {
       if (pct !== undefined && measured !== undefined && pct > measured && pct >= this.guardPctOf(this.engines.idOf(w.model)))
         return `Расход вырос до ${Math.round(pct)} %. Подтверди новый ход на ${w.model} отдельно.`;
       if (stamp && stamp === this.approvalStamp(w)) return null;
+      if (w.job) return null;
+      const modes = same ? null : this.modeCard(w.role, w.mode, w.model, { effort: w.effort, on: w.on });
+      if (modes) return modes;
       if (pct !== undefined) return pct >= this.guardPctOf(this.engines.idOf(w.model))
         ? `Лимит ${Math.round(pct)} % достиг порога. Новый ход на ${w.model} ждёт подтверждения владельца.` : null;
       return this.workerGuard(w.model);
@@ -992,7 +1164,7 @@ export class Control {
     const meta = this.d.attachments?.meta(id);
     if (!meta || !meta.runId) return false;
     if (meta.runId === run.id) return true;
-    const source = this.runs.get(meta.runId);
+    const source = this.seek(meta.runId);
     return !!source && source.kind === "worker" && source.lead === run.lead && !!source.parentRunId &&
       (source.taskState?.report?.id === id || source.taskState?.brief?.id === id);
   }
@@ -1003,7 +1175,7 @@ export class Control {
     if (!this.d.attachments) throw fail("Вложения сейчас недоступны", 503);
     const checked = this.d.attachments.checkMessage(ids);
     if (run) {
-      const source = continuation && this.runs.get(continuation.runId);
+      const source = continuation && this.seek(continuation.runId);
       // Ручному запуску владельца назначен тот же ведущий по умолчанию. Файл из него не выдан вкладке.
       const inherited = source?.kind === "worker" && source.parentRunId && source.lead === run.lead && taskOf(source).version === continuation?.version ? taskOf(source) : null;
       if (checked.some((id) => !this.canReadAttachment(run, id) && !inherited?.attachments.includes(id) && !inherited?.files.includes(id)))
@@ -1064,13 +1236,22 @@ export class Control {
   /** Запуск панели, которому принадлежит сессия Claude Code (SDK-сессии видны и в реестре живых). */
   runBySession(sessionId: string): string | null {
     for (const r of this.runs.values()) if (r.sessionId === sessionId) return r.id;
-    return null;
+    return this.awaySessions.get(sessionId) ?? null;
   }
 
   get(id: string): Run {
-    const r = this.runs.get(id);
+    const r = this.seek(id);
     if (!r) throw fail("Запуск не найден", 400);
     return r;
+  }
+
+  /**
+   * Запуск по id, названному моделью, владельцем или файлом: из памяти, а давно законченный исполнитель — с диска. Прямое
+   * this.runs.get — только для тех, кого unload не трогает: живых, ждущих, с будильником и для разговоров ведущих.
+   */
+  private seek(id: unknown): Run | undefined {
+    const key = String(id ?? "").replace(/^#?\/r\//, "").trim();
+    return this.runs.get(key) ?? this.fromDisk(key) ?? this.talkFromDisk(key) ?? undefined;
   }
 
   emitRuns() {
@@ -1081,6 +1262,9 @@ export class Control {
       // Состояние вкладок считается из запусков: список ведущих уходит вместе с ними и целиком
       this.d.emit("leads", this.leadsView());
       for (const r of this.runs.values()) this.scheduleSave(r);
+      if (Date.now() - this.unloadedAt < UNLOAD_EVERY_MS) return;
+      this.unloadedAt = Date.now();
+      this.unload();
     }, 80);
   }
 
@@ -1228,7 +1412,7 @@ ${budget}
 В одном проекте в основную ветку вливает один исполнитель: тем, кто работает параллельно, пиши в брифе «работай в своей ветке, в основную не вливай, общие документы проекта (PROJECT.md, журнал, CHANGELOG) не правь, а опиши правку в отчёте»; вливание и общие документы отдай одному, когда остальные закончили.
 Исполнитель с правками работает сам, а публикацию, деплой, удаление вне своих папок, сброс истории, работу с удалённым сервером и обращение к ядру Jarvis ядро отправляет владельцу карточкой. Так идёт уровень допуска «Обычный»; владелец может поставить вкладке «Авто» (карточки только на опасное и необратимое) или «Турбо» (карточек исполнителям нет, кроме выдачи ключей и повышения полномочий). Уровень ставит только владелец в строке ввода; ты его не меняешь и не просишь поднять. Владельцу говори «исполнитель ждёт твоего клика», только когда в сообщении ядра есть строка «сейчас ждёт клика владельца»; что делать с оборванным ходом, говорит сам отчёт.
 Всё, что остаётся за владельцем (решение, проверка, шаг вне панели), — пункт «Жду» через tasks: панель показывает ему только этот раздел («От тебя»), свои файлы-списки он не увидит.
-${selfUpgrade}${asking}Bash у тебя нет. Читаешь любые файлы, кроме секретов; в agent/ — так здесь названа твоя папка памяти ${paths.memory} — пишешь свободно; правка не-кодового файла вне agent/ (PROJECT.md, черновик) и страница с сайта, который владелец ещё не открывал, ложатся ему карточкой.
+${isMorning ? "" : "Файл, который просит владелец («покажи», «скинь», «где то видео»), прикладывай инструментом show_files: он открывает любой файл этого компьютера, кроме ключей и служебных папок. Файлы, которые приложил исполнитель, владелец уже видит под его отчётом.\n"}${selfUpgrade}${asking}Bash у тебя нет. Читаешь любые файлы, кроме секретов; в agent/ — так здесь названа твоя папка памяти ${paths.memory} — пишешь свободно; правка не-кодового файла вне agent/ (PROJECT.md, черновик) и страница с сайта, который владелец ещё не открывал, ложатся ему карточкой.
 Нить разговора — ${threadPath(lead.id)}; как её вести — в agent/CLAUDE.md.
 Ссылки на страницы панели пиши как #/p/<id проекта>, #/s/<id сессии>, #/r/<id запуска>.`;
   }
@@ -1318,7 +1502,8 @@ ${selfUpgrade}${asking}Bash у тебя нет. Читаешь любые фай
       return { card: { title: "Поставить будильник", detail: `${cond}${input.do === "pause" ? " → мягко остановить исполнителей, ход после сброса" : ""}${input.note ? `\n${String(input.note)}` : ""}\nВ режиме «спрашивать всё» будильник, который будит ведущего без тебя, ставишь ты.`, rule: CARD_RULE.alarm } };
     }
     if (name === "mcp__jarvis__message_worker") {
-      const w = this.runs.get(String(input.runId ?? "").replace(/^#?\/r\//, "").trim());
+      // Тем же поиском, что у самого инструмента: выгруженный из памяти исполнитель без карточки не продолжается
+      const w = this.seek(input.runId);
       // Чужой исполнитель — отказ до карточки: клик владельца по «Продолжить» всё равно кончился бы отказом
       const other = w?.kind === "worker" ? this.foreignWorker(lead, w) : null;
       if (other) return deny(other);
@@ -1326,7 +1511,12 @@ ${selfUpgrade}${asking}Bash у тебя нет. Читаешь любые фай
         if (isMorning && this.engines.isTop(w.model)) return deny(this.morningTopWords(w.model));
         if (isMorning && this.morningEngineProblem(w.model)) return deny(this.morningEngineProblem(w.model)!);
         const mode = this.getSettings().autonomy;
-        const guard = this.steering(w) ? null : this.workerGuard(w.model, true);
+        const speed = input.speed === "fast" ? input.speed : undefined;
+        if (speed) {
+          const why = this.catalog.turnRefusal(w.model, { speed }, placeOfRun(w));
+          if (why || w.isActive) return deny(why ?? "Скорость выбирается перед началом нового хода");
+        }
+        const guard = this.steering(w) ? "" : [this.modeCard(w.role, w.mode, w.model, { effort: w.effort, speed, on: w.on }), this.workerGuard(w.model, true)].filter(Boolean).join(" ");
         if (guard || (!isMorning && (mode === "propose" || (mode === "inspect" && canEdit(w))))) {
           const text = String(input.text ?? "");
           const stamp = this.approvalStamp(w);
@@ -1334,7 +1524,7 @@ ${selfUpgrade}${asking}Bash у тебя нет. Читаешь любые фай
             title: `Продолжить исполнителя «${w.title}»`,
             detail: guard ? `${guard} Модель ${w.model}. Продолжение на этой модели решаешь ты.\n${text}` : text,
             rule: CARD_RULE.continueWorker,
-            onAllow: () => this.continuations.set(w, { text, stamp, until: Date.now() + 60_000 }),
+            onAllow: () => this.continuations.set(w, { text, speed, stamp, until: Date.now() + 60_000 }),
           } };
         }
       }
@@ -1353,17 +1543,20 @@ ${selfUpgrade}${asking}Bash у тебя нет. Читаешь любые фай
   }
 
   /** Реплика владельца ведущему: Джарвису или помощнику (id). Неизвестный или закрытый помощник — 404. */
-  sendLead(id: string, textInput: string, attachments?: string[], shown?: string): Run {
+  sendLead(id: string, textInput: string, attachments?: string[], shown?: string, turn?: TurnSettings): Run {
+    if (shown === undefined) checkSlash(textInput);
     const lead = this.leads.open(id);
+    if (lead.current()?.action.compacting) throw fail("Разговор сжимается. Дождись итога.", 409);
     const files = this.checked(attachments);
     this.refuseLost();
     this.refuseFiles(this.nextModel(lead), files);
+    if (turn) this.refuseTurn(lead.conversation(), this.nextModel(lead), turn);
     // Обычная реплика после ответов на лист кончает задачу опроса для счёта листов: следующий лист — новая задача.
     // Отметка лежит на листе, поэтому переживает перезапуск ядра.
     const run = lead.conversation();
     const last = surveyChain(run.items)?.last;
     if (last?.state === "answered" && !last.ownerSpoke) run.addItem({ ...last, ownerSpoke: true });
-    return lead.toOwner(textInput, files, shown);
+    return lead.toOwner(textInput, files, shown, false, turn);
   }
 
   /** Файл задач: только из папки памяти, которую задал main.ts. Без неё (так идут проверки) задачи не трогаются. */
@@ -1384,8 +1577,8 @@ ${selfUpgrade}${asking}Bash у тебя нет. Читаешь любые фай
   undoReview(id: string) {
     return this.review.undoReview(id);
   }
-  ownerSend(id: string, text: string, files?: string[]) {
-    return this.review.ownerSend(id, text, files);
+  ownerSend(id: string, text: string, files?: string[], turn?: TurnSettings) {
+    return this.review.ownerSend(id, text, files, turn);
   }
   decideDraft(id: string, action: DraftAction) {
     return this.draftDesk.decideDraft(id, action);
@@ -1418,6 +1611,10 @@ ${selfUpgrade}${asking}Bash у тебя нет. Читаешь любые фай
    * цепочки: отказ ничего не меняет.
    */
   private refuseMessage(w: Run) {
+    if (w.job?.data.phase === "paused") throw fail("Сначала продолжи долгую работу.", 409);
+    if (w.job?.data.phase === "finished") throw fail("Долгая работа завершена. Начни новую сессию.", 409);
+    if (this.d.changes?.reserved(w.cwd)) throw fail("В папке идёт возврат файлов. Дождись итога.", 409);
+    if (w.action.compacting) throw fail("Разговор сжимается. Дождись итога.", 409);
     this.refuseOrphan(w);
     const off = this.catalog.engineOff(w);
     if (off) throw fail(off, 400);
@@ -1442,7 +1639,7 @@ ${selfUpgrade}${asking}Bash у тебя нет. Читаешь любые фай
     run.reassign(SENIOR, conv.id);
     jarvis.ownerActed();
     const state = run.status === "queued" ? "queued" : run.isActive ? "running" : run.status === "error" ? "error" : "stopped";
-    conv.addItem({ k: "delegation", id: `del-${run.id}`, t: Date.now(), runId: run.id, projectId: run.projectId ?? "", project: this.projectName(run), title: run.title, role: run.role ?? "work", model: run.model, ...(run.effort ? { effort: run.effort } : {}), state });
+    conv.addItem({ k: "delegation", id: `del-${run.id}`, t: Date.now(), runId: run.id, projectId: run.projectId ?? "", project: this.projectName(run), title: run.title, role: run.role ?? "work", model: run.model, ...(run.effort ? { effort: run.effort } : {}), ...(run.on.length ? { on: [...run.on] } : {}), state });
     const from = was ? `закрытого помощника «${was.name}»` : "закрытого помощника";
     conv.carry.push(`Владелец передал тебе исполнителя #/r/${run.id} (${this.projectName(run)}, «${run.title}») ${from}: теперь он твой, его отчёты приходят тебе. Сам по себе он не работает — продолжит его следующее сообщение.`);
     run.note(`Передан Джарвису: дальше этот исполнитель отчитывается Джарвису`, "plain");
@@ -1609,7 +1806,7 @@ ${selfUpgrade}${asking}Bash у тебя нет. Читаешь любые фай
    * среды. Ни то ни другое в проекте ничего не меняет: так режим plan не принимает вызов за правку. Программе другого
    * движка — те же инструменты объявлениями (core/engines/coretools.ts).
    */
-  private ownerServer(getRun: () => Run, give: { survey: boolean; problem: boolean; wake?: boolean }) {
+  private ownerServer(getRun: () => Run, give: { survey: boolean; problem: boolean; wake?: boolean; job?: boolean }) {
     return sdkServer<ToolCtx>("owner", this, workerTools(give), () => {
       const run = getRun();
       return { run, lead: this.leadOf(run) ?? null, morning: false, host: this };
@@ -1643,7 +1840,7 @@ ${selfUpgrade}${asking}Bash у тебя нет. Читаешь любые фай
     // листах ленты: по ним сверяются цитаты
     const answered = run.items.filter((x): x is SurveyItem => x.k === "survey" && x.state === "answered");
     const ownerWords = [
-      ...run.items.flatMap((x) => (x.k === "user" ? [x.text] : x.k === "handoff" ? (x.said ?? []) : [])),
+      ...run.items.flatMap((x) => (x.k === "user" && !x.longService ? [x.text] : x.k === "handoff" ? (x.said ?? []) : [])),
       ...answered.flatMap((s) => [...(s.answers ?? []).flatMap((a) => (a.own ? [a.own] : [])), ...(s.extra ? [s.extra] : [])]),
     ];
     const draft = normalizeSpec(raw, ownerWords, maskVault);
@@ -1836,8 +2033,8 @@ ${selfUpgrade}${asking}Bash у тебя нет. Читаешь любые фай
     const v = typeof raw === "string" ? raw.trim().slice(0, 20) : "";
     if (v === "" || v === "default") return "";
     const model = this.catalog.modelFor(value);
-    if (!this.catalog.effortAllowed(model, v))
-      throw fail(`Уровень мышления «${v}» недоступен для модели ${model}: есть ${this.catalog.effortsOf(model).join(", ") || "только «по умолчанию»"}`, 400);
+    const why = this.catalog.effortProblem(model, v, "lead");
+    if (why) throw fail(why, 400);
     return v;
   }
 
@@ -1899,7 +2096,7 @@ ${selfUpgrade}${asking}Bash у тебя нет. Читаешь любые фай
    * ведущего и исполнителя этого поля не знают. Значение вне реестра — 400. Живые запуски вкладки проводят открытые
    * карточки через политику заново (Run.recheck): на Турбо они проходят сами. Возвращает, сколько карточек закрылось.
    */
-  async setAccess(id: string, raw: unknown): Promise<number> {
+  async setAccess(id: string, raw: unknown, from?: From): Promise<number> {
     if (!isAccess(raw)) throw fail(`Уровень допуска — один из: ${ACCESS_KEYS.join(", ")} (${ACCESS_KEYS.map((k) => ACCESS[k].label).join(", ")})`, 400);
     const lead = this.leads.open(id);
     const was = this.accessOf(lead.id);
@@ -1911,7 +2108,7 @@ ${selfUpgrade}${asking}Bash у тебя нет. Читаешь любые фай
       this.leads.save();
     }
     if (was === raw) return 0;
-    const n = this.accessChanged(lead.id);
+    const n = this.accessChanged(lead.id, from);
     // Ведущему — строкой в его следующем ходе: зачем исполнители перестали (или начали) спрашивать
     lead.current()?.carry.push(`Владелец поставил твоей вкладке уровень допуска «${ACCESS[raw].label}» (был «${ACCESS[was].label}»): ${ACCESS[raw].tip}`);
     this.emitRuns();
@@ -1919,9 +2116,9 @@ ${selfUpgrade}${asking}Bash у тебя нет. Читаешь любые фай
   }
 
   /** Живые запуски ведущего — его разговоры и исполнители с уровнем вкладки — перепроверяют открытые карточки. */
-  accessChanged(leadId: string): number {
+  accessChanged(leadId: string, from?: From): number {
     let n = 0;
-    for (const r of this.runs.values()) if (r.lead === leadId && !r.view().own) n += r.recheck();
+    for (const r of this.runs.values()) if (r.lead === leadId && !r.view().own) n += r.recheck(from);
     return n;
   }
 
@@ -1932,7 +2129,8 @@ ${selfUpgrade}${asking}Bash у тебя нет. Читаешь любые фай
     const name = b.name !== undefined ? this.leads.checkName(b.name, lead.id) : lead.name;
     const model = b.model !== undefined ? this.helperModel(b.model) : lead.profile.model;
     // У новой модели прежнего уровня может не быть: тогда он возвращается к «по умолчанию»
-    const effort = b.effort !== undefined ? this.helperEffort(model, b.effort) : this.catalog.effortAllowed(this.catalog.modelFor(model), lead.profile.effort) ? lead.profile.effort : "";
+    const kept = model === lead.profile.model || !lead.profile.effort || !this.catalog.effortProblem(this.catalog.modelFor(model), lead.profile.effort, "lead");
+    const effort = b.effort !== undefined ? this.helperEffort(model, b.effort) : kept ? lead.profile.effort : "";
     const projectIds = b.projectIds !== undefined ? this.helperProjects(b.projectIds) : lead.profile.projectIds;
     staleField(b);
     const about = b.about !== undefined ? this.helperAbout(b.about) : lead.profile.about;
@@ -1950,7 +2148,7 @@ ${selfUpgrade}${asking}Bash у тебя нет. Читаешь любые фай
     lead.update({ name, model, effort, projectIds: [...projectIds], about, ...(fallbacks ? { fallbacks: [...fallbacks] } : {}) });
     // После записи профиля: смену программы ведущий узнаёт по модели вкладки, и новый разговор открывается уже с ней
     if (cur && modelMoved && !sameProgram) await this.leadModelChanged(lead, this.catalog.modelFor(model));
-    if (cur && effortMoved && lead.current() === cur && !this.programMove(this.catalog.modelFor(model), cur.model)) await cur.setEffort((effort as Effort) || null);
+    if (cur && effortMoved && lead.current() === cur && !this.programMove(this.catalog.modelFor(model), cur.model)) await cur.setEffort((effort as Effort) || null).catch(() => undefined); // отказ — в ленте разговора, профиль сохраняется
     if (cur && zoneMoved) lead.current()?.carry.push(maskVault(`Владелец изменил твою зону. ${this.zoneText(projectIds)}${aboutWords}`));
     this.leads.save();
     // Пункты «Жду» подписаны именем: без переписи разбор отдал бы пункты переименованного помощника Джарвису
@@ -1983,15 +2181,9 @@ ${selfUpgrade}${asking}Bash у тебя нет. Читаешь любые фай
     };
   }
 
-  /**
-   * Закрыть помощника. После подтверждённого закрытия у него не остаётся ничего живого: процессы остановлены (и разговора,
-   * и исполнителей), очередь снята, карточки решений и запуска истекли, листы опроса закрыты. Разговор остаётся в истории
-   * сессий. Без force, когда есть что останавливать или закрывать, — 409 с последствием словами (confirm: true).
-   */
-  closeLead(id: string, force: boolean): void {
-    const lead = this.leads.open(id);
-    if (lead.senior) throw fail("Джарвиса нельзя переименовать и закрыть", 400);
-    const a = this.leadAlive(lead);
+  /** Что остановит закрытие помощника — словами; null — останавливать нечего. */
+  closeCost(id: string): string | null {
+    const a = this.leadAlive(this.leads.open(id));
     const many = (n: number, one: string, few: string, lots: string) => {
       const d = n % 10;
       const t = n % 100;
@@ -2006,16 +2198,28 @@ ${selfUpgrade}${asking}Bash у тебя нет. Читаешь любые фай
       a.proposals.length ? `сниму ${many(a.proposals.length, "карточку запуска", "карточки запуска", "карточек запуска")}` : "",
       a.sheets.length ? `закрою ${many(a.sheets.length, "опрос", "опроса", "опросов")}` : "",
     ].filter(Boolean);
-    if (!force && parts.length) {
-      const said = parts.length > 1 ? `${parts.slice(0, -1).join(", ")} и ${parts.at(-1)}` : parts[0]!;
-      throw Object.assign(fail(`${said[0]!.toUpperCase()}${said.slice(1)}`, 409), { confirm: true });
-    }
+    if (!parts.length) return null;
+    const said = parts.length > 1 ? `${parts.slice(0, -1).join(", ")} и ${parts.at(-1)}` : parts[0]!;
+    return `${said[0]!.toUpperCase()}${said.slice(1)}`;
+  }
+
+  /**
+   * Закрыть помощника. После подтверждённого закрытия у него не остаётся ничего живого: процессы остановлены (и разговора,
+   * и исполнителей), очередь снята, карточки решений и запуска истекли, листы опроса закрыты. Разговор остаётся в истории
+   * сессий. Без force, когда есть что останавливать или закрывать, — 409 с последствием словами (confirm: true).
+   */
+  closeLead(id: string, force: boolean): void {
+    const lead = this.leads.open(id);
+    if (lead.senior) throw fail("Джарвиса нельзя переименовать и закрыть", 400);
+    const cost = force ? null : this.closeCost(id);
+    if (cost) throw Object.assign(fail(cost, 409), { confirm: true });
+    const a = this.leadAlive(lead);
     // Сначала закрыть: смена состояния остановленных не должна поднять его ждущих старта (pumpQueue закрытых не качает)
     lead.close();
     this.alarms.dropLead(lead.id);
     // stopRun у исполнителя закрывает и его лист; остановка истекает открытые карточки решений
     for (const r of a.ws) if (r.isActive || r.isAlive || r.status === "queued") this.stopRun(r.id);
-    for (const r of a.talks) if (r.isActive || r.isAlive) r.stop();
+    for (const r of a.talks) if (r.isActive || r.isAlive) r.halt();
     for (const { run, it } of a.proposals) run.addItem({ ...it, state: "expired" });
     for (const { run, it } of a.sheets) if (run.openSurvey()?.id === it.id) this.closeSheet(run, it, "помощник закрыт");
     this.leads.save();
@@ -2080,7 +2284,7 @@ ${selfUpgrade}${asking}Bash у тебя нет. Читаешь любые фай
   async syncJarvisEffort(): Promise<void> {
     const cur = this.jarvisId ? this.runs.get(this.jarvisId) : undefined;
     const model = this.roles.model("lead");
-    if (cur && model !== null && !this.programMove(model, cur.model)) await cur.setEffort(this.roles.effort("lead", model));
+    if (cur && model !== null && !this.programMove(model, cur.model)) await cur.setEffort(this.roles.effort("lead", model)).catch(() => undefined); // отказ — в ленте разговора
     this.emitRuns();
   }
 
@@ -2167,12 +2371,19 @@ ${selfUpgrade}${asking}Bash у тебя нет. Читаешь любые фай
     }
   }
 
-  private newerTaskRun(run: Run): Run | undefined {
-    let newer: Run | undefined;
-    for (const r of this.runs.values())
+  /** Запуск той же задачи с требованиями новее, в том числе выгруженный из памяти. */
+  private newerTaskRun(run: Run): { id: string } | undefined {
+    let newer: { id: string; requirementVersion: number } | undefined;
+    for (const r of [...this.runs.values(), ...this.awayTasks.values()])
       if (r.lead === run.lead && r.projectId === run.projectId && r.taskId === run.taskId &&
           r.requirementVersion > (newer ?? run).requirementVersion) newer = r;
     return newer;
+  }
+
+  /** Запуск ушёл из памяти: от него остаётся, чья это сессия и какую версию задачи он вёл. Свежие зовутся последними. */
+  private away({ id, sessionId, taskId, requirementVersion, lead, projectId }: RunView) {
+    if (sessionId) this.awaySessions.set(sessionId, id);
+    if (taskId && typeof requirementVersion === "number") this.awayTasks.set(id, { id, taskId, requirementVersion, lead: lead ?? SENIOR, projectId });
   }
 
   /** Логика автономного делегирования Джарвиса с жёсткими предохранителями в коде. Удача — объектом, отказ — строкой. */
@@ -2196,7 +2407,7 @@ ${selfUpgrade}${asking}Bash у тебя нет. Читаешь любые фай
     // ядро ставит перед задачей выжимку прежнего (задача, последний отчёт, причина обрыва). Сам прежний запуск не меняется
     let continuation: Continuation | undefined;
     if (a.continueOf) {
-      const old = this.runs.get(a.continueOf);
+      const old = this.seek(a.continueOf);
       if (!old || old.kind !== "worker" || old.lead !== lead.id) return `Не отправил: запуск ${a.continueOf} не найден среди твоих исполнителей.`;
       if (old.projectId !== p.id) return `Не отправил: продолжение идёт в том же проекте, что и #/r/${old.id} (${this.projectName(old)}).`;
       if (old.isActive || old.status === "queued" || old.status === "waiting") return `Не отправил: #/r/${old.id} ещё не закончил — продолжай его через message_worker.`;
@@ -2268,11 +2479,13 @@ ${selfUpgrade}${asking}Bash у тебя нет. Читаешь любые фай
         requested: decision.requested,
         selected: model,
         offer: { guard: decision.approval, access: isMorning ? "normal" : this.accessOf(lead.id) },
+        ...(a.speed ? { speed: a.speed } : {}),
         ...(isMorning ? { own: true as const } : {}),
         ...(effort ? { effort } : {}),
+        ...(decision.on.length || a.modes ? { modes: decision.on } : {}),
         mode: rights === "inspect" ? "plan" : mode,
         // Причина карточки видна владельцу всегда: по ней понятно, почему Джарвис не запустил сам
-        why: [a.why, decision.why, reason].filter(Boolean).join(" · "),
+        why: [a.why, decision.why, reason, reason === decision.approval ? null : decision.approval].filter(Boolean).join(" · "),
         state: "open",
         ...given,
       });
@@ -2293,6 +2506,7 @@ ${selfUpgrade}${asking}Bash у тебя нет. Читаешь любые фай
     }
     // Свой недельный лимит модели (у старшей) кончается раньше общего: не ниже порога владельца запуск на ней ведущий сам не
     // начинает — карточка, как до уровней (решение владельца 06.12). Ручной запуск владельца и клик по карточке порог не смотрят.
+    // Так же, на любом уровне допуска, — Ultra, «Быстро» и Ultra Code, которых владелец роли не ставил (modeCard)
     if (decision.approval) return placeProposal(decision.approval);
 
     try {
@@ -2325,6 +2539,7 @@ ${selfUpgrade}${asking}Bash у тебя нет. Читаешь любые фай
           model,
           ...(decision.why ? { requested: decision.requested } : {}),
           ...(effort ? { effort } : {}),
+          ...(w.on.length ? { on: [...w.on] } : {}),
           state: w.status === "queued" ? "queued" : "running",
         });
       }
@@ -2385,7 +2600,7 @@ ${selfUpgrade}${asking}Bash у тебя нет. Читаешь любые фай
     if (!parent) return;
     const prev = parent.items.find((x) => x.k === "delegation" && x.id === `del-${worker.id}`);
     if (!prev || prev.k !== "delegation") return;
-    parent.addItem({ ...prev, state, outcome: state === "done" ? worker.review.current(worker) : undefined, summary: summary ?? prev.summary });
+    parent.addItem({ ...prev, state, on: worker.on.length ? [...worker.on] : undefined, outcome: state === "done" ? worker.review.current(worker) : undefined, summary: summary ?? prev.summary });
   }
 
   private projectName(run: Run): string {
@@ -2405,14 +2620,18 @@ ${selfUpgrade}${asking}Bash у тебя нет. Читаешь любые фай
 
   /**
    * Ход исполнителя кончился при открытом листе: это не отчёт, а ожидание владельца. Карточка делегирования — «ждёт»,
-   * Джарвис отдельным ходом не просыпается (как и на карточку): ему скажет waitingNotes. Заметку на острове и уведомление
-   * вне вкладки владелец получает от панели по появлению листа в снимке запусков (diffRuns, awayNews) — у Джарвиса так же.
+   * Джарвис отдельным ходом не просыпается (как и на карточку): ему скажет waitingNotes. Заметку на острове владелец
+   * получает от панели по появлению листа в снимке запусков (diffRuns), уведомление — от core/news.ts; у Джарвиса так же.
    */
   private sheetWaiting(run: Run, sheet: NonNullable<RunView["survey"]>) {
     this.updateDelegation(run, "waiting", `ждёт твоих ответов на опрос «${sheet.title}» (${sheet.count} вопр.)`);
   }
 
   private handleWorkerFailure(run: Run) {
+    if (run.job) {
+      if (!this.closing) run.job.pause(redact(run.error ?? "Сбой программы") + ". Сверь изменения перед продолжением.");
+      return;
+    }
     // Программа могла отказать из-за входа: роли на ней скажут об этом сразу
     void this.rolesChanged();
     if (run.kind === "jarvis") return void (this.settleSent(run, true), this.leadOf(run)?.failed(run));
@@ -2452,6 +2671,7 @@ ${selfUpgrade}${asking}Bash у тебя нет. Читаешь любые фай
     if (run.status === "stopped" || run.status === "waiting") return;
     // Ход с открытым листом — ожидание ответов, а не итог: отчёта нет, в том числе у хода, оборванного после листа
     // (лимит ходов, сбой модели) — ответ владельца продолжит работу сам.
+    if (run.job && run.job.finish(run)) return;
     const sheet = run.openSurvey();
     if (sheet) return this.sheetWaiting(run, sheet);
     if (!run.parentRunId && !run.turnCut && run.status === "idle") { run.review.complete(run); this.scheduleSave(run); this.emitRuns(); }
@@ -2483,13 +2703,21 @@ ${selfUpgrade}${asking}Bash у тебя нет. Читаешь любые фай
       const resume = run.turnCut.kind === "turns"
           ? " Задача не закончена: продолжить можно через message_worker."
           : run.turnCut.kind === "api"
-            ? " Это сбой на стороне сервера модели, а не в задаче: работа не закончена или не начата. Продолжить можно через message_worker, когда сервер ответит."
+            ? " Это сбой сервера модели или связи с ним, а не задачи: работа не закончена или не начата. Продолжить можно через message_worker, когда сервер ответит."
+            : run.turnCut.threshold
+              ? alarm
+                ? ` Будильник ${alarm} разбудит тебя после сброса. Тогда продолжи через message_worker.`
+                : " Будильника нет. Сам запуск после сброса не продолжится. Продолжить можно через message_worker."
             : run.turnCut.kind === "quota"
               ? ` ${run.turnCut.why.includes(this.quotaWords(run.model).replace(/\.$/, "")) ? "" : `${this.quotaWords(run.model)} `}Дело не в задаче: работа не закончена, сделанное лежит в рабочей копии. Два пути: после сброса — message_worker, сессия продолжится с того же места${alarm ? ` (будильник ${alarm} разбудит тебя после сброса, этот отчёт придёт вместе с ним)` : ""}; сейчас — dispatch_worker с continueOf на модели другой программы.`
               : run.turnCut.kind === "unchecked"
                 ? " Дело не в задаче и не в модели: названные действия не выполнены, потому что программа не смогла их проверить. Продолжить можно через message_worker; если повторится — скажи владельцу, он выберет другой режим запуска."
                 : run.turnCut.kind === "auth"
                   ? " Дело не в задаче: программа не вошла в подписку, а войти может только владелец — скажи ему. После входа продолжить можно через message_worker; сейчас — dispatch_worker с continueOf на модели другой программы."
+                  : run.turnCut.kind === "refusal"
+                  ? " Это отказ, а не сбой: повтор того же задания кончится так же, простое «продолжай» не поможет. Уточни задание через message_worker, отдай его другой модели (dispatch_worker с continueOf) или спроси владельца."
+                  : run.turnCut.kind === "unknown"
+                  ? `${run.turnCut.said ? "" : " Причину программа не назвала."} В чём дело — в задаче, программе или сервере модели, — ядро не знает: не выдавай догадку за причину. Продолжить можно через message_worker, но если обрыв повторится, третий раз не пробуй, а скажи владельцу.`
                   : " Если ход прервал владелец, без его слова не продолжай.";
       // Зацикливание и потолок подряд: «продолжай» без новой вводной вернёт исполнителя в тот же круг ещё на четыре хода
       const stuck = /зацикливание|раза подряд без твоего слова/.test(run.turnCut.why);
@@ -2507,7 +2735,9 @@ ${selfUpgrade}${asking}Bash у тебя нет. Читаешь любые фай
         return;
       }
       const last = full ? ` Последняя реплика исполнителя — промежуточная:\n${reply}` : none;
-      this.queueReport(run, "cut", `Ход оборвался (${run.turnCut.why}), итогового отчёта нет.${next}${missed}${last}`, alarm);
+      // Что ответила программа — данные, в рамке: по этим словам ведущий судит о причине сам
+      const answer = run.turnCut.said ? `\n${reportFrame(run.turnCut.said, "ответа программы", `сообщение об ошибке от программы исполнителя (${this.engines.of(run.model)?.engine.title ?? run.model})`)}\n` : "";
+      this.queueReport(run, "cut", `Ход оборвался (${run.turnCut.why}), итогового отчёта нет.${next}${missed}${answer}${answer ? last.trimStart() : last}`, alarm);
       return;
     }
     // Субагент, запущенный в фоне, мог пережить ход: тогда этот отчёт — промежуточный, и Джарвис должен это знать
@@ -2528,7 +2758,8 @@ ${selfUpgrade}${asking}Bash у тебя нет. Читаешь любые фай
     this.scheduleSave(run);
     this.emitRuns();
     this.updateDelegation(run, "done", (full || reply).slice(0, 600));
-    this.queueReport(run, "done", reply + left + bgNote);
+    const missed = run.unreadLeft ? "\n\n[Ядро Jarvis: сообщение, дописанное к этому ходу, исполнитель мог не прочитать, и отчёт может его не учитывать. Ядро приложит его к следующему сообщению исполнителю.]" : "";
+    this.queueReport(run, "done", reply + left + bgNote + missed);
   }
 
   /**
@@ -2549,7 +2780,7 @@ ${selfUpgrade}${asking}Bash у тебя нет. Читаешь любые фай
   }
 
   /** alarm — будильник, который принял оборванного квотой в свой перечень (adopt): отчёт ждёт сброса вместе с ним. */
-  private queueReport(worker: Run, status: "done" | "error" | "cut", body: string, alarm: string | null = null) {
+  private queueReport(worker: Run, status: "done" | "error" | "cut", body: string, alarm: string | null = null, restoring = false) {
     const pname = this.projectName(worker);
     // Сколько шёл запуск — сигнал ведущему о цене такой задачи; меньше минуты не пишется
     const took = elapsedText(Date.now() - worker.createdAt);
@@ -2566,8 +2797,15 @@ ${selfUpgrade}${asking}Bash у тебя нет. Читаешь любые фай
     // Отчёт — ведущему исполнителя по полю lead, а не по parentRunId: после пересменки тот указывает на прошлый разговор.
     // Исполнитель закрытого или неизвестного помощника отчитываться некому: Джарвису его отчёт не уходит.
     // Оборванный и упавший остальных не ждут (пачка отчётов): по ним ведущий решает сразу
-    const resultId = outcome?.id ?? (status === "cut" ? worker.items.findLast((i) => i.k === "result")?.id : undefined);
-    this.leadOf(worker)?.queueReport({ id: resultId, from: worker.id, at: Date.now(), title: `${pname}: ${worker.title}`, body: `${header}\n${body}${progress}`, ...(status !== "done" ? { urgent: true } : {}), ...held });
+    const lead = this.leadOf(worker);
+    if (!lead || lead.closed) return;
+    // У паузы и следующего конца может быть один и тот же последний result.
+    const resultId = worker.job && status === "cut" ? randomUUID() : outcome?.id ?? (status === "cut" ? worker.items.findLast((i) => i.k === "result")?.id : undefined);
+    const files = worker.takeShown();
+    const shown = files.length ? `\n[Ядро Jarvis: к отчёту приложены файлы, владелец уже видит их карточками под ним: ${files.map((f) => f.name).join(", ")}. Второй раз не показывай и пути не пересказывай.]` : "";
+    const report = { from: worker.id, at: Date.now(), title: `${pname}: ${worker.title}`, body: `${header}\n${body}${shown}${progress}`, ...(status !== "done" ? { urgent: true } : {}), ...(files.length ? { files } : {}), ...held };
+    if (restoring) lead.restoreReports([{ ...report, id: resultId ?? randomUUID() }]);
+    else lead.queueReport({ ...report, id: resultId });
   }
 
   /** Доставка ждущих отчётов всем ведущим (flush в core/lead.ts): каждый получает только отчёты своих исполнителей. */
@@ -2722,6 +2960,9 @@ ${selfUpgrade}${asking}Bash у тебя нет. Читаешь любые фай
       const wasActive = res.alarmActive;
       const { alarm, mem, active } = await res.tick(this.memFloor());
       if (this.closing) return;
+      // Тревога: Workflow уходит первым — он самый тяжёлый, и его агентов можно продолжить с места (resumeFromRunId)
+      const flow = active ? this.runs.get(this.flows.holder?.runId ?? "") : undefined;
+      flow?.stopWorkflows(`на машине мало памяти${mem ? ` (свободно ${gb(mem.free)} ГБ из ${gb(mem.total)})` : ""}`, true);
       if ([...this.runs.values()].some((r) => r.kind === "worker" && r.status === "queued")) this.pumpQueue();
       if (wasActive && !active && mem) {
         const back = `Память вернулась в ${clock()}: свободно ${gb(mem.free)} ГБ из ${gb(mem.total)}. Тормоз снят.`;
@@ -2735,6 +2976,13 @@ ${selfUpgrade}${asking}Bash у тебя нет. Читаешь любые фай
     } finally {
       this.ticking = false;
     }
+  }
+
+  /** Почему памяти мало для Workflow: идёт тревога или свободно меньше порога старта. null — хватает или замера нет. */
+  private flowShort(): string | null {
+    const mem = this.res?.mem();
+    if (!mem || !(this.res!.alarmActive || mem.free < this.memFloor() * GB)) return null;
+    return `свободно ${gb(mem.free)} ГБ из ${gb(mem.total)}`;
   }
 
   /** Запуск словами для тревоги и монитора: «Стол мудрецов · Ресерч, волна 1 (#/r/…)». */
@@ -2802,7 +3050,7 @@ ${selfUpgrade}${asking}Bash у тебя нет. Читаешь любые фай
    * ведущего ничего не тормозят: остановку попросил сам ведущий. who — кто нажал или что сработало, словами.
    */
   softStop(r: Run, s: { kind: "memory" | "limit" | "lead"; who: string; why?: string; alarm?: string }): string {
-    const steps = "Сейчас: 1) сохрани работу — коммит в рабочую ветку; 2) погаси свои процессы — dev-серверы, сборки, браузеры и фоновые команды, которые ты запускал; 3) закончи ход коротким отчётом: что сделано, что осталось и с чего продолжить.";
+    const steps = (r.workflows ? "Твой Workflow ядро уже останавливает, заново его не запускай. " : "") + "Сейчас: 1) сохрани работу — коммит в рабочую ветку; 2) погаси свои процессы — dev-серверы, сборки, браузеры и фоновые команды, которые ты запускал; 3) закончи ход коротким отчётом: что сделано, что осталось и с чего продолжить.";
     let words: string;
     let text: string;
     let shown: string;
@@ -2824,6 +3072,7 @@ ${selfUpgrade}${asking}Bash у тебя нет. Читаешь любые фай
     // Команда, которая ждёт памяти в перехвате, получает текст паузы отказом сразу: из входящих он дошёл бы только после
     // её ожидания (до BRAKE_MAX_MS). Тогда во входящие его не кладём — второй раз то же самое исполнителю не нужно
     const cut = s.kind === "memory" && r.refuseBrakes(text);
+    r.stopWorkflows("мягкая пауза");
     if (cut) r.note(`Пауза ядра: команда, ждавшая памяти, получила отказ с текстом паузы`, "amber");
     else if (r.isActive) r.send("system", text, [], [], shown);
     else r.note(`Пауза ядра (${s.who}): запуск сейчас не работает, сообщение не отправлено${s.kind === "memory" ? "; тормоз держит его команды до возврата памяти" : ""}`, "amber");
@@ -2845,20 +3094,25 @@ ${selfUpgrade}${asking}Bash у тебя нет. Читаешь любые фай
    * тормозом); чужой — только у Джарвиса и только при тревоге памяти (решение владельца 12.12).
    */
   pauseWorker(lead: Lead, runId: string, why?: string): string {
-    const w = this.runs.get(runId.replace(/^#?\/r\//, "").trim());
+    const w = this.seek(runId);
     if (!w || w.kind !== "worker") return `Исполнитель ${runId} не найден.`;
     const memory = !!this.res?.alarmActive;
     const foreign = this.foreignWorker(lead, w);
     if (foreign && !(lead.senior && memory))
       return `${memory ? "Идёт тревога памяти, но" : "Тревоги памяти сейчас нет:"} чужого исполнителя мягко останавливает только Джарвис и только при тревоге памяти. ${foreign}`;
-    if (!w.isActive && !w.retryPending) return `Исполнитель #/r/${w.id} сейчас не работает (${w.status}) — ставить на паузу нечего.`;
     const who = lead.senior ? "Джарвис" : `помощник «${lead.name}»`;
+    const resume = w.job ? `владелец продолжит кнопкой «Продолжить» в #/r/${w.id}` : "продолжить — message_worker";
+    if (w.job && !["finished", "working", "paused"].includes(w.job.data.phase)) {
+      w.job.pause(`Пауза по просьбе ведущего (${who}). ${why?.trim().slice(0, 300) ?? ""}`.trim());
+      return `На паузе #/r/${w.id}, ${resume}.`;
+    }
+    if (!w.isActive && !w.retryPending) return `Исполнитель #/r/${w.id} сейчас не работает (${w.status}) — ставить на паузу нечего.`;
     if (memory) {
       if (this.res!.isPaused(w.id)) return `Исполнитель #/r/${w.id} уже на паузе.`;
       return `На паузе: ${this.softStop(w, { kind: "memory", who })}. Он сохранит работу, погасит процессы и отчитается своему ведущему.`;
     }
     if (w.softStop) return `Исполнитель #/r/${w.id} уже на паузе: ${w.softStop.why}.`;
-    return `На паузе: ${this.softStop(w, { kind: "lead", who, ...(why?.trim() ? { why: why.trim().slice(0, 300) } : {}) })}. Он сохранит работу, погасит процессы и отчитается тебе; продолжить — message_worker.`;
+    return `На паузе: ${this.softStop(w, { kind: "lead", who, ...(why?.trim() ? { why: why.trim().slice(0, 300) } : {}) })}. Он сохранит работу, погасит процессы и отчитается тебе, ${resume}.`;
   }
 
   /**
@@ -3013,6 +3267,120 @@ ${selfUpgrade}${asking}Bash у тебя нет. Читаешь любые фай
     return run;
   }
 
+  /** Уровень мышления идущего исполнителя — по клику владельца на его странице; пусто — «по умолчанию». */
+  async setRunEffort(runId: string, raw: string): Promise<Run> {
+    const run = this.get(runId);
+    if (run.kind !== "worker") throw fail("Мышление разговора меняется на его вкладке", 400);
+    const off = this.catalog.engineOff(run);
+    if (off) throw fail(off, 409);
+    const effort = raw === "" || raw === "default" ? null : raw;
+    const why = effort && this.catalog.effortProblem(run.model, effort, placeOfRun(run));
+    if (why) throw fail(why, 400);
+    await run.setEffort(effort);
+    this.emitRuns();
+    return run;
+  }
+
+  /** Переключатель запуска — по клику владельца на его странице. Выключить можно всегда, включить — где он положен. */
+  async setRunSwitch(runId: string, id: string, on: boolean): Promise<Run> {
+    const run = this.get(runId);
+    const off = this.catalog.engineOff(run);
+    if (off) throw fail(off, 409);
+    if (!cleanSwitches([id]).length) throw fail(`Неизвестный переключатель: ${id.slice(0, 40)}`, 400);
+    const why = on && this.catalog.switchProblem(run.model, id, placeOfRun(run));
+    if (why) throw fail(`${switchTitle(id)} здесь не включить: ${why}`, 400);
+    await run.setSwitch(id, on);
+    this.emitRuns();
+    return run;
+  }
+
+  /**
+   * Владелец сам набрал слово ultracode: ход идёт с Ultra Code. Чужому тексту — задаче ведущего, отчёту, файлу — ядро этого
+   * не разрешает; у запуска, где режим уже включён или не положен, слово ничего не добавляет.
+   */
+  private wordTurn(w: Run, typed: string): { word: true } | undefined {
+    const id = RUN_SWITCHES[0];
+    return saysUltracode(typed) && !w.on.includes(id) && !this.catalog.switchProblem(w.model, id, placeOfRun(w)) ? { word: true } : undefined;
+  }
+
+  /** Настройки одного хода от владельца: годны модели и месту, а ход ещё не идёт — идущему их уже не сменить. */
+  private refuseTurn(run: Run, model: string, turn: TurnSettings | undefined) {
+    if (!turn || !dialOf(turn)) return;
+    const why = run.isActive ? "Настройки на один ход ставятся до его начала: дождись конца хода" : this.catalog.turnRefusal(model, turn, placeOfRun(run));
+    if (why) throw fail(why, 400);
+  }
+
+  /** Сообщение ведущему с настройками хода: как ownerSend, но уровень и скорость программа берёт до отправки (deeper). */
+  async ownerSendTurn(id: string, text: string, files?: string[], turn?: TurnSettings): Promise<Run> {
+    if (/^\s*\/compact(?:\s|$)/.test(text)) return this.sendRunTurn(this.leads.open(id).conversation().id, text, files, turn);
+    const dial = dialOf(turn);
+    return this.deeper(dial ? this.leadTurnRun(this.leads.open(id), dial) : null, dial, () => this.ownerSend(id, text, files, dial));
+  }
+
+  /** Сообщение в запуск с настройками хода: как sendRun. Автопересменка успела сменить разговор — реплика идёт в новый. */
+  async sendRunTurn(runId: string, text: string, files?: string[], turn?: TurnSettings): Promise<Run> {
+    const cmd = /^\s*\/compact(?:\s+([\s\S]*))?$/.exec(text);
+    if (cmd) {
+      if (files?.length || turn) throw fail("Сжимай отдельным сообщением без вложений и настроек хода");
+      const r = this.get(runId);
+      const result = await this.compactRun(r, cmd[1]?.trim() ?? "");
+      if ("no" in result) throw fail(result.no + (result.late ? ". Не повторяй, проверь ленту." : ""), 409);
+      return r;
+    }
+    const dial = dialOf(turn);
+    const run = dial ? this.turnRun(this.get(runId), dial) : null;
+    return this.deeper(run, dial, () => this.sendRun(run?.id ?? runId, text, files, turn));
+  }
+
+  /**
+   * Уровень и скорость на один ход ставятся до отправки, поэтому отказ программы ничего не меняет: ни ленты, ни отчётов,
+   * ни требований — а текст остаётся у владельца. Сообщение хода не начало (очередь, отказ отправки) — прежнее возвращается;
+   * ждущему старта настройки поставит очередь (Run.release).
+   */
+  private async deeper(run: Run | null, turn: TurnSettings | undefined, send: () => Run): Promise<Run> {
+    if (!run) return send();
+    await run.deepen(turn!);
+    try {
+      return send();
+    } finally {
+      run.deepenDone();
+    }
+  }
+
+  compactRun(run: Run, hint: string) {
+    if (run.kind === "worker") this.refuseMessage(run);
+    else {
+      const lead = this.ownerOf(run);
+      if (lead.current() !== run || lead.handingOff || lead.waitingReports) throw fail("Открой текущий разговор и дождись отчётов");
+    }
+    if (this.limitBlocked(run.model)) throw fail(this.limitWords(run.model));
+    if (hint.length > 2000) throw fail("Оставь до 2000 знаков");
+    return run.compact(hint);
+  }
+
+  private leadTurnRun(lead: Lead, turn: TurnSettings): Run {
+    this.refuseLost();
+    this.refuseTurn(lead.conversation(), this.nextModel(lead), turn);
+    return lead.turnRun();
+  }
+
+  /** Чей процесс поведёт этот ход; null — настройки поставит очередь: запуск в ней уже стоит или памяти под процесс нет. */
+  private turnRun(run: Run, turn: TurnSettings): Run | null {
+    if (run.kind === "worker") {
+      this.refuseMessage(run);
+      this.refuseTurn(run, run.model, turn);
+      return run.status === "queued" || (!run.isAlive && this.res?.startShort(this.memFloor())) ? null : run;
+    }
+    const lead = this.ownerOf(run);
+    // Тот же выбор разговора, что у sendRun
+    const cur = lead.current();
+    if (run.id === lead.runId) return this.leadTurnRun(lead, turn);
+    const to = run.sessionId && cur?.sessionId === run.sessionId ? cur : run;
+    this.refuseLost();
+    this.refuseTurn(to, to.model, turn);
+    return to;
+  }
+
   /** Факты о проектах, которые ядро уже посчитало кодом: строка на проект вместо чтения папок моделью. */
   projectFacts(names: string[] | undefined, withArchived: boolean): string {
     const missing: string[] = [];
@@ -3133,7 +3501,7 @@ ${selfUpgrade}${asking}Bash у тебя нет. Читаешь любые фай
    * Рамки исполнителя по его роли: лимит ходов, запрет субагентов, формат отчёта, только чтение для разведки.
    * Одни и те же при запуске и при восстановлении после перезапуска ядра, иначе продолженный исполнитель их теряет.
    */
-  private workerInit(a: { title: string; projectId: string | null; parentRunId: string | null; lead?: string; role: WorkerRole | null; browser?: boolean; model: string; self: () => Run; cwd: string; task?: string; named?: string[]; ask?: string[]; own?: boolean }): Pick<RunInit, "maxTurns" | "compactWindow" | "options" | "toolPolicy" | "access" | "normal" | "own" | "runGrants" | "browser" | "engine" | "consult" | "mcp" | "skills"> {
+  private workerInit(a: { long?: boolean; title: string; projectId: string | null; parentRunId: string | null; lead?: string; role: WorkerRole | null; browser?: boolean; model: string; self: () => Run; cwd: string; task?: string; named?: string[]; ask?: string[]; own?: boolean }): Pick<RunInit, "maxTurns" | "compactWindow" | "options" | "toolPolicy" | "access" | "normal" | "own" | "runGrants" | "browser" | "engine" | "consult" | "mcp" | "skills"> {
     // Программа запуска: её рамка (у другой программы другие инструменты) и что о ней нужно знать политике инструментов.
     // Берётся по префиксу модели и при выключенной программе: запуск, восстановленный до её включения, продолжит потом
     // со своей рамкой и своей политикой, а не с общими — у роли «план» общая политика пропустила бы весь белый список.
@@ -3155,7 +3523,7 @@ ${selfUpgrade}${asking}Bash у тебя нет. Читаешь любые фай
     // владельца рядом нет, и поломку (нет файла, не работает ключ) иначе никто не увидит. Ручной сессии оно не нужно:
     // владелец сам смотрит её ленту.
     // Будильник для себя (wake_me) — исполнителю, которого запустил разговор ведущего: его будит ядро, отчёт ждёт ведущий
-    if (asks || isDelegated) options.mcpServers = { owner: this.ownerServer(a.self, { survey: asks, problem: isDelegated, wake: !!a.parentRunId }) };
+    if (asks || isDelegated) options.mcpServers = { owner: this.ownerServer(a.self, { survey: asks, problem: isDelegated, job: a.long, wake: !a.long && !!a.parentRunId }) };
     // MCP владельца — по делу (core/mcp.ts): все глобальные серверы в каждой сессии — сотни процессов на машине. Набор
     // идёт строгим списком: ~/.claude.json владельца не правится. Ручная сессия на Claude Code живёт по его настройкам, а
     // программа, которая их не читает, получает в ней тот же набор, что роль «работа».
@@ -3205,7 +3573,7 @@ ${selfUpgrade}${asking}Bash у тебя нет. Читаешь любые фай
           prompt: CONSULT_PROMPT,
           model: top,
           // Уровень родителя на модель консультанта не переходит: без своего он думал бы на уровне по умолчанию
-          ...(adviser?.effort ? { effort: adviser.effort } : {}),
+          ...(adviser?.effort ? { effort: adviser.effort as NonNullable<Options["effort"]> } : {}),
           // Консультация — совет по брифу, а не работа: чтение нужных файлов и ответ (приёмка 06.12, было 40)
           maxTurns: 15,
           // Вложенные субагенты и сценарии консультанту не нужны: его расход — один разговор на развилку
@@ -3216,8 +3584,8 @@ ${selfUpgrade}${asking}Bash у тебя нет. Читаешь любые фай
     if (isDelegated) {
       // Субагенты проекта (Agent) — только исполнителю с правками: проекты держат в них свою работу. Перехват ядра видит
       // вызовы инструментов внутри субагента (agent_id есть, отказ держится, «спросить» доходит до карточки). Ролям на
-      // чтение Agent закрыт: их утренний обход запускает сам.
-      if (a.role !== "work") options.disallowedTools = ["Agent"];
+      // чтение Agent и Workflow закрыты: их утренний обход запускает сам, а агенты Workflow правят файлы.
+      if (a.role !== "work") options.disallowedTools = ["Agent", "Workflow"];
       const selfNote = inJarvisRepo(a.cwd) && a.role === "work" ? `\n${SELF_UPGRADE_PROTOCOL}` : "";
       const rules = rights !== "work" ? `${frame.readOnly ?? ""}${a.role === "review" ? WORKER_REVIEW : ""}` : `${frame.rules}${declared ? consultRule(this.getSettings().consultCap) : top ? NO_ADVISOR_RULE : ""}`;
       const sheet = asks ? frame.survey : "";
@@ -3319,6 +3687,21 @@ ${selfUpgrade}${asking}Bash у тебя нет. Читаешь любые фай
     return paid && !this.roles.refs(role).some((ref) => this.catalog.modelFor(ref) === model) ? `${paid}.` : null;
   }
 
+  /** Переключатели запуска: названные — все годные или отказ; не названные — те, что владелец поставил роли, где они годятся. */
+  private switchesFor(a: WorkerRequest, model: string): { on: string[]; onLost: string } {
+    const role = a.role ?? null;
+    const why = (id: string) => this.catalog.switchProblem(model, id, role ?? "manual");
+    const asked = a.modes && cleanSwitches(a.modes);
+    for (const id of asked ?? []) {
+      const no = why(id);
+      if (no) throw fail(`${switchTitle(id)} здесь не включить: ${no}`, 400);
+    }
+    // Ручная сессия берёт только названное: владелец видит переключатель в её окне
+    const own = asked ?? (role ? this.roles.pick(role).on ?? [] : []);
+    const lost = own.flatMap((id) => { const no = why(id); return no ? [`${switchTitle(id)}: ${no}`] : []; });
+    return { on: own.filter((id) => !why(id)), onLost: lost.join("; ") };
+  }
+
   /** Единое решение для карточки, сообщения ведущему и запуска. Работающая сессия сохраняет свою программу. */
   private workerDecision(a: WorkerRequest, cwd: string): WorkerDecision {
     const role = a.role ?? null;
@@ -3327,21 +3710,74 @@ ${selfUpgrade}${asking}Bash у тебя нет. Читаешь любые фай
     if (d.kind === "blocked" || (d.kind === "wait" && !primary)) throw fail(d.why, 400);
     const model = d.kind === "start" ? d.model : primary!;
     const why = d.kind === "start" ? d.why : "";
-    const effort = this.roles.effort(jobOf(role, a.mode), model, a.effort);
-    return { requested, model, why, effort, approval: this.unasked(jobOf(role, a.mode), model) ?? this.workerGuard(model) };
+    const effort = this.longLevel(model, a.effort) ? a.effort : this.roles.effort(jobOf(role, a.mode), model, a.effort);
+    const switches = this.switchesFor(a, model);
+    return { requested, model, why, effort, ...switches, approval: this.launchCard(role, a.mode, model, { effort, speed: a.speed, on: switches.on }) };
+  }
+
+  /** Почему этот запуск ведущий сам не начнёт, одной строкой: деньги, порог лимита, режимы. null — начнёт. */
+  private launchCard(role: WorkerRole | null | undefined, mode: string, model: string, want: { effort?: string | null; speed?: string; on?: readonly string[] }): string | null {
+    // Слова о деньгах старше порога лимита
+    const limit = this.unasked(jobOf(role ?? null, mode), model) ?? this.workerGuard(model);
+    return [limit, this.modeCard(role, mode, model, want)].filter(Boolean).join(" ") || null;
   }
 
   private workerProblem(model: string, a: WorkerRequest, cwd: string): string | null {
     const role = a.role ?? null;
     if (!this.engines.knows(model)) return this.catalog.unknownWords(model);
     try {
-      if (a.effort) this.catalog.pickEffort(model, a.effort, "");
+      if (this.longLevel(model, a.effort)) {
+        const problem = this.engines.program(model)!.long!.problem(role, a.mode, this.catalog.modesOf(model), a.speed);
+        if (problem) return problem;
+      } else if (a.effort) this.catalog.pickEffort(model, a.effort, "", placeOf(jobOf(role, a.mode)));
+      if (a.speed) {
+        const why = this.catalog.turnRefusal(model, { speed: a.speed }, role ?? "manual");
+        if (why) return why;
+      }
     } catch (e) {
       return (e as Error).message;
     }
     return this.catalog.launchProblem(model, role, a.mode, !!a.browser)
+      ?? (a.resumes ? this.resumeProblem(model, a.resumes.tokens) : null)
       ?? this.mcpAsk(cwd, role, a.mcp, model)
       ?? this.documentProblem(model, a.attachments ?? [], role);
+  }
+
+  /** Почему на этой модели разговор из истории не продолжить: чужая программа или окно меньше разговора. null — можно. */
+  private resumeProblem(model: string, tokens: number | null): string | null {
+    if (this.engines.idOf(model) !== HISTORY_ENGINE)
+      return `Разговор из истории Claude Code продолжает только модель Claude: ${this.catalog.modelLabel(model)} его не прочитает.`;
+    const window = this.engines.windowOf(model);
+    return window && tokens && tokens > window
+      ? `Разговор (${countTokens(tokens)} токенов) больше окна модели ${this.catalog.modelLabel(model)} (${countTokens(window)}): выбери модель с большим окном или начни ветку от более ранней реплики.`
+      : null;
+  }
+
+  /**
+   * Что будет, если продолжить сессию из истории (страница сессии, до клика). Сессия живого или сохранённого запуска
+   * панели целиком не копируется — панель ведёт в него; ветка от реплики — всегда копия.
+   */
+  async resumeView(sessionId: string, at?: string): Promise<ResumeView> {
+    const runId = at ? null : this.runBySession(sessionId);
+    if (runId) return { can: false, why: "Эта сессия принадлежит запуску панели: пиши прямо в него.", runId };
+    const program = this.engines.on(HISTORY_ENGINE) ? this.engines.get(HISTORY_ENGINE) : undefined;
+    if (!program) return { can: false, why: "Разговор продолжает Claude Code, а он выключен: включи его в Настройках → Подписки." };
+    try {
+      const s = await this.resumeFrom(sessionId, at);
+      const k = this.getSettings().workerCompactK ?? DEFAULT_SETTINGS.workerCompactK;
+      return { can: true, title: s.origin.title, cwd: s.cwd, tokens: s.tokens, program: program.title, compactAt: k > 0 ? k * 1000 : null, ...(s.moved ? { moved: s.moved } : {}) };
+    } catch (e) {
+      if (failCode(e) === null) throw e;
+      return { can: false, why: (e as Error).message };
+    }
+  }
+
+  /** Проверенная сессия для startWorker (from). Отказ — словами владельцу. */
+  async resumeFrom(sessionId: string, at?: string): Promise<ResumeSource> {
+    const r = this.d.sessionRecord?.(sessionId);
+    if (!r) throw fail("Сессии нет в истории: обнови страницу.", 404);
+    if (!at && this.runBySession(sessionId)) throw fail("Эта сессия принадлежит запуску панели: пиши прямо в него.", 409);
+    return resumeSource(r, (id) => this.d.projects().find((p) => p.id === id)?.path ?? null, at);
   }
 
   /**
@@ -3366,16 +3802,21 @@ ${selfUpgrade}${asking}Bash у тебя нет. Читаешь любые фай
    * Что будет с запуском из окна новой сессии (POST /api/runs/route): на какой модели он стартует и почему не на выбранной.
    * Модель открыта — выбор; закрыта квотой — резерв, ожидание сброса (запуск тогда откажет) или отказ. Модель не вызывается.
    */
-  runRoute(a: { model: string; fallbacks?: string[]; mode: string; browser?: boolean; lead?: string }): RouteView {
+  runRoute(a: { model: string; fallbacks?: string[]; mode: string; browser?: boolean; lead?: string; resumes?: WorkerRequest["resumes"] }): RouteView {
     try {
       const { asked, primary, d } = this.workerRoute(a, "");
-      return this.routeWords(d, primary ?? asked);
+      const route = this.routeWords(d, primary ?? asked);
+      const version = route.model && this.catalog.version(route.model);
+      return version ? { ...route, modelVersion: version } : route;
     } catch (e) {
       return { model: null, why: (e as Error).message };
     }
   }
 
   startWorker(a: {
+    checksResult?: RunView["checksResult"];
+    composed?: boolean;
+    long?: unknown;
     continuation?: Continuation;
     writeFiles?: string[];
     ownerTask?: boolean;
@@ -3385,6 +3826,12 @@ ${selfUpgrade}${asking}Bash у тебя нет. Читаешь любые фай
     model: string;
     /** Уровень мышления. Не назван — из настроек по роли; пустая строка — «по умолчанию»; неподходящий модели — отказ. */
     effort?: string | null;
+    /** Переключатели (id режимов). Не названы — те, что владелец поставил роли; негодный модели или месту — отказ. */
+    modes?: string[];
+    /** Скорость первого хода; не названа — обычная. */
+    speed?: "fast";
+    /** Владелец снял Ultra Code, который включило бы слово в тексте. */
+    word?: false;
     mode: string;
     parentRunId?: string | null;
     /** Ведущий, в чьей очереди и с чьими отчётами идёт запуск. Нет — Джарвис (ручная сессия владельца, утренний обход). */
@@ -3406,22 +3853,32 @@ ${selfUpgrade}${asking}Bash у тебя нет. Читаешь любые фай
     own?: boolean;
     /** Резервы этого запуска (окно новой сессии, runFallbacksValue) вместо резервов вкладки; пустой список — без резерва. */
     fallbacks?: string[];
+    /** Продолжение сессии из истории (resumeFrom): папка и проект — из неё, projectId запроса не читается. */
+    from?: ResumeSource;
   }, selected?: WorkerDecision): Run {
-    const p = this.d.projects().find((x) => x.id === a.projectId);
+    const from = a.from;
+    const known = this.d.projects().find((x) => x.id === (from?.projectId ?? a.projectId));
+    // Сессия идёт в своей папке — рабочей копии, временной, вне списка проектов: папка проекта ей не замена
+    const p = from ? { id: from.projectId, name: known?.name ?? path.basename(from.cwd), path: from.cwd } : known;
     if (!p?.path || !fs.existsSync(p.path)) throw fail("Проект не найден или у него нет папки", 400);
-    const decision = selected ?? this.workerDecision(a, p.path);
+    const decision = selected ?? this.workerDecision({ ...a, ...(from ? { resumes: { tokens: from.tokens } } : {}) }, p.path);
     a = { ...a, model: decision.model };
     if (!this.catalog.isKnownModel(a.model)) throw fail("Неизвестная модель", 400);
     if (!(MODES as readonly string[]).includes(a.mode)) throw fail("Недопустимый режим", 400);
     const effort = decision.effort;
+    if (this.d.changes?.reserved(p.path)) throw fail("В папке идёт возврат файлов. Дождись итога.", 409);
+    const long = this.longLevel(a.model, effort) ? initial(a.task.trim(), a.long) : undefined;
+    if (long && (selected || from)) throw fail("Для долгой работы нужен отдельный запуск владельца", 409);
     const task = a.task.trim();
-    if (task.length < 3) throw fail("Опиши задачу", 400);
+    if (!a.role || a.ownerTask) checkSlash(task);
+    // Реплика в готовый разговор бывает и в одно «да»
+    if (task.length < (from ? 1 : 3)) throw fail(from ? "Напиши реплику" : "Опиши задачу", 400);
     if (this.limitBlocked(a.model)) throw fail(`${this.limitWords(a.model)} — запуски на её моделях до сброса не стартуют. Модель другой подписки запустить можно.`, 400);
     const lead = a.lead ?? SENIOR;
     // Ждущих старта у закрытого помощника ядро не отпускает: запуск за него не стартовал бы никогда
     const owner = this.leads.byId(lead);
     if (!owner || owner.closed) throw fail(`${owner ? `Помощник «${owner.name}» закрыт` : "Помощник не найден или закрыт"}: запускать исполнителей за него некому.`, 409);
-    const raw = (a.title?.trim() || task.split("\n")[0]!).replace(/\s+/g, " ");
+    const raw = (a.title?.trim() || (from ? resumeTitle(from.origin) : task.split("\n")[0]!)).replace(/\s+/g, " ");
     const title = raw.length > 72 ? raw.slice(0, 72).replace(/\s+\S*$/, "") + "…" : raw;
     const role = a.role ?? null;
     const parentRunId = a.parentRunId ?? null;
@@ -3429,7 +3886,7 @@ ${selfUpgrade}${asking}Bash у тебя нет. Читаешь любые фай
     let prefix = "";
     if (a.continuation) {
       // Карточку могли одобрить после новой поправки или перевода исполнителя другому ведущему.
-      const old = this.runs.get(a.continuation.runId);
+      const old = this.seek(a.continuation.runId);
       if (!old || old.kind !== "worker" || old.lead !== lead || old.projectId !== p.id || old.cwd !== p.path ||
           old.isActive || old.status === "queued" || old.status === "waiting" || this.newerTaskRun(old))
         throw fail("Продолжение устарело или недоступно. Проверь исполнителя и сформируй поручение заново.", 409);
@@ -3453,23 +3910,32 @@ ${selfUpgrade}${asking}Bash у тебя нет. Читаешь любые фай
         role,
         model: a.model as Model,
         effort,
+        on: decision.on,
         mode: a.mode as Mode,
         planAuto: a.planAuto === true && role === "plan",
+        ...(from ? { origin: from.origin } : {}),
         writeFiles: a.writeFiles,
-        ...this.workerInit({ title, projectId: p.id, parentRunId, lead, role, browser: a.browser === true, model: a.model, self: () => run, cwd: p.path, task: mcpText, ...(ask ? { ask } : {}), ...(a.own ? { own: true } : {}) }),
+        checksResult: a.checksResult,
+        modelVersion: this.catalog.version(a.model),
+        ...this.workerInit({ long: !!long, title, projectId: p.id, parentRunId, lead, role, browser: a.browser === true, model: a.model, self: () => run, cwd: p.path, task: mcpText, ...(ask ? { ask } : {}), ...(a.own ? { own: true } : {}) }),
       },
       this.deps(),
     );
     // До регистрации запуска: отказ по вложениям (лимит, разведке — файл) не должен оставлять пустой запуск в списке.
     const hand = this.handOver(p.path, run.id, role, this.checked(a.attachments), this.checked(a.files));
+    if (long) this.watchLong(run, long);
     this.recordTask(run, startTask(previous, task, a.ownerTask || !role ? "owner" : "lead", a.attachments ?? [], a.files ?? [], a.spec && specText(a.spec, ""), a.spec?.done));
     this.runs.set(run.id, run);
     // Открытые карточки на ту же задачу больше не нужны: гасим их ссылкой на этот запуск.
     for (const { run: talk, item } of this.openProposals(lead, p.id, task, title)) talk.addItem({ ...item, state: "started", runId: run.id });
     const roleNote = role ? ` · ${roleLabel(role)}` : "";
-    run.note(`Запуск в ${p.name}${roleNote} · ${this.catalog.modelLabel(a.model)}${effort ? ` · мышление ${effort}` : ""} · режим «${modeLabel(a.mode as Mode)}»${a.browser ? " · с браузером владельца" : ""}`, "plain");
+    run.note(`Запуск в ${p.name}${roleNote} · ${this.catalog.modelLabel(a.model)}${effort ? ` · мышление ${effort}` : ""}${decision.on.map((x) => ` · ${switchTitle(x)}`).join("")} · режим «${modeLabel(a.mode as Mode)}»${a.browser ? " · с браузером владельца" : ""}`, "plain");
+    if (decision.onLost) run.note(`Режим роли на этот запуск не включился — ${decision.onLost}.`, "amber");
+    if (from) run.note(`${from.origin.at ? "Ветка от реплики в сессии" : "Продолжение сессии"} «${from.origin.title}»: агент помнит её разговор, сама она остаётся как была.`, "plain");
+    if (from?.moved) run.note(from.moved, "amber");
     if (decision.why) run.note(`Запуск на ${a.fallbacks ? "своём резерве" : "резерве роли"}: ${decision.why}`, "amber");
-    if (decision.requested !== decision.model) run.note(`Запрос модели: ${decision.requested}. Выбрана ${decision.model}.`, "plain");
+    const swap = this.catalog.swapWords(decision.requested, decision.model);
+    if (swap) run.note(`${swap}.`, "plain");
     const asked = [prefix, task, hand.note].filter(Boolean).join("\n\n");
     // Мини-ТЗ — только в тексте модели, после заголовка и гашения карточек: они считаются от задачи. В ленте — карточка ТЗ
     // и задача как есть; модели — ТЗ, ответы владельца дословно и задача, всё через маскировку значений хранилища.
@@ -3478,12 +3944,14 @@ ${selfUpgrade}${asking}Bash у тебя нет. Читаешь любые фай
       this.specLaunched(a.spec.id, run.id);
     }
     // Каждый запуск идёт через hold и очередь: задача уходит сразу, если её ничто не держит.
-    this.guardInput(run, !selected, !!selected?.why);
+    this.guardInput(run, !selected, { reserve: !!selected?.why });
     // Слова владельца — только задача ручной сессии без приписок: в правленой карточке часть текста писал ведущий, мини-ТЗ
     // и пути файлов добавило ядро
-    const by = !role && !a.spec && asked === task ? "owner" : a.ownerTask || !role ? "composed" : "lead";
-    if (a.spec) run.hold(by, maskVault(leadWords(specText(a.spec, asked), owner)), hand.embed, hand.copied, asked);
-    else run.hold(by, asked, hand.embed, hand.copied);
+    const by = !role && !a.spec && !a.composed && asked === task ? "owner" : a.ownerTask || !role ? "composed" : "lead";
+    const word = role || a.spec || a.composed || a.word === false || long ? undefined : this.wordTurn(run, task);
+    const turn = a.speed ? { speed: a.speed, ...word } : word;
+    if (a.spec) run.hold(by, maskVault(leadWords(specText(a.spec, asked), owner)), hand.embed, hand.copied, asked, turn);
+    else run.hold(by, asked, hand.embed, hand.copied, undefined, turn);
     // Сразу, а не микрозадачей: ответ ведущему ниже зависит от того, стартовал ли запуск
     this.pumpQueue();
     // Ждущему другого исполнителя причину пишет noteHolds; здесь — нехватка памяти (лимит до старта даёт отказ выше)
@@ -3495,7 +3963,7 @@ ${selfUpgrade}${asking}Bash у тебя нет. Читаешь любые фай
     return run;
   }
 
-  answerProposal(runId: string, itemId: string, accept: boolean, overrides: { model?: string; mode?: string; effort?: string; task?: string } = {}): Run | null {
+  answerProposal(runId: string, itemId: string, accept: boolean, overrides: { long?: unknown; model?: string; mode?: string; effort?: string; modes?: string[]; task?: string; fast?: boolean } = {}): Run | null {
     const run = this.get(runId);
     const it = run.items.find((x) => x.id === itemId);
     if (!it || it.k !== "proposal") throw fail("Предложение не найдено", 400);
@@ -3515,8 +3983,7 @@ ${selfUpgrade}${asking}Bash у тебя нет. Читаешь любые фай
       throw fail("Модель карточки изменилась. Выбери модель заново.", 409);
     if (it.selected && it.offer) {
       const access = it.own ? "normal" : this.accessOf(run.lead);
-      // То же правило, что и при выпуске карточки (workerDecision): слова о деньгах старше порога лимита
-      const guard = this.unasked(jobOf(it.role, it.mode), it.selected) ?? this.workerGuard(it.selected);
+      const guard = this.launchCard(it.role, it.mode, it.selected, { effort: it.effort, speed: it.speed, on: it.modes });
       if (access !== it.offer.access || (unchanged && guard && guard !== it.offer.guard)) {
         const why = it.why.split(" · ").filter((part) => part !== it.offer?.guard);
         run.addItem({ ...it, offer: { guard, access }, why: [...why, guard].filter(Boolean).join(" · ") });
@@ -3537,6 +4004,10 @@ ${selfUpgrade}${asking}Bash у тебя нет. Читаешь любые фай
       model: overrides.model ?? it.model,
       // Уровень с карточки: владелец мог сменить его или модель; карточка без уровня — «по умолчанию»
       effort: overrides.effort ?? it.effort ?? "",
+      long: overrides.long,
+      // Режимы с карточки; владелец мог их снять или сменить модель на ту, где их нет
+      ...(it.modes ? { modes: (overrides.modes ?? it.modes).filter((x) => unchanged || !this.catalog.switchProblem(this.catalog.modelFor(overrides.model!), x, it.role ?? "work")) } : {}),
+      ...((overrides.fast ?? (!!it.speed && (unchanged || !this.catalog.turnRefusal(this.catalog.modelFor(overrides.model!), { speed: it.speed }, it.role ?? "work")))) ? { speed: "fast" as const } : {}),
       mode: reads ? "default" : mode,
       parentRunId: run.kind === "jarvis" ? run.id : null,
       // запуск с карточки — в очереди того, чья карточка
@@ -3553,7 +4024,8 @@ ${selfUpgrade}${asking}Bash у тебя нет. Читаешь любые фай
       // Карточки propose_session, propose_self_upgrade и утреннего обхода — запуск на Обычном при любом уровне вкладки
       ...(it.own ? { own: true } : {}),
     });
-    if (it.requested && it.requested !== worker.model) worker.note(`Запрос модели: ${it.requested}. Владелец подтвердил ${worker.model}.`, "plain");
+    const swap = it.requested ? this.catalog.swapWords(it.requested, worker.model) : null;
+    if (swap) worker.note(`${swap}: так подтвердил владелец.`, "plain");
     run.addItem({ ...it, state: "started", runId: worker.id, selected: worker.model, effort: worker.effort ?? undefined, mode: worker.mode });
     if (run.kind === "jarvis") {
       run.addItem({
@@ -3568,6 +4040,7 @@ ${selfUpgrade}${asking}Bash у тебя нет. Читаешь любые фай
         model: worker.model,
         ...(it.requested && it.requested !== worker.model ? { requested: it.requested } : {}),
         ...(worker.effort ? { effort: worker.effort } : {}),
+        ...(worker.on.length ? { on: [...worker.on] } : {}),
         state: worker.status === "queued" ? "queued" : "running",
       });
     }
@@ -3575,9 +4048,9 @@ ${selfUpgrade}${asking}Bash у тебя нет. Читаешь любые фай
     return worker;
   }
 
-  decide(runId: string, itemId: string, d: Decision) {
+  decide(runId: string, itemId: string, d: Decision, from?: From) {
     const run = this.get(runId);
-    run.decide(itemId, d);
+    run.decide(itemId, d, from);
     this.leadOf(run)?.ownerActed();
     if (run.kind === "worker" && run.parentRunId && run.status === "working") {
       this.updateDelegation(run, "running");
@@ -3594,9 +4067,10 @@ ${selfUpgrade}${asking}Bash у тебя нет. Читаешь любые фай
   /** Остановить запуск (кнопкой в панели или инструментом Джарвиса): карточка в чате перестаёт показывать его работающим или стоящим в очереди. */
   stopRun(runId: string) {
     const run = this.get(runId);
+    run.job?.stop();
     // Остановка гасит всё дерево процессов запуска, вместе с отпущенным исполнителем (core/resources.ts)
     this.res?.stopping(run.id);
-    run.stop();
+    run.halt();
     if (run.kind !== "worker") return void this.leadOf(run)?.stopped(run);
     // Остановленный не просыпается сам: его будильник снимается вместе с запуском
     this.alarms.dropRun(run.id, "запуск остановлен");
@@ -3610,10 +4084,16 @@ ${selfUpgrade}${asking}Bash у тебя нет. Читаешь любые фай
    * hold и pumpQueue: стартует сразу, если его не держит исчерпанный лимит подписки или исполнитель другого ведущего в
    * той же папке (waitWords). Так продолжение остановленного не обходит ни лимит, ни чужие правки.
    */
-  sendWorker(w: Run, textInput: string, files: string[] = [], alsoShown: string[] = [], shown?: string, origin: "owner" | "lead" | "system" = "lead", instruction = textInput) {
+  sendWorker(w: Run, textInput: string, files: string[] = [], alsoShown: string[] = [], shown?: string, origin: "owner" | "lead" | "system" = "lead", instruction = textInput, turn?: TurnSettings) {
     this.refuseMessage(w);
     const was = w.status;
-    this.admitMessage(w, textInput, origin);
+    if (origin === "lead") this.refuseTurn(w, w.model, turn);
+    if (w.job && (turn?.speed || turn?.effort)) throw fail("В долгой работе уровень и скорость закреплены", 409);
+    this.admitMessage(w, textInput, origin, turn?.speed);
+    // Слово режима — только в том, что владелец набрал сам: у кнопок и ответов на лист текст пишет ядро (shown)
+    // и пока он не снял режим с этого хода меткой у поля
+    const word = origin === "owner" && shown === undefined && turn?.word !== false && !w.job ? this.wordTurn(w, instruction) : undefined;
+    if (word) turn = { ...turn, ...word };
     // Чьи слова услышит модель: в ленте показано другое (shown), ядро приписало к словам владельца (instruction) пути
     // файлов или требования — текст набрал не владелец
     let by: Author = origin === "owner" && (shown !== undefined || instruction !== textInput) ? "composed" : origin;
@@ -3626,15 +4106,16 @@ ${selfUpgrade}${asking}Bash у тебя нет. Читаешь любые фай
       textInput = `${CONFLICT_NOTE}\n${prior}\n\n${textInput}`;
       if (by === "owner") by = "composed";
     }
+    w.job?.message();
     if (origin !== "system") this.recordTask(w, amendTask(taskOf(w), instruction, origin, files, alsoShown));
     if (origin === "owner") w.meter.intervene();
     // Исполнителю написали — оборванный перезапуском ход продолжен этим сообщением, карточка его больше не предлагает
     w.restartCut = null;
     // Сообщение раньше его будильника будит сейчас: будильник снят, отложенный текст хода уйдёт в следующий отчёт
     if (this.alarms.dropRun(w.id, "исполнителю написали раньше срока")) w.doing = null;
-    if (w.isActive && !w.retryPending) w.send(by, textInput, files, alsoShown, shown);
+    if (w.isActive && !w.retryPending) w.send(by, textInput, files, alsoShown, shown, undefined, turn);
     else {
-      w.hold(by, textInput, files, alsoShown, shown);
+      w.hold(by, textInput, files, alsoShown, shown, turn);
       this.pumpQueue();
     }
     // Ждущему другого исполнителя причину пишет noteHolds; здесь — ожидание сброса лимита, один раз при переходе
@@ -3654,12 +4135,15 @@ ${selfUpgrade}${asking}Bash у тебя нет. Читаешь любые фай
   }
 
   /** Сообщение владельца в рабочую сессию со страницы запуска. Что блоком не встроить, ядро кладёт копией в проект. */
-  sendRun(runId: string, textInput: string, attachments?: string[]): Run {
+  sendRun(runId: string, textInput: string, attachments?: string[], turn?: TurnSettings): Run {
     const run = this.get(runId);
+    if (run.action.compacting) throw fail("Дождись конца сжатия", 409);
+    checkSlash(textInput);
     const ids = this.checked(attachments);
     if (run.kind === "worker") {
       // До копии вложений в проект и сброса цепочки: отказ ничего не меняет
       this.refuseMessage(run);
+      this.refuseTurn(run, run.model, turn);
       const problem = this.documentProblem(run.model, ids, run.role);
       if (problem) throw fail(problem, 400);
       const hand = this.handOver(run.cwd, run.id, run.role, ids, []);
@@ -3667,8 +4151,9 @@ ${selfUpgrade}${asking}Bash у тебя нет. Читаешь любые фай
       // Обычная реплика владельца кончает задачу опроса исполнителя: следующий лист — новая задача, «Остальное реши сам» снято
       const last = surveyChain(run.items)?.last;
       if (last?.state === "answered" && !last.ownerSpoke) run.addItem({ ...last, ownerSpoke: true });
-      this.sendWorker(run, [textInput, hand.note].filter(Boolean).join("\n\n"), hand.embed, hand.copied, undefined, "owner", textInput);
+      this.sendWorker(run, [textInput, hand.note].filter(Boolean).join("\n\n"), hand.embed, hand.copied, undefined, "owner", textInput, turn);
     } else {
+      turn = dialOf(turn);
       // Разговор закрытого помощника не поднимается: 404, как у /api/leads/:id/send
       const lead = this.ownerOf(run);
       this.refuseLost();
@@ -3681,12 +4166,14 @@ ${selfUpgrade}${asking}Bash у тебя нет. Читаешь любые фай
       const viaLead = (here || same) && (lead.waitingReports > 0 || lead.handingOff);
       // Вложение меряется программой того, кто его получит. По маршруту вкладки идёт только реплика через ведущего и та,
       // что начнёт новый разговор; остальное остаётся в самом разговоре, куда бы маршрут ни вёл
-      this.refuseFiles(viaLead || (here && lead.handoffNext) ? this.nextModel(lead) : (same ? cur! : run).model, ids);
+      const model = viaLead || (here && lead.handoffNext) ? this.nextModel(lead) : (same ? cur! : run).model;
+      this.refuseFiles(model, ids);
+      this.refuseTurn(same ? cur! : run, model, turn);
       lead.ownerActed();
-      if (viaLead) return lead.toOwner(textInput, ids);
+      if (viaLead) return lead.toOwner(textInput, ids, undefined, false, turn);
       const to = same ? cur! : ((here ? lead.handoffIfDue() : null) ?? run);
       lead.readLetters(to);
-      to.send("owner", textInput, ids);
+      to.send("owner", textInput, ids, [], undefined, undefined, turn);
       return to;
     }
     return run;
@@ -3780,6 +4267,7 @@ ${selfUpgrade}${asking}Bash у тебя нет. Читаешь любые фай
         query: this.engines.query,
         emit: () => undefined, // не светим временный процесс в списке запусков
         onQuota: (signal, model) => this.onQuota(signal, model),
+        guardPct: (model) => this.guardPctOf(this.engines.idOf(model)),
         program: (model) => this.engines.of(model)?.engine.title ?? null,
         onError: () => finish(false),
       },
@@ -3809,70 +4297,143 @@ ${selfUpgrade}${asking}Bash у тебя нет. Читаешь любые фай
   /** Восстановить прошлые запуски для просмотра; Джарвис продолжит разговор через resume. */
   load() {
     if (this.d.persist === false) return;
-    // Журналы — во всех папках раскладки (journalDirs в core/paths.ts): разговоры помощников лежат отдельно
-    const data: SavedRun[] = [];
-    for (const dir of journalDirs()) {
-      let files: string[] = [];
-      try {
-        files = fs.readdirSync(dir).filter((f) => f.endsWith(".json"));
-      } catch {
-        continue;
-      }
-      for (const f of files) {
-        try {
-          data.push(JSON.parse(fs.readFileSync(path.join(dir, f), "utf8")) as SavedRun);
-        } catch {
-          // битый журнал пропускаем
-        }
-      }
+    // Журналы — во всех папках раскладки (journalDirs в core/paths.ts): разговоры помощников лежат отдельно. Выжимки — рядом с
+    // папкой, а не в ней: ядро прежней версии приняло бы их за журнал
+    const { saved, bad } = readDigests(journalDirs(), path.join(paths.data, "runs-digest.json"));
+    this.badJournals.push(...bad);
+    this.restoreAll(saved);
+    if (this.badJournals.length) this.d.onProblems?.();
+  }
+
+  /** Что владельцу нужно знать о журналах запусков, словами: битые пропущены при старте, новые не пишутся. */
+  problems(): string[] {
+    const out: string[] = [];
+    const bad = this.badJournals;
+    if (bad.length)
+      out.push(`Не прочитан журнал запуска: ${bad.slice(0, 3).join(", ")}${bad.length > 3 ? ` и ещё ${bad.length - 3}` : ""}. Файл повреждён и оставлен на месте, этого запуска в списке нет; сам разговор — в истории сессий`);
+    const stuck = [...this.runs.values()].filter((r) => r.saveTrouble);
+    if (stuck.length)
+      out.push(`Журналы запусков не пишутся (${[...new Set(stuck.map((r) => r.saveTrouble))].join(", ")}): ${stuck.slice(0, 3).map((r) => `«${r.title}»`).join(", ")}${stuck.length > 3 ? ` и ещё ${stuck.length - 3}` : ""}. Освободи место на диске или проверь права на папку данных Jarvis: после перезапуска ядра свежее в этих лентах пропадёт`);
+    return out;
+  }
+
+  /**
+   * Выгрузить из памяти давно законченных исполнителей: ленты копятся, пока ядро живёт. Журнал остаётся на диске, и get
+   * поднимает его по первому обращению. Остаются свежие (сутки или KEEP_RUNS последних) и все, кого ещё ждут.
+   */
+  unload(now = Date.now()): number {
+    if (this.d.persist === false || this.closing) return 0;
+    const done = [...this.runs.values()].filter((r) => r.kind === "worker" && !this.reopened.has(r.id)).sort((a, b) => b.updatedAt - a.updatedAt).slice(KEEP_RUNS);
+    let n = 0;
+    // Свежие последними: сессию, которую вели несколько запусков, awaySessions отдаёт последнему
+    for (const r of done.reverse()) {
+      if ((r.job && r.job.data.phase !== "finished") || now - r.updatedAt < KEEP_MS || r.isAlive || r.isActive || r.status === "queued" || r.waitsSomething || this.alarms.ofRun(r.id) || this.leadOf(r)?.hasPendingReport(r.id)) continue;
+      r.save();
+      if (r.saveTrouble) continue;
+      const v = r.view();
+      this.archivedStats.push({ runId: r.id, taskId: v.taskId, requirementVersion: v.requirementVersion, workStats: v.workStats });
+      clearTimeout(this.saves.get(r)?.timer);
+      this.saves.delete(r);
+      this.runs.delete(r.id);
+      this.rememberDir({ ...v, cleanupReady: r.cleanupReady });
+      this.reportedRev.delete(r.id);
+      this.away(v);
+      n++;
     }
-    this.restoreAll(data);
+    return n;
+  }
+
+  /** Прошлый разговор открытого ведущего, которого в памяти нет: журнал с диска. Текущим он от этого не становится. */
+  private talkFromDisk(id: string): Run | null {
+    if (this.d.persist === false || !/^[\w-]{1,64}$/.test(id)) return null;
+    for (const dir of journalDirs()) {
+      const saved = readJournal(path.join(dir, `${id}.json`));
+      if (saved?.view.kind !== "jarvis" || saved.view.id !== id) continue;
+      const run = this.restore(saved, true);
+      if (run) this.emitRuns();
+      return run;
+    }
+    return null;
+  }
+
+  /** Законченный исполнитель, которого в памяти уже нет: журнал с диска. */
+  private fromDisk(id: string): Run | null {
+    if (this.d.persist === false || !/^[\w-]{1,64}$/.test(id)) return null;
+    const saved = readJournal(path.join(journalDir(false), `${id}.json`));
+    if (!saved || saved.view.kind !== "worker" || saved.view.id !== id) return null;
+    const run = this.restore(saved);
+    if (run && saved.view.long && this.longLevel(run.model, saved.view.effort)) this.watchLong(run, saved.view.long, true);
+    if (!run) return null;
+    this.archivedStats = this.archivedStats.filter((x) => x.runId !== id);
+    this.awayTasks.delete(id);
+    this.reopened.add(id);
+    this.emitRuns();
+    return run;
   }
 
   /**
    * Вернуть в память 30 самых свежих журналов и последний разговор каждого открытого ведущего, даже если он старше. Сверх
    * того — исполнителей, которых ещё ждут: со взведённым будильником, с открытым листом опроса, оборванных перезапуском.
-   * Текущим у ведущего становится его разговор, созданный последним, а не обновлённый последним: прошлый разговор после
+   * Текущим у ведущего становится его разговор, начатый или возвращённый последним, а не обновлённый последним: прошлый после
    * пересменки ещё обновляют карточки его исполнителей. Разговоры закрытых помощников остаются в истории сессий.
-   * Ничего не запускается: разговоры ждут реплики, исполнители остановлены.
+   * Процессы не запускаются. Завершённые ходы сохраняют итог, прерванные ждут решения владельца. saved — выжимки: целиком читаются только выбранные.
    */
-  restoreAll(saved: SavedRun[]) {
-    const leadOf = (s: SavedRun) => s.view.lead ?? SENIOR;
+  restoreAll(saved: (SavedRun | Digest)[]) {
+    for (const s of saved) this.rememberDir(s.view);
+    const leadOf = (s: SavedRun | Digest) => s.view.lead ?? SENIOR;
     const pick = new Set([...saved].sort((a, b) => b.view.updatedAt - a.view.updatedAt).slice(0, 30));
+    for (const s of saved) if (s.view.long && s.view.long.phase !== "finished") pick.add(s);
     for (const lead of this.leads.list()) {
-      const latest = saved.filter((s) => s.view.kind === "jarvis" && leadOf(s) === lead.id).sort((a, b) => b.view.createdAt - a.view.createdAt)[0];
+      const latest = saved.filter((s) => s.view.kind === "jarvis" && leadOf(s) === lead.id).sort((a, b) => talkAt(b.view) - talkAt(a.view))[0];
       if (latest) pick.add(latest);
     }
     const now = Date.now();
-    const cut = ({ view, restartCut }: SavedRun) =>
+    const cut = ({ view, restartCut }: SavedRun | Digest) =>
       now - view.updatedAt < RESUME_FRESH_MS && (restartCut === "run" || restartCut === "wait" || ["working", "waiting", "queued"].includes(view.status));
     for (const s of saved)
       if (s.view.kind === "worker" && s.view.parentRunId && (this.alarms.ofRun(s.view.id) || cut(s) || s.items.some((x) => x.k === "survey" && x.state === "open"))) pick.add(s);
-    const recent = [...pick];
+    const recent: SavedRun[] = [];
+    for (const s of pick) {
+      const full = whole(s);
+      if (full) recent.push(full);
+      // Выжимка свежая, а сам журнал уже не читается: без строки владельцу запуск пропал бы молча
+      else if ("file" in s) this.badJournals.push(path.basename(s.file));
+    }
     // В памяти остаются только нужные числовые итоги старых запусков этих задач, без лент и подсказок.
     const activeTasks = new Set(recent.map(s => s.view.taskId).filter(Boolean));
     const knownRuns = new Set(recent.map(s => s.view.id));
     this.archivedStats = [];
     for (const { view, meter } of saved) {
+      if (view.role === "review" && view.checksResult) {
+        const key = view.checksResult.runId + "/" + view.checksResult.resultId;
+        if ((this.priorChecks.get(key)?.createdAt ?? -1) < view.createdAt)
+          this.priorChecks.set(key, { id: view.id, createdAt: view.createdAt });
+      }
       if (!view.taskId || !activeTasks.has(view.taskId) || knownRuns.has(view.id) || view.kind !== "worker") continue;
       knownRuns.add(view.id);
       const old = new TaskMeter();
       old.restore(meter);
-      this.archivedStats.push({ taskId: view.taskId, requirementVersion: view.requirementVersion, workStats: old.view() });
+      this.archivedStats.push({ runId: view.id, taskId: view.taskId, requirementVersion: view.requirementVersion, workStats: old.view() });
     }
     const isJarvis = (s: SavedRun) => Number(s.view.kind === "jarvis");
     const back: Run[] = [];
-    for (const s of recent.sort((a, b) => isJarvis(a) - isJarvis(b) || a.view.createdAt - b.view.createdAt)) {
+    for (const s of recent.sort((a, b) => isJarvis(a) - isJarvis(b) || talkAt(a.view) - talkAt(b.view))) {
       const r = this.restore(s);
       if (r) back.push(r);
     }
+    for (const { view } of [...saved].sort((a, b) => a.view.updatedAt - b.view.updatedAt))
+      if (this.runs.has(view.id)) continue;
+      else if (view.kind === "worker") this.away(view);
+      // Прошлый разговор ведущего: страница его сессии ведёт в запуск, откуда разговор можно вернуть
+      else if (view.sessionId && this.leads.byId(view.lead ?? SENIOR)?.closed === false) this.awaySessions.set(view.sessionId, view.id);
     this.offerResume(back);
     // Очередь перезапуск не переживает: без владельца ядро модель не зовёт. Ведущий узнаёт об этом с первой репликой.
-    const lost = recent.filter((s) => s.view.kind === "worker" && s.view.parentRunId && s.view.status === "queued" && typeof s.held === "string");
+    const lost = recent.filter((s) => !s.view.long && s.view.kind === "worker" && s.view.parentRunId && s.view.status === "queued" && typeof s.held === "string");
     // Начатый ход (в том числе ждавший в очереди после паузы) — оборван, а не «не стартовал». При штатном выключении
     // признак уже в журнале, и строку ведущему положил Lead.shutdown; здесь — после падения ядра
     const marked = new Set(saved.filter((s) => s.restartCut).map((s) => s.view.id));
-    const cutOff = back.filter((r) => r.restartCut === "run" && !marked.has(r.id));
+    const longIds = new Set(recent.filter(s => s.view.long).map(s => s.view.id));
+    const cutOff = back.filter((r) => !longIds.has(r.id) && r.restartCut === "run" && !marked.has(r.id));
     for (const lead of this.leads.list()) {
       lead.lostWork(cutOff.filter((r) => r.lead === lead.id));
       lead.lostQueue(lost.filter((s) => leadOf(s) === lead.id).map((s) => ({ id: s.view.id, title: s.view.title })));
@@ -3888,6 +4449,12 @@ ${selfUpgrade}${asking}Bash у тебя нет. Читаешь любые фай
     }
     const boxed = this.outbox.all();
     for (const lead of this.leads.list()) lead.restoreReports(boxed.filter((b) => b.lead === lead.id).map((b) => ({ ...b.report })));
+    // Исполнители поднимаются до ведущих. Теперь на месте и карточка, и ящик отчётов.
+    for (const { view } of recent) {
+      const r = this.runs.get(view.id);
+      if (r && view.long && view.kind === "worker" && this.longLevel(view.model, view.effort))
+        this.watchLong(r, view.long, true);
+    }
     const known = new Set(this.leads.list().map((l) => l.id));
     this.outbox.drop(boxed.filter((b) => !known.has(b.lead)).map((b) => b.report.id));
     // Ход, который разбирал отправленные пункты, перезапуск оборвал: пункты не разобраны, а не «ждут» вечно
@@ -3902,16 +4469,22 @@ ${selfUpgrade}${asking}Bash у тебя нет. Читаешь любые фай
     this.alarms.start();
   }
 
-  /** Один сохранённый запуск: разговор ведущего готов продолжаться, исполнитель остановлен. Разговор закрытого помощника не поднимается. */
-  private restore({ attachmentIds, taskState, meter, review, view, items, carry, held, heldFiles, media, turnCut, restartCut, softStop, init }: SavedRun): Run | null {
+  /**
+   * Один сохранённый запуск: статус завершённого хода сохраняется независимо от жизни процесса. Разговор закрытого помощника
+   * не поднимается. aside — прошлый разговор ведущего рядом с нынешним: текущий остаётся прежним.
+   */
+  private restore({ attachmentIds, taskState, meter, review, view, items, carry, held, heldFiles, heldTurnSet, deep, media, turnCut, restartCut, softStop, unread, rev, init }: SavedRun, aside = false): Run | null {
     const role = view.role ?? null;
     const parentRunId = view.parentRunId ?? null;
     const lead = this.leads.byId(view.lead ?? SENIOR);
     if (view.kind === "jarvis" && (!lead || lead.closed)) return null;
+    // Сессию выдала другая программа, чем у вкладки сейчас: разговор поднимается своей моделью, перенос — перед ходом
+    const own = view.kind === "jarvis" && this.programMove(this.leadModel(lead!), view.model) ? view.model : undefined;
     const run: Run =
       view.kind === "jarvis"
-        ? // Сессию выдала другая программа, чем у вкладки сейчас: разговор поднимается своей моделью, перенос — перед ходом
-          lead!.newRun(view.sessionId ?? undefined, view.id, this.programMove(this.leadModel(lead!), view.model) ? view.model : undefined)
+        ? aside
+          ? this.openLead(lead!, view.sessionId ?? undefined, view.id, own)
+          : lead!.newRun(view.sessionId ?? undefined, view.id, own)
         : new Run(
             {
               kind: "worker",
@@ -3924,14 +4497,19 @@ ${selfUpgrade}${asking}Bash у тебя нет. Читаешь любые фай
               role,
               model: view.model as Model,
               writeFiles: view.writeFiles,
-              // в журналах до 2026-11-22 уровня нет
+              checksResult: view.checksResult,
+              modelVersion: view.modelVersion,
+              // в журналах до 2026-11-22 уровня нет; годен ли он модели сейчас, сверяет подъём процесса (Run.start)
               effort: validEffort(view.effort) ? view.effort : null,
+              on: cleanSwitches(view.on),
               mode: view.mode,
               // план по поручению ведущего возвращается ему отчётом и после перезапуска, а не карточкой владельцу
               planAuto: role === "plan" && (init as { planAuto?: unknown } | null | undefined)?.planAuto === true,
               resume: view.sessionId ?? undefined,
+              // нет своей сессии (ядро остановили до первого хода) — следующий подъём снова начнёт с копии исходной
+              origin: validOrigin(view.origin),
               // в журналах до 2026-11-23 поля browser нет
-              ...this.workerInit({ title: view.title, projectId: view.projectId, parentRunId, lead: view.lead ?? SENIOR, role, browser: view.browser === true, model: view.model, self: () => run, cwd: view.cwd, ...(view.own === true ? { own: true } : {}), ...(Array.isArray(view.mcp) ? { named: view.mcp.filter((x) => typeof x === "string") } : {}) }),
+              ...this.workerInit({ long: !!view.long, title: view.title, projectId: view.projectId, parentRunId, lead: view.lead ?? SENIOR, role, browser: view.browser === true, model: view.model, self: () => run, cwd: view.cwd, ...(view.own === true ? { own: true } : {}), ...(Array.isArray(view.mcp) ? { named: view.mcp.filter((x) => typeof x === "string") } : {}) }),
             },
             this.deps(),
             view.id,
@@ -3947,14 +4525,16 @@ ${selfUpgrade}${asking}Bash у тебя нет. Читаешь любые фай
     }
     run.meter.restore(meter);
     run.review.restore(review);
+    if (view.status === "error" && view.kind === "worker" && typeof view.error === "string") run.error = view.error;
     run.revive({
       items: expire(items),
       carry: Array.isArray(carry) ? carry : [],
       held: typeof held === "string" ? held : null,
       heldFiles: Array.isArray(heldFiles) ? heldFiles.filter((x) => typeof x === "string") : [],
       media: typeof media === "number" ? media : 0,
-      status: view.kind === "jarvis" ? "idle" : "stopped",
+      status: view.kind === "jarvis" ? "idle" : view.status === "idle" || view.status === "error" ? view.status : "stopped",
       createdAt: view.createdAt,
+      returnedAt: typeof view.returnedAt === "number" ? view.returnedAt : null,
       updatedAt: view.updatedAt,
       ctx: view.ctx,
       window: typeof view.ctxWindow === "number" ? view.ctxWindow : null,
@@ -3966,6 +4546,10 @@ ${selfUpgrade}${asking}Bash у тебя нет. Читаешь любые фай
       appliedEffort: view.appliedEffort,
       // мягкая остановка переживает перезапуск: по ней будильник держит отчёт и ядро не продолжает исполнителя само
       softStop,
+      unread,
+      rev,
+      heldTurnSet,
+      deep,
       // Штатное выключение пишет признак само; после падения ядра его нет — оборван тот, кто в журнале ещё шёл или ждал старта
       restartCut:
         view.kind !== "worker" || !parentRunId || run.taskState?.incomplete
@@ -4021,7 +4605,7 @@ ${selfUpgrade}${asking}Bash у тебя нет. Читаешь любые фай
     let skipped = 0;
     const left: typeof it.runs = [];
     for (const x of it.runs) {
-      const w = this.runs.get(x.id);
+      const w = this.seek(x.id);
       const cut = w?.restartCut;
       const lead = w && this.leadOf(w);
       if (!w || !cut || w.isActive || !lead || lead.closed || this.newerTaskRun(w)) {
@@ -4030,7 +4614,7 @@ ${selfUpgrade}${asking}Bash у тебя нет. Читаешь любые фай
       }
       try {
         this.leadOf(w)?.ownerActed();
-        this.sendWorker(w, cut === "wait" ? RESUME_WAIT : RESUME_RUN, [], [], undefined, "system");
+        if (w.job) w.job.resume(); else this.sendWorker(w, cut === "wait" ? RESUME_WAIT : RESUME_RUN, [], [], undefined, "system");
         started++;
       } catch (e) {
         left.push(x);
@@ -4053,9 +4637,10 @@ ${selfUpgrade}${asking}Bash у тебя нет. Читаешь любые фай
     // Каждому ведущему — его прерванные исполнители и неразобранные отчёты
     for (const lead of this.leads.all()) lead.shutdown();
     for (const r of this.runs.values()) {
+      r.job?.close();
       // Оборванный ход исполнителя — в журнал: после перезапуска его предложит продолжить карточка (offerResume)
       if (r.kind === "worker" && r.parentRunId) r.restartCut = r.isActive || r.turnHeld ? "run" : r.status === "queued" ? "wait" : r.restartCut;
-      if (r.isActive) r.stop();
+      if (r.isActive) r.halt();
       // Ожидание старта кончается здесь: время, набежавшее с постановки в очередь, — в счётчик журнала
       r.meter.transition(r.status);
       if (this.d.persist !== false) r.save();
@@ -4115,10 +4700,10 @@ function dropAlarmLetters(carry: string[]): boolean {
 /** Время замера словами «14:41» — по часам машины владельца. */
 const clock = (t = Date.now()) => new Date(t).toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" });
 
-/** Журнал запуска на диске (Run.snapshot). carry и held в журналах до 2026-11-21 нет, heldFiles и media — до вложений. */
-type SavedRun = { init?: unknown; attachmentIds?: unknown; meter?: unknown; review?: unknown; taskState?: unknown; view: RunView; items: RunItem[]; carry?: string[]; held?: string | null; heldFiles?: string[]; media?: number; turnCut?: unknown; restartCut?: unknown; softStop?: unknown };
-
 const normTask = (s: string) => s.toLowerCase().replace(/\s+/g, " ").trim().replace(/[.!…]+$/, "");
+
+/** С какого времени разговор ведущего текущий: начат или возвращён владельцем. */
+const talkAt = (v: RunView) => v.returnedAt ?? v.createdAt;
 
 function expire(items: RunItem[]): RunItem[] {
   return items.map((it) => {
@@ -4144,6 +4729,10 @@ function expire(items: RunItem[]): RunItem[] {
 const SAVE_MS = 1500;
 /** Журнал идущего хода пишется не чаще: это потолок того, что из ленты теряет жёсткое падение ядра. */
 const LIVE_SAVE_MS = 15_000;
+/** Законченные исполнители в памяти ядра: столько последних и все за KEEP_MS; остальные — с диска по обращению. */
+const KEEP_RUNS = 60;
+const KEEP_MS = 24 * 3600_000;
+const UNLOAD_EVERY_MS = 10 * 60e3;
 
 /** Оборванный перезапуском ход предлагается продолжить, если журнал запуска обновлялся не раньше этого. */
 const RESUME_FRESH_MS = 24 * 3600_000;

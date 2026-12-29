@@ -11,6 +11,28 @@
   color: var(--fg-4);
   margin: 0 0.45em;
 }
+/* Число ждущих ведёт к карточке «Твой ход» */
+.headline-link {
+  font: inherit;
+  letter-spacing: inherit;
+  text-decoration: underline;
+  text-decoration-color: var(--edge-2);
+  text-decoration-thickness: 1px;
+  text-underline-offset: 6px;
+}
+.headline-link:hover {
+  text-decoration-color: var(--amber);
+}
+.turn-card {
+  scroll-margin: calc(92px + var(--island-row)) 0 92px;
+}
+.turn-sub {
+  margin: 14px 0 6px;
+  font-size: var(--t-12);
+}
+.empty.is-tight {
+  padding: 8px 12px;
+}
 .btn-sm {
   height: 28px;
   padding: 0 11px;
@@ -174,10 +196,6 @@
   border-radius: 50%;
   background: var(--amber);
   z-index: 1;
-}
-.tick[data-tip]:hover::after {
-  bottom: auto;
-  top: calc(100% + 4px);
 }
 .lane-track {
   overflow: visible;

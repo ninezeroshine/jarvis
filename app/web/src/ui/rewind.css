@@ -1,0 +1,28 @@
+.th-user-btn.rewind-link { display: flex; gap: 5px; width: auto; padding: 0 6px; font-size: 12px; }
+.rewind-dialog {
+  width: min(540px, 94vw);
+  max-height: 88vh;
+  margin: auto;
+  padding: 24px;
+  border-radius: 22px;
+  border: 1px solid var(--edge-2);
+  background: var(--bg-1);
+  color: var(--fg-1);
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+.rewind-dialog::backdrop { background: rgb(0 0 0 / 65%); }
+.rewind-dialog .modal-head { padding: 0 0 12px; }
+.rewind-dialog p { margin: 8px 0; }
+.rewind-dialog ul { padding: 0; margin: 20px 0; max-height: 42vh; overflow: auto; }
+.rewind-dialog li, .rewind-dialog footer {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 8px;
+}
+.rewind-dialog li { padding: 12px 0; border-top: 1px solid var(--edge-2); }
+.rewind-dialog li span { color: var(--fg-2); }
+.rewind-dialog [role=alert] { color: var(--coral); }
+.rewind-dialog footer { margin-top: 20px; }

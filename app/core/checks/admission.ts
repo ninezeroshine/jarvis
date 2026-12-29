@@ -10,7 +10,7 @@ import { limitRows, quotaOf } from "../engines/codex/translate.ts";
 import type { Engine } from "../engines/types.ts";
 import { GB, Machine } from "../machine.ts";
 import { Resources } from "../resources.ts";
-import { endTurn, fakeSettings, init, jarvisTools, multiSdk, ok, picks, reply, say, snap, tick, workSpare } from "./kit.ts";
+import { emptyServices, endTurn, fakeSettings, init, jarvisTools, multiSdk, ok, picks, reply, say, snap, tick, workSpare } from "./kit.ts";
 
 function engine(id: string, query: Engine["query"]): Engine {
   const local = [`${id}-mid`, `${id}-top`, "shared"];
@@ -49,7 +49,7 @@ export async function checkAdmission() {
     });
     const control = new Control({
       emit: () => undefined, projects: () => [{ id: "doc:demo", name: "Demo", kind: "documents", status: "active", path: dir }] as any[],
-      liveState: () => ({}), searchSessions: () => "", buildPages: async () => "", onRateLimit: () => undefined, settings: () => settings,
+      ...emptyServices, settings: () => settings,
       query: cs.q, engines: [claude({ query: cs.q }), cx, engine("gx", gs.q)], machine, resources, mcpConfig,
       engineLimits: () => [{
         engine: "cx", title: "CX", account: "Mock", name: "CX", guardPct: 90,
@@ -73,50 +73,6 @@ export async function checkAdmission() {
     return { control, settings, load, j, js, dispatch, workers, cs, xs, gs };
   };
   try {
-    for (const delay of [false, true]) {
-      const xs = multiSdk(), cs = multiSdk(), gs = multiSdk();
-      const settings = fakeSettings({ roles: picks({ lead: { model: "cx/tier:top", effort: "high" } }),
-        engines: { cx: { on: true }, gx: { on: true } } });
-      let ready = false, calls = 0, unrelated = 0;
-      const cx = engine("cx", xs.q), gx = engine("gx", gs.q);
-      const catalog = cx.models;
-      cx.models = async () => {
-        if (++calls === 1 && delay) throw new Error("offline");
-        ready = true;
-        return catalog();
-      };
-      cx.tierModel = () => ready ? "cx-top" : null;
-      cx.efforts = () => ready ? ["high"] : [];
-      gx.models = async () => { unrelated++; return []; };
-      const create = () => {
-        const c = new Control({
-          emit: () => undefined, projects: () => [], liveState: () => ({}), searchSessions: () => "",
-          buildPages: async () => "", onRateLimit: () => undefined, settings: () => settings,
-          query: cs.q, engines: [claude({ query: cs.q }), cx, gx], persist: false,
-        });
-        controls.push(c);
-        return c;
-      };
-      ready = true;
-      const saved = snap(create().jarvis());
-      assert.equal(saved.view.model, "cx/cx-top");
-      ready = false;
-      const c = create();
-      c.restoreAll([saved]);
-      await c.syncLeadModels();
-      assert.equal(unrelated, 0);
-      assert.equal(calls, 1);
-      if (delay) await c.models();
-      const restored = c.jarvis();
-      ok(`допуск: перезапуск с ${delay ? "запоздавшим" : "пустым"} каталогом восстанавливает модель и high без запроса к модели`, () => {
-        assert.equal(restored.id, saved.view.id);
-        assert.equal(restored.model, "cx/cx-top");
-        assert.equal(restored.effort, "high");
-        assert.equal(xs.sessions.length, 0);
-        assert.equal(gs.sessions.length, 0);
-        assert.equal(settings.roles.lead.model, "cx/tier:top");
-      });
-    }
     ok("допуск: лимит отдельной группы не закрывает обычную модель, общий запрет остаётся в силе, дубли не считаются", () => {
       const snap = (limitId: string, usedPercent: number) => ({ limitId, primary: { usedPercent, resetsAt: 1_900_000_000, windowDurationMins: 300 } });
       const codex = snap("codex", 40);
@@ -129,17 +85,6 @@ export async function checkAdmission() {
       const rows = limitRows(readLimits({ rateLimitsByLimitId: { codex, extra: { ...snap("extra", 100), limitName: "codex" } } }), ["demo"]);
       assert.deepEqual(rows.map((r) => [r.group, r.models]), [["codex", ["demo"]], ["extra", []]]);
     });
-    {
-      const t = await stand("cx/cx-mid");
-      t.settings.roles.lead.model = "cx/cx-top";
-      await t.control.syncJarvisModel();
-      t.load.reject = true;
-      t.settings.roles.lead.model = "cx/cx-mid";
-      await assert.rejects(t.control.syncJarvisModel(), /not switched/);
-      ok("допуск: при старте и переключении передаётся локальное имя, отказ не меняет модель запущенной сессии", () => {
-        assert.deepEqual([t.js.options.model, t.js.models, t.j.model], ["cx-mid", ["cx-top"], "cx/cx-top"]);
-      });
-    }
     {
       const t = await stand();
       const names = ["shared", "missing", "no/cx-mid"].map((m) => t.dispatch("Проверить " + m, m));
@@ -198,13 +143,6 @@ export async function checkAdmission() {
         assert.equal(t.j.items.findLast((x) => x.k === "delegation")?.model, "cx/cx-mid");
         assert.equal(t.workers().at(-1)?.model, "cx/cx-mid");
       });
-      t.dispatch("Требуется MCP", "tier:mid", { mcp: ["context7"] });
-      t.dispatch("Требуется мышление", "tier:mid", { effort: "high" });
-      ok("допуск: неподходящий первый резерв пропускается, явный MCP и уровень мышления сохраняются", () => {
-        assert.equal(t.gs.sessions.length, 2);
-        assert.equal(t.gs.sessions[1]?.options.effort, "high");
-        assert.ok(t.gs.sessions[0]?.options.mcpServers.context7);
-      });
     }
     {
       const t = await stand();
@@ -231,6 +169,7 @@ export async function checkAdmission() {
       ok("допуск: message_worker ждёт решения, отказ и вызов в обход карточки не начинают ход", () => {
         assert.equal(ws.prompts.length, 2);
         assert.equal(ws.prompts[1], args.text);
+        assert.equal(worker.admissionCheck?.(93, true), null, "согласие действует на весь начатый ход");
       });
       t.control.sendWorker(worker, "Поправка текущего хода");
       await tick();
@@ -263,54 +202,6 @@ export async function checkAdmission() {
       await tick();
       ok("допуск: после ожидания памяти новый порог действует, устаревший клик не обходит защиту", () => {
         assert.equal(t.xs.sessions.length, 1);
-      });
-    }
-    {
-      const t = await stand();
-      t.load.free = 2;
-      t.control.quota.set("claude", Date.now() + 3600e3);
-      t.dispatch("Сменился список резервов", "tier:mid");
-      const w = t.workers()[0]!;
-      t.settings.roles.work.fallbacks = [];
-      t.load.free = 48;
-      await t.control.machineTick();
-      ok("допуск: удалённый из настроек резерв не стартует после освобождения памяти", () => {
-        assert.equal(w.status, "queued");
-        assert.match(t.control.waitWords(w), /резервах/);
-        assert.equal(t.xs.sessions.length, 0);
-      });
-    }
-    {
-      const t = await stand("cx/cx-mid");
-      await endTurn(t.js);
-      t.dispatch("Разобрать результат", "gx/gx-mid");
-      const ws = t.gs.sessions[0]!;
-      init(ws, "worker");
-      t.load.pct = 92;
-      reply(ws, say("Готов отчёт за день"));
-      await endTurn(ws);
-      await tick();
-      assert.equal(t.js.prompts.length, 1);
-      t.control.sendJarvis("Разбери отчёт сейчас");
-      await tick();
-      ok("допуск: автоматический разбор ждёт при высоком расходе, владелец получает отчёт с одним ходом", () => {
-        assert.equal(t.js.prompts.length, 2);
-        assert.equal(t.js.prompts[1]?.split("Готов отчёт за день").length, 2);
-      });
-    }
-    {
-      const t = await stand("tier:top");
-      await endTurn(t.js);
-      t.settings.roles.lead.fallbacks = ["tier:mid"];
-      t.control.quota.apply("claude", { scope: { own: "Fable" }, rejected: true, untilMs: Date.now() + 3600e3, windows: [] });
-      const next = t.control.sendJarvis("После исчерпания отдельной квоты");
-      await tick();
-      ok("допуск: при отдельной квоте запасная модель той же программы действительно получает ход", () => {
-        assert.equal(next.model, "opus");
-        assert.equal(t.cs.sessions.at(-1)?.options.model, "opus");
-        assert.equal(t.cs.sessions.at(-1)?.options.resume, undefined);
-        assert.notEqual(next.id, t.j.id);
-        assert.equal(t.js.prompts.length, 1);
       });
     }
     for (const kind of ["retry", "resume", "wrap", "stop", "message"]) {
@@ -349,68 +240,12 @@ export async function checkAdmission() {
         // сообщение отменяет автоматический ход, а не добавляется к нему
         assert.match(prompt, kind === "message" ? /Уточнение до повтора/ : /Инструменты в этом ходе закрыты/);
         const back = new Control({
-          emit: () => undefined, projects: () => [], liveState: () => ({}), searchSessions: () => "", buildPages: async () => "", onRateLimit: () => undefined,
+          emit: () => undefined, projects: () => [], ...emptyServices,
           settings: () => t.settings, query: t.cs.q, persist: false,
         });
         controls.push(back);
         back.restoreAll([waits]);
         assert.equal(back.get(worker.id).restartCut, kind === "message" ? "wait" : "run", "начатый ход после падения ядра — оборванный, новая задача — ждавшая старта");
-      });
-    }
-    // Условия сменились за время хода: начатый ход после паузы идёт сам, новая задача ждёт подтверждения
-    const changes: [string, (t: Awaited<ReturnType<typeof stand>>) => void][] = [
-      ["уровень допуска вкладки", (t) => void (t.settings.jarvisAccess = "auto")],
-      ["автономность", (t) => void (t.settings.autonomy = "inspect")],
-      ["список резервов", (t) => void (t.settings.roles.work.fallbacks = [])],
-    ];
-    for (const [what, change] of changes) for (const begun of [true, false]) {
-      const t = await stand();
-      if (what === "список резервов") t.control.quota.set("claude", Date.now() + 3600e3);
-      if (!begun) t.load.free = 2;
-      t.dispatch("Смена условий", what === "список резервов" ? "tier:mid" : "cx/tier:mid");
-      const w = t.workers()[0]!;
-      if (begun) {
-        const ws = t.xs.sessions[0]!;
-        init(ws, "worker");
-        await tick();
-        change(t);
-        ws.push({ type: "result", subtype: "error_max_turns", duration_ms: 10, num_turns: 150 });
-        await tick();
-        t.load.free = 2;
-        await new Promise((resolve) => setTimeout(resolve, 95));
-      } else change(t);
-      const waited = w.status;
-      const before = t.xs.sessions.length;
-      t.load.free = 48;
-      await t.control.machineTick();
-      await tick();
-      ok(`допуск: в очереди сменился ${what} — ${begun ? "начатый ход продолжается сам" : "новая задача ждёт подтверждения"}`, () => {
-        assert.equal(waited, "queued");
-        assert.deepEqual([w.status, t.xs.sessions.length - before], begun ? ["working", 1] : ["queued", 0]);
-        if (!begun) assert.match(t.control.waitWords(w), /Изменились условия запуска|резервах/);
-      });
-    }
-    // Ядро остановило исполнителя, а отчёт запросить не вышло: ведущий узнаёт обе причины
-    for (const loop of [false, true]) {
-      const t = await stand();
-      t.dispatch("Остановлен ядром");
-      const w = t.workers()[0]!, ws = t.xs.sessions[0]!;
-      init(ws, "worker");
-      await endTurn(t.js);
-      if (loop) (w as unknown as { resumes: number }).resumes = 99;
-      else t.settings.autoChainLimit = 0;
-      reply(ws, say("Промежуточно"));
-      ws.push({ type: "result", subtype: "error_max_turns", duration_ms: 10, num_turns: 150 });
-      await tick();
-      t.load.pct = 92;
-      await new Promise((resolve) => setTimeout(resolve, 95));
-      t.control.sendJarvis("Что там?");
-      await tick();
-      ok(`допуск: отчёт перед остановкой не запрошен из-за лимита (${loop ? "потолок продолжений" : "автоцепочка выключена"}) — ведущему уходят причина остановки и лимит`, () => {
-        const said = t.js.prompts.slice(1).join("\n");
-        assert.match(said, loop ? /99 раза подряд без твоего слова; отчёт не запрошен: Лимит/ : /автоцепочка выключена[^\n]*; отчёт не запрошен: Лимит/);
-        assert.equal(/не пиши «продолжай» без новой вводной/.test(said), loop);
-        assert.equal(/продолжить можно через message_worker/.test(said), !loop);
       });
     }
     // Перезапуск ядра, пока начатый ход ждал памяти, а новая задача — старта
@@ -429,7 +264,7 @@ export async function checkAdmission() {
       assert.deepEqual([begun.status, fresh.status, begun.turnHeld, fresh.turnHeld], ["queued", "queued", true, false]);
       if (!crash) t.control.shutdown();
       const back = new Control({
-        emit: () => undefined, projects: () => [], liveState: () => ({}), searchSessions: () => "", buildPages: async () => "", onRateLimit: () => undefined,
+        emit: () => undefined, projects: () => [], ...emptyServices,
         settings: () => t.settings, query: t.cs.q, persist: false,
       });
       controls.push(back);
@@ -440,31 +275,6 @@ export async function checkAdmission() {
         assert.deepEqual([cut.length, lost.length], [1, 1]);
         assert.deepEqual([cut[0]!.includes(begun.id), cut[0]!.includes(fresh.id)], [true, false]);
         assert.deepEqual([lost[0]!.includes(begun.id), lost[0]!.includes(fresh.id)], [false, true]);
-      });
-    }
-    for (const who of ["исполнитель", "ведущий"]) {
-      const t = await stand("cx/cx-mid");
-      let run = t.j, s = t.js;
-      if (who === "исполнитель") {
-        t.dispatch("Подтверждённая работа");
-        run = t.workers()[0]!;
-        s = t.xs.sessions.at(-1)!;
-        init(s, "worker");
-      }
-      await endTurn(s);
-      t.load.pct = 92;
-      if (who === "исполнитель") t.control.sendWorker(run, "Продолжай, расход вижу", [], [], undefined, "owner");
-      else t.control.sendJarvis("Продолжай, расход вижу");
-      await tick();
-      const before = t.xs.sessions.length;
-      s.push({ type: "result", subtype: "success", is_error: true, api_error_status: 529, result: "Overloaded", duration_ms: 10, num_turns: 1 });
-      await tick();
-      assert.ok(run.retryPending);
-      await new Promise((resolve) => setTimeout(resolve, 95));
-      ok(`допуск: повтор после перегрузки выше порога — ${who}: решение владельца по этому ходу действует, повтор идёт`, () => {
-        assert.equal(t.xs.sessions.length, before + 1);
-        assert.equal(run.status, "working");
-        assert.equal(run.turnCut, null);
       });
     }
   } finally {

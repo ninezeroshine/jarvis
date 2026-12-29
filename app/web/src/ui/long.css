@@ -1,0 +1,22 @@
+.long-box {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+  margin: 12px 0;
+  padding: 16px;
+  border-radius: 14px;
+  background: var(--bg-2);
+  font-size: 13px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.th-note > summary { width: fit-content; cursor: pointer; list-style: none; text-decoration: underline dotted var(--fg-4); text-underline-offset: 3px; }
+.th-note > summary::-webkit-details-marker { display: none; }
+.th-note > summary + div { padding: 8px 0; white-space: pre-wrap; }
+.long-box summary { cursor: pointer; }
+.long-box p { margin: 0; }
+.long-cells { display: grid; color: var(--fg-2); grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 10px; font-variant-numeric: tabular-nums; }
+.long-cells b { display: block; color: var(--fg-1); font-size: 17px; }
+.long-cells input { display: block; width: 100%; padding: 8px; background: var(--bg-1); color: inherit; border: 1px solid var(--edge-2); border-radius: 8px; }
+.long-buttons, .long-credit { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.long-credit { flex-wrap: nowrap; color: var(--amber); cursor: pointer; }

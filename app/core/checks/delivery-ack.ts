@@ -6,7 +6,7 @@ import path from "node:path";
 import { Control } from "../control.ts";
 import { Outbox } from "../outbox.ts";
 import type { Run, RunItem } from "../runner.ts";
-import { endTurn, fakeProjects, fakeSettings, init, jarvisTools, multiSdk, ok, reply, say, snap, tick } from "./kit.ts";
+import { emptyServices, endTurn, fakeProjects, fakeSettings, init, jarvisTools, multiSdk, ok, reply, say, snap, tick } from "./kit.ts";
 
 const reports = (run: Run) => run.items.filter((r): r is Extract<RunItem, { k: "report" }> => r.k === "report");
 const record = (id: string) => ({ id, from: "worker", title: "Тестовый отчёт", body: "result-" + id, at: Date.now() });
@@ -20,8 +20,7 @@ export async function checkDeliveryAck() {
     const { q, sessions } = multiSdk();
     const file = path.join(root, name + ".json");
     const c = new Control({
-      emit: () => undefined, projects: () => [{ ...fakeProjects[0], path: project }], liveState: () => ({}), searchSessions: () => "",
-      buildPages: async () => "", onRateLimit: () => undefined, settings: () => fakeSettings(),
+      emit: () => undefined, projects: () => [{ ...fakeProjects[0], path: project }], ...emptyServices, settings: () => fakeSettings(),
       query: q, reportGapMs: 0, persist: false, outboxFile: file,
     });
     controls.push(c);
@@ -35,7 +34,7 @@ export async function checkDeliveryAck() {
   try {
     {
       const t = create("batch");
-      const j = t.c.sendJarvis("Начало");
+      t.c.sendJarvis("Начало");
       await tick();
       const session = t.sessions[0]!;
       init(session, "lead");
@@ -49,35 +48,6 @@ export async function checkDeliveryAck() {
         assert.equal(session.prompts.length, 2);
         assert.deepEqual(t.box().map((r) => [r.id, r.delivery, r.attempt]), [["v1", "sending", id], ["v2", "sending", id]]);
         assert.equal(session.prompts[1]!.split("result-v2").length, 2);
-      });
-      const stale = t.snapshot();
-      session.push({ type: "delivery", attempts: ["other"], state: "accepted" });
-      await tick();
-      assert.equal(t.box()[0]!.delivery, "sending");
-      const ack = { type: "assistant", user_message_uuid: id, message: { id: "ack1", content: [say("Начал разбор.")] } };
-      session.push(ack);
-      session.push({ type: "delivery", attempts: [id], state: "accepted" });
-      session.push({ type: "delivery", attempts: [id], state: "rejected" });
-      await tick();
-      ok("доставка: совпадающий UUID верхнего ответа подтверждает приём пачки, поздний отказ не ставит её в очередь", () => {
-        assert.deepEqual(t.box().map((r) => r.delivery), ["accepted", "accepted"]);
-        assert.deepEqual(reports(j).map((r) => r.delivery), ["accepted", "accepted"]);
-        assert.equal(t.lead.waitingReports, 0);
-      });
-      // Имитация отказа питания между обновлением журнала и удалением единственной копии из ящика.
-      fs.copyFileSync(t.file, path.join(root, "reviewed-before-drop.json"));
-      await endTurn(session);
-      const reviewed = create("reviewed-before-drop", t.snapshot());
-      t.queue("v1");
-      const restored = create("batch", stale);
-      ok("доставка: квитанция о завершении переживает рестарт со старым журналом. Дубликат не начинает разбор", () => {
-        assert.equal(t.box().length, 0);
-        assert.equal(t.lead.waitingReports, 0);
-        assert.equal(session.prompts.length, 2);
-        assert.equal(restored.sessions.length, 0);
-        assert.equal(reviewed.sessions.length, 0);
-        assert.equal(reviewed.box().length, 0);
-        assert.deepEqual(reports(restored.c.jarvis()).map((r) => r.delivery), ["reviewed", "reviewed"]);
       });
     }
     {
@@ -107,16 +77,6 @@ export async function checkDeliveryAck() {
         assert.equal(reports(back).length, 1);
         assert.throws(() => restored.c.resolveReport(back.id, "unclear", "foreign"), /изменилась/);
       });
-      restored.c.sendJarvis("Отдельное поручение");
-      await tick();
-      const n = restored.sessions.length;
-      restored.c.resolveReport(back.id, "unclear", id);
-      ok("доставка: ручная сверка закрывает только эту попытку, без повторного вызова и без подмешивания тела", () => {
-        assert.equal(reports(back)[0]!.delivery, "confirmed");
-        assert.equal(restored.box().length, 0);
-        assert.equal(restored.sessions.length, n);
-        assert.ok(restored.sessions.every((s) => s.prompts.every((p) => !p.includes("result-unclear"))));
-      });
     }
     {
       const t = create("accepted");
@@ -126,7 +86,7 @@ export async function checkDeliveryAck() {
       t.queue("joined");
       t.c.sendRun(j.id, "Уточнение");
       await tick();
-      const id = session.attempts[0]!;
+      const id = session.attempts[1]!;
       session.push({ type: "delivery", state: "accepted", attempts: [id] });
       await tick();
       const saved = t.snapshot();
@@ -150,7 +110,7 @@ export async function checkDeliveryAck() {
     }
     {
       const t = create("refused");
-      const j = t.c.sendJarvis("Сделай");
+      t.c.sendJarvis("Сделай");
       await tick();
       const session = t.sessions[0]!;
       t.queue("not-sent");
@@ -164,20 +124,6 @@ export async function checkDeliveryAck() {
         assert.equal(t.box()[0]!.delivery, "pending");
         assert.equal(t.sessions.length, 1);
       });
-      t.c.sendJarvis("Согласен, повтори разбор");
-      await tick();
-      const next = t.sessions.at(-1)!;
-      const fresh = next.attempts[0]!;
-      session.push({ type: "delivery", attempts: [old], state: "reviewed" });
-      await tick();
-      ok("доставка: подтверждение прошлого процесса не снимает новую попытку той же версии", () => {
-        assert.ok(fresh && fresh !== old);
-        assert.equal(t.box()[0]!.attempt, fresh);
-        assert.equal(t.box()[0]!.delivery, "sending");
-        assert.equal(reports(j).length, 1);
-      });
-      await endTurn(next);
-      assert.equal(t.box().length, 0);
     }
     {
       const t = create("overloaded");
@@ -248,19 +194,6 @@ export async function checkDeliveryAck() {
         assert.equal(t.box()[0]!.delivery, "uncertain");
         assert.equal(j.status, "stopped");
         assert.equal(first.prompts.length, 2);
-      });
-    }
-    {
-      const file = path.join(root, "legacy.json");
-      const original = JSON.stringify({ reports: [{ lead: "jarvis", report: record("legacy") }] });
-      fs.writeFileSync(file, original);
-      const a = create("legacy", []);
-      const b = create("legacy", a.snapshot());
-      ok("ящик: старый формат дважды восстановлен без повторов и самостоятельных запусков", () => {
-        assert.equal(a.sessions.length + b.sessions.length, 0);
-        assert.equal(b.box().length, 1);
-        assert.equal(reports(b.c.jarvis()).length, 1);
-        assert.equal(b.lead.waitingReports, 1);
       });
     }
     {

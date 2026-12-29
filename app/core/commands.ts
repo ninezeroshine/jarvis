@@ -7,7 +7,10 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { PORT, insideDir, paths } from "./paths.ts";
+import { PORT, insideDir, paths, placeKey } from "./paths.ts";
+import { CADDY_PORT, GATE_PORT, namesOutside } from "./remote/outside.ts";
+import { commandTemp } from "./run-temp.ts";
+import { gitRoot, repoRoots } from "./owned.ts";
 import { secretGlob } from "./secrets.ts";
 
 export type Shell = "bash" | "powershell";
@@ -165,7 +168,7 @@ const TEMP_REASSIGNED = /(?:^|[\s;&|(])(?:export\s+|set\s+)?(?:TEMP|TMP|TMPDIR)=
  * Нужна своя подпапка или файл с именем (не сама временная папка и не «*»), без «..» и других переменных.
  */
 export function isTempTarget(raw: string, tempVars = true): boolean {
-  const p = tempVars ? raw.replace(TEMP_VAR_HEAD, () => TMP.replace(/\\/g, "/")) : raw;
+  const p = tempVars ? raw.replace(TEMP_VAR_HEAD, () => (commandTemp.getStore() ?? TMP).replace(/\\/g, "/")) : raw;
   // Запятая в PowerShell — список путей (`"$env:TEMP\x",src` удаляет и папку проекта), нестандартный пробел делит слова:
   // одно «временное» слово оказалось бы двумя целями
   if (!p || /[$`%~,]|[^\S ]/.test(p) || /(^|[\\/])\.\.([\\/]|$)/.test(p)) return false;
@@ -176,7 +179,10 @@ export function isTempTarget(raw: string, tempVars = true): boolean {
   return /[^*?[\]]{2,}/.test(rel.split(path.sep)[0]!);
 }
 
-/** Путь Git Bash /c/Users/… → C:\Users\…, /tmp/… → временная папка; остальное как есть. */
+/**
+ * Путь Git Bash /c/Users/… → C:\Users\…, /tmp/… → временная папка; остальное как есть. /tmp — общая Temp, хотя $TEMP у
+ * запуска своя: таблица монтирования одна на все живые процессы Git Bash, TEMP отдельного процесса её не меняет.
+ */
 export function toNativePath(p: string): string {
   if (process.platform === "win32" && /^\/tmp(\/|$)/.test(p)) return path.join(TMP, p.slice(4));
   const m = /^\/([a-zA-Z])(\/.*)?$/.exec(p);
@@ -197,6 +203,7 @@ function sameFile(a: string, b: string): boolean {
 const looksLikePath = (s: string) => /^(\/|~|[a-zA-Z]:[\\/]|\\\\)/.test(s) || /(^|[\\/])\.\.([\\/]|$)/.test(s);
 
 interface Ctx {
+  projectRead?: (abs: string) => boolean;
   root: string;
   cwd: string;
   /** Путь вне проекта, который всё же можно читать (файлы включённых скиллов). Только у читающего поднабора команд. */
@@ -233,6 +240,7 @@ function pathIssue(arg: string, ctx: Ctx, ps = false, git?: GitArg): string | nu
   if (!looksLikePath(v) && !(ps && /^(?:\\|[a-zA-Z]:)/.test(v))) return null;
   if (v.startsWith("~")) return "путь от домашней папки";
   const abs = path.resolve(ctx.cwd, toNativePath(v));
+  if (ctx.projectRead) return ctx.projectRead(abs) ? null : `путь вне проекта или его рабочих копий (${v})`;
   return insideDir(abs, ctx.root) || insideDir(abs, TMP) || ctx.reads?.(abs) ? null : `путь вне проекта (${v})`;
 }
 
@@ -271,8 +279,8 @@ const ENV_OK = new Set(["NODE_ENV", "CI", "FORCE_COLOR", "NO_COLOR", "TZ", "LANG
  */
 const STAND_DIRS: readonly string[] = ["LOCALAPPDATA", "JARVIS_MEMORY"];
 const DELETERS = new Set(["rm", "rimraf", "rmdir", "rd", "del", "erase", "remove-item", "ri"]);
-/** Порты ядра и Vite-прокси панели: к ним агент не обращается ни командой, ни браузером. */
-export const CORE_PORTS: ReadonlySet<string> = new Set([String(PORT), "4781"]);
+/** Порты ядра, Vite-прокси панели и входа снаружи (слушатель и Caddy): к ним агент не обращается ни командой, ни браузером. */
+export const CORE_PORTS: ReadonlySet<string> = new Set([PORT, 4781, GATE_PORT, CADDY_PORT].map(String));
 
 /**
  * Удаление только своих временных файлов: каждая цель названа буквально и лежит во временной папке.
@@ -381,7 +389,7 @@ function expandWord(w: Word, cmd: string, walk: Walk, tempVars: boolean): string
   if (cmd.slice(w.start, w.end).includes("'")) return /[$`%]/.test(w.text) ? null : w.text;
   const home = os.homedir().replace(/\\/g, "/");
   const vars = (s: string) => {
-    let out = tempVars ? s.replace(new RegExp(TEMP_VAR, "gi"), () => TMP.replace(/\\/g, "/")) : s;
+    let out = tempVars ? s.replace(new RegExp(TEMP_VAR, "gi"), () => (commandTemp.getStore() ?? TMP).replace(/\\/g, "/")) : s;
     out = envDirs(out, cmd);
     // в PowerShell `$d.FullName` и `$d[0]` — свойство и элемент, `$env:X` — другая переменная: там имя не раскрывается
     out = out.replace(walk.ps ? /\$\{([A-Za-z_]\w*)\}|\$([A-Za-z_]\w*)(?![\w:.[(])/g : /\$\{([A-Za-z_]\w*)\}|\$([A-Za-z_]\w*)/g, (all, a?: string, b?: string) => {
@@ -402,7 +410,7 @@ function expandWord(w: Word, cmd: string, walk: Walk, tempVars: boolean): string
   return /^~(?=[\\/]|$)/.test(s) ? home + s.slice(1) : s;
 }
 
-const CD = new Set(["cd", "set-location", "sl", "chdir", "pushd", "popd"]);
+const CD = new Set(["cd", "set-location", "sl", "chdir", "pushd", "popd", "push-location", "pop-location"]);
 /** Команды bash, которые меняют переменные, названные в их аргументах: такая переменная дальше неизвестна. */
 const SETS_VARS = new Set(["for", "select", "read", "mapfile", "readarray", "unset", "declare", "typeset", "local", "readonly", "let", "printf", "getopts"]);
 
@@ -545,7 +553,8 @@ function walkStep(seg: Seg, ws: Word[], cmd: string, walk: Walk, tempVars: boole
     if (!walk.ps) forget(walk, changes(ws));
     return;
   }
-  const target = seg.cut ? null : args.length === 1 && !args[0]!.text.startsWith("-") && prog !== "popd" ? expandWord(args[0]!, cmd, walk, tempVars) : args.length === 0 && prog === "cd" ? os.homedir() : null;
+  const unknown = seg.cut || prog === "popd" || prog === "pop-location" || (!walk.ps && prog === "push-location");
+  const target = unknown ? null : args.length === 1 && !args[0]!.text.startsWith("-") ? expandWord(args[0]!, cmd, walk, tempVars) : args.length === 0 && prog === "cd" ? os.homedir() : null;
   const native = target === null ? null : toNativePath(target);
   // относительный cd от неизвестной папки и cd в скобках или конвейере (своя оболочка) — папка дальше неизвестна
   if (seg.fed || native === null || (!path.isAbsolute(native) && !walk.dirs)) {
@@ -916,21 +925,21 @@ function partVerdict(words: Token[], ctx: Ctx, shell: Shell, o: { readOnly?: boo
  * команды безопасна. root — папка проекта воркера (она же стартовый cwd). readOnly — роль только на чтение:
  * из белого списка остаются команды, которые ничего не пишут и не запускают код проекта (readOnlyIssue).
  */
-export function classifyCommand(command: string, root: string, shell: Shell = "bash", o: { readOnly?: boolean; reads?: (abs: string) => boolean } = {}): Verdict {
+export function classifyCommand(command: string, root: string, shell: Shell = "bash", o: { readOnly?: boolean; reads?: (abs: string) => boolean; projectRead?: Ctx["projectRead"] } = {}): Verdict {
   // Сообщение коммита (в том числе через heredoc) — текст, а не команда: в разборе его заменяет одно слово.
   let cmd = withoutMessages(command.trim(), shell);
   if (!cmd) return ask("пустая команда");
   if (cmd.length > 2000) return ask("слишком длинная команда");
   if (/<<|<\(|>\(/.test(cmd)) return ask("heredoc или подстановка процесса");
   // $TEMP, $env:TEMP и %TEMP% раскрываются в путь временной папки, если команда сама их не меняет.
-  if (!TEMP_REASSIGNED.test(cmd)) cmd = cmd.replace(new RegExp(TEMP_VAR, "gi"), () => TMP.replace(/\\/g, "/"));
+  if (!TEMP_REASSIGNED.test(cmd)) cmd = cmd.replace(new RegExp(TEMP_VAR, "gi"), () => (commandTemp.getStore() ?? TMP).replace(/\\/g, "/"));
   if (shell === "powershell") cmd = cmd.replace(/(-Confirm):\$(?:false|true)\b/gi, "$1");
   const cleaned = cmd.replace(harmlessRedirect(shell), " ");
   const piped: boolean[] = [];
   const parts = split(cleaned, shell, piped);
   if (typeof parts === "string") return ask(parts);
   if (!parts.length) return ask("пустая команда");
-  const ctx: Ctx = { root: path.resolve(root), cwd: path.resolve(root), ...(o.readOnly && o.reads ? { reads: o.reads } : {}) };
+  const ctx: Ctx = { root: path.resolve(root), cwd: path.resolve(root), ...(o.readOnly ? { reads: o.reads, projectRead: o.projectRead } : {}) };
   const labels: string[] = [];
   for (const [k, words] of parts.entries()) {
     const v = partVerdict(words, ctx, shell, { readOnly: o.readOnly === true, feeds: piped[k + 1] === true });
@@ -938,6 +947,22 @@ export function classifyCommand(command: string, root: string, shell: Shell = "b
     if (!labels.includes(v.label)) labels.push(v.label);
   }
   return { safe: true, reason: labels.join(", ") };
+}
+
+/** У команд Codex в ролях чтения даже TEMP за границей проекта закрыта.
+ * Чужая рабочая копия должна быть зарегистрирована в обе стороны, включая реальный путь. */
+export function projectCommand(command: string, cwd: string, dir: string): Verdict {
+  const root = placeKey(cwd);
+  const allowed = (abs: string) => {
+    const real = placeKey(abs);
+    if (path.relative(abs, real)) return false;
+    if (insideDir(real, root)) return true;
+    const a = gitRoot(root), b = gitRoot(real);
+    return !!a && !!b && a !== b && repoRoots(a).some(r => !path.relative(r, b)) &&
+      repoRoots(b).some(r => !path.relative(r, a));
+  };
+  if (!path.isAbsolute(dir) || !allowed(dir)) return ask("рабочая папка вне проекта и его рабочих копий либо путь проходит через ссылку");
+  return classifyCommand(command, dir, "powershell", { readOnly: true, projectRead: allowed });
 }
 
 // ---------- Текст, который команда хранит или ищет, а не выполняет ----------
@@ -973,6 +998,8 @@ interface Doc {
 interface Seg {
   words: Word[];
   docs: Doc[];
+  /** Вывод внутри скобок, подстановки или с перенаправлением не подтверждает чтение агентом. */
+  captured?: boolean;
   /** Вывод команды уходит дальше: в конвейер, в подстановку или в скобки. Что она печатает, может быть выполнено. */
   fed: boolean;
   /** Среди аргументов стоит подстановка или скобка отдельным словом: слова после неё разбор относит к другой команде. */
@@ -1048,6 +1075,7 @@ function lex(cmd: string, shell: Shell, comments: Span[] = []): Seg[] | null {
     endWord(i);
     if (piped) seg.fed = true;
     if (seg.words.length) {
+      if (depth || tick) seg.captured = true;
       seg.op = op;
       segs.push(seg);
       if (next) op = next;
@@ -1111,6 +1139,9 @@ function lex(cmd: string, shell: Shell, comments: Span[] = []): Seg[] | null {
         }
         if ((d === "$" && cmd[j + 1] === "(") || (bash && d === "`")) return null;
         if ((bash ? d === "\\" : d === "`") && j + 1 < cmd.length) {
+          // В двойных кавычках Bash сохраняет обратную косую перед обычной буквой, в том числе в путях Windows.
+          if (bash && cmd[j + 1] === "\n") { j++; continue; }
+          if (bash && !/[$\x60"\\]/.test(cmd[j + 1]!)) { cw.text += d; continue; }
           cw.text += cmd[++j];
           continue;
         }
@@ -1167,12 +1198,14 @@ function lex(cmd: string, shell: Shell, comments: Span[] = []): Seg[] | null {
     }
     // «&>» — перенаправление обоих потоков, а не конец команды
     if (bash && c === "&" && next === ">") {
+      seg.captured = true;
       endWord(i);
       while (cmd[i + 1] === ">") i++;
       redirNext = true;
       continue;
     }
     if (c === "<" || c === ">") {
+      if (c === ">") seg.captured = true;
       // блочный комментарий PowerShell «<# … #>» может кончиться посреди строки
       if (!bash && c === "<" && next === "#") return null;
       // номер потока перед «>» — не слово команды
@@ -1457,6 +1490,8 @@ function noteDocSpans(seg: Seg, args: Word[], cmd: string, tempVars: boolean): S
  */
 /** Код запускает процесс: тогда удаление и сервер в нём — действие, а не текст. */
 const SPAWNS = /child_process|\bexec(?:Sync|File|FileSync)?\s*\(|\bspawn(?:Sync)?\s*\(|\bfork\s*\(|\bexeca\b|\bsubprocess\b|\bos\s*\.\s*(?:system|popen|exec\w*|spawn\w*)\b|\bPopen\b|\bshell_exec\b|\bDeno\s*\.\s*(?:run|Command)\b|\bBun\s*\.\s*(?:spawn|\$)|\bzx\b|\$`/;
+// Интерпретатор может снять обратные косые внутри строк уже после разбора оболочкой.
+const spawnsProcess = (code: string) => SPAWNS.test(code) || SPAWNS.test(code.replaceAll("\\", ""));
 const INTERPRETERS = new Set(["node", "nodejs", "deno", "bun", "python", "python3", "py"]);
 
 /**
@@ -1473,7 +1508,7 @@ function codeSpans(seg: Seg, prog: string, args: Word[], cmd: string): Span[] {
     const code = python ? a === "-c" : a === "-e" || a === "--eval" || a === "-p" || a === "--print" || (prog === "deno" && a === "eval");
     if (code && args[i + 1]) {
       const w = args[i + 1]!;
-      if (!w.dyn && !SPAWNS.test(w.text)) out.push([w.start, w.end]);
+      if (!w.dyn && !spawnsProcess(w.text)) out.push([w.start, w.end]);
       break;
     }
   }
@@ -1481,7 +1516,7 @@ function codeSpans(seg: Seg, prog: string, args: Word[], cmd: string): Span[] {
   if (!out.length && seg.docs.length === 1 && args.every((x) => x.text === "-")) {
     const d = seg.docs[0]!;
     const body = cmd.slice(d.start, d.end);
-    if ((d.quoted || !/[$`]/.test(body)) && !SPAWNS.test(body)) out.push([d.start, d.end]);
+    if ((d.quoted || !/[$`]/.test(body)) && !spawnsProcess(body)) out.push([d.start, d.end]);
   }
   return out;
 }
@@ -1615,7 +1650,7 @@ const SSH_FLAGS = /^-[46AaCfGgKkMNnqsTtVvXxYy]+$/;
 
 /**
  * Удалённая команда ssh к чужому узлу: слова после узла и тело heredoc, которое уходит на сервер. Её выполняет сервер,
- * поэтому правило удаления её не ищет (`ssh fi 'rm -rf /root/x'` — действие на сервере, а не удаление на этой машине);
+ * поэтому правило удаления её не ищет (`ssh srv 'rm -rf /root/x'` — действие на сервере, а не удаление на этой машине);
  * остальные правила и правила ядра видят её как раньше. Узел этой машины (localhost, 127.*, своё имя), незнакомый ключ
  * ssh и узел-переменная — не вырезается: удаление остаётся локальным.
  * ponytail: псевдоним из ~/.ssh/config, ведущий на эту же машину, отсюда не виден — как и у sshReadOnly.
@@ -1673,6 +1708,119 @@ function gitPaths(args: Word[], cmd: string, walk: Walk, tempVars: boolean): (wo
     const all = words.map((w) => (spec && (!known || /^:|[*?[]/.test(w.text)) ? null : from(dirs, w)));
     return all.every((x) => x !== null) ? all.flat() : null;
   };
+}
+
+/** Явные входные файлы с видимым выводом. partial получает пути, показанные только фрагментами. */
+export function readTargetsOf(command: string, shell: Shell, cwd = process.cwd(), partial = new Set<string>()): string[] {
+  const segs = lex(command, shell);
+  if (!segs) return [];
+  const targets = new Set<string>();
+  const temp = !TEMP_REASSIGNED.test(command);
+  const stack: (string[] | null)[] = [];
+  const { walk, step } = walker(segs, command, shell, temp, (p) => {
+    try { return fs.statSync(p).isDirectory(); } catch { return false; }
+  });
+  walk.dirs = [cwd];
+  const resolveName = (s: string, raw: string, literal: boolean) => {
+    const single = /^'(?:[^']|'')*'$/.test(raw);
+    if (!literal && (walk.ps || !single) && /[*?\[\]]/.test(s)) return null;
+    if (single) return s;
+    if (walk.ps && temp) s = s.replace(/^\$env:TEMP(?=[\\/])/i, () => commandTemp.getStore() ?? TMP);
+    if (!/\bHOME\s*=/.test(command)) s = s.replace(/^\$HOME(?=[\\/])/, () => os.homedir());
+    if (walk.ps || raw.startsWith("~")) s = s.replace(/^~(?=[\\/])/, () => os.homedir());
+    return /[$%{}\x60]/.test(s) || s.startsWith("@") ? null : s;
+  };
+  // Конвейер должен показывать строки до самого конца. Любой фильтр оставляет только частичное чтение.
+  const visible = (k: number) => {
+    for (let i = k; ; i++) {
+      const seg = segs[i]!;
+      if (seg.captured || seg.op === "||" || seg.cut) return false;
+      if (i > k) {
+        const { prog, args } = progOf(seg);
+        if (walk.ps && (prog === "select-object" || prog === "select")) {
+          if (!args.every(w => /^-(?:first|last|skip|skiplast|index|unique)$|^\d+(?:,\d+)*$/i.test(w.text))) return false;
+        } else if ((prog !== "head" && prog !== "tail") ||
+          !/^(?:-[nc] ?[+-]?\d+|-\d+|--(?:lines|bytes)(?:=| )[+-]?\d+)?$/.test(args.map(w => w.text).join(" "))) return false;
+      }
+      const next = segs[i + 1];
+      if (next?.op === "|") continue;
+      // Успех последней команды после «;» не доказывает, что правая часть && выполнялась.
+      if (next && segs[k]!.op === "&&" && (!k || !CD.has(progOf(segs[k - 1]!).prog))) return false;
+      return !seg.fed && next?.op !== "||" && next?.op !== "bg";
+    }
+  };
+  for (const [k, seg] of segs.entries()) {
+    const { prog, args } = progOf(seg);
+    if (CD.has(prog)) {
+      if (prog === "popd" || prog === "pop-location") {
+        walk.dirs = stack.pop() ?? null;
+        if (args.length || seg.fed || seg.op === "||") walk.dirs = null;
+        walk.alt = undefined;
+        continue;
+      }
+      if (prog === "pushd" || prog === "push-location") stack.push(walk.dirs);
+      if (!args.length || seg.op === "||" || args.some(w => w.dyn || w.doc || !resolveName(w.text, command.slice(w.start, w.end), false))) {
+        walk.dirs = null;
+        walk.alt = undefined;
+        continue;
+      }
+      if (walk.ps && args.length === 2 && /^-(?:literalpath|path)$/i.test(args[0]!.text))
+        seg.words = seg.words.filter(w => w !== args[0]);
+    }
+    step(k);
+    const content = walk.ps && /^(get-content|gc|cat|type)$/.test(prog);
+    const count = prog === "head" || prog === "tail";
+    if (!content && !count && prog !== "cat" && prog !== "sed") continue;
+    if (!visible(k)) continue;
+    // У sed без -e первое слово — программа, у head/tail за -n идёт число. Незнакомый ключ
+    // может забирать следующее слово, поэтому не угадываем его назначение.
+    const files: Word[] = [];
+    let options = true, quiet = false, script = false, known = true, literal = false;
+    let part = count || prog === "sed" || seg.fed;
+    for (let i = 0; i < args.length; i++) {
+      const w = args[i]!;
+      const s = w.text;
+      if (options && s.startsWith("-") && s !== "-") {
+        if (s === "--") { options = false; continue; }
+        if (content) {
+          if (/^-(?:literalpath|pspath|lp)$/i.test(s)) { literal = true; continue; }
+          if (/^-(?:path|raw|force|wait|asbytestream|encoding:[\w-]+)$/i.test(s)) continue;
+          if (/^-(?:totalcount|first|head|tail|last)$/i.test(s)) { part = true; i++; continue; }
+          if (/^-(?:encoding|readcount|delimiter|erroraction|ea|warningaction)$/i.test(s)) { i++; continue; }
+        } else if (count) {
+          if (/^(?:-[nc]|--lines|--bytes)$/.test(s)) { i++; continue; }
+          if (/^(?:-[nc]?[+-]?\d+\w*|-[qvfF]+|--(?:lines|bytes)=.+|--quiet|--verbose)$/.test(s)) continue;
+        } else if (prog === "sed") {
+          if (/^(?:-n|--quiet|--silent)$/.test(s)) { quiet = true; continue; }
+          if (/^(?:-e|--expression)$/.test(s)) { script = true; i++; continue; }
+          if (/^(?:-E|-r)$/.test(s)) continue;
+        } else if (/^-[AbBenstTuv]+$/.test(s)) continue;
+        known = false;
+        break;
+      }
+      if (prog === "sed" && !script) { script = true; continue; }
+      if (s && s !== "-" && !w.doc && !w.dyn) files.push(w);
+    }
+    if (!known || (prog === "sed" && !quiet)) continue;
+    for (const w of files) {
+      // PowerShell принимает массив -Path a,b. В кавычках запятая принадлежит имени.
+      const raw = command.slice(w.start, w.end);
+      if (raw.startsWith("$'")) continue;
+      const names = content && raw.includes(",")
+        ? Array.from(raw.matchAll(/(?:^|,)("([^"]*)"|'([^']*)'|[^,'"]+)(?=,|$)/g), m => resolveName(m[2] ?? m[3] ?? m[1]!, m[1]!, literal))
+        : [resolveName(w.text, raw, literal)];
+      for (const name of names) {
+        if (!name) continue;
+        const file = walk.ps ? name : toNativePath(name);
+        if (!path.isAbsolute(file) && walk.dirs?.length !== 1) continue;
+        const abs = path.resolve(walk.dirs?.[0] ?? cwd, file);
+        if (!part) partial.delete(abs);
+        else if (!targets.has(abs)) partial.add(abs);
+        targets.add(abs);
+      }
+    }
+  }
+  return [...targets];
 }
 
 /**
@@ -1881,6 +2029,8 @@ export const DPAPI_RULE = "расшифровка через DPAPI";
 export const TOKEN_RULE = "токен подписки Claude";
 /** ~/.jarvis/mcp.json: в env и заголовках серверов лежат ключи. */
 export const MCP_KEYS_RULE = "ключи серверов MCP Jarvis";
+/** Команды Tailscale, которые меняют связь: одна из них открыла бы в интернет панель, где дома входа нет. */
+export const TAILSCALE_RULE = "связь Tailscale";
 
 /** Команда с папками владельца из окружения, раскрытыми в путь (%LOCALAPPDATA%, $env:LOCALAPPDATA, $HOME…). */
 export function expandEnvDirs(command: string): string {
@@ -1943,6 +2093,14 @@ const DEPLOY_RULES = [
   new RegExp(`${RUNS}[\\w./\\\\:-]*deploy[\\w.-]*\\.(?:sh|ps1|cmd|bat|mjs|cjs|js|ts|py)\\b`, "i"),
 ];
 
+/**
+ * Tailscale с командой, которая меняет связь: словами оболочки или списком аргументов — `@('funnel','4780')`,
+ * `['tailscale', 'funnel']`, `execFile("tailscale", ["up"])`, в том числе по аргументу на строке. Состояние (`funnel status`) смотреть можно.
+ */
+const TAILSCALE = String.raw`(?<![\w-])tailscale(?:\.exe)?["']?(?=[\s,]|$)`;
+const TAILSCALE_VERB = String.raw`[\s,(\[]["']?(?:(?:funnel|serve)(?!["']?[\s,]+["']?status\b)|up|down|set|cert|login|logout|switch|web|drive)(?![\w.-])`;
+const ARGS = String.raw`(?:[^;|&\n]|(?<=[,(\[]\s*)\n)*`;
+
 const OWNER_ONLY: [{ test(text: string): boolean }, string][] = [
   [new RegExp(`${GIT}(?:(?:subtree|lfs)\\s+)?push\\b`, "i"), PUSH_RULE],
   [withKey(`${GIT}reset\\b`, /--hard/i, "i"), HISTORY_RULE],
@@ -1975,21 +2133,39 @@ const OWNER_ONLY: [{ test(text: string): boolean }, string][] = [
   [new RegExp(String.raw`\bprisma\s+db\s+push\b${REST}\s--(?:accept-data-loss|force-reset)\b`, "i"), DB_RULE],
   // TRUNCATE без слова TABLE — рядом с клиентом базы; у программы truncate (размер файла) первым стоит ключ
   [/^(?=[\s\S]*\b(?:psql|mysql|mariadb|sqlcmd|cockroach|clickhouse-client)\b)[\s\S]*\btruncate\s+(?!-)[\w"`[]/i, DB_RULE],
+  // Ключи до глагола любые: `tailscale --socket x funnel 80`. `funnel status` и `serve status` только читают
+  [new RegExp(String.raw`${TAILSCALE}${ARGS}${TAILSCALE_VERB}`, "i"), TAILSCALE_RULE],
+  // У Start-Process программа бывает и после своих аргументов
+  [new RegExp(String.raw`\b(?:start-process|saps)\b(?=${ARGS}${TAILSCALE})${ARGS}${TAILSCALE_VERB}`, "i"), TAILSCALE_RULE],
 ];
 
 const LOCAL_HOST = String.raw`(?:localhost|127(?:\.\d{1,3}){1,3}|\[?::1\]?|0\.0\.0\.0)`;
-const CORE_PORT = String.raw`\b(?:${PORT}|4781)\b`;
+const CORE_PORT = String.raw`\b(?:${[...CORE_PORTS].join("|")})\b`;
 
 /**
  * Папка данных Jarvis в тексте: обычное место (AppData/Local/Jarvis, в том числе через переменную) и настоящее полным
- * путём — LOCALAPPDATA бывает и на другом диске. Косые любые и двойные, диск — «D:» или «/d» (Git Bash).
+ * путём — LOCALAPPDATA бывает и на другом диске. Косые любые и двойные, диск — «D:», «/d» (Git Bash) или «\\ИМЯ\D$» (сеть).
  */
 export const DATA_PATH = ((): RegExp => {
   const [disk, ...rest] = paths.data.split(/[\\/]+/);
   const letter = disk!.match(/^([a-z]):$/i)?.[1];
-  const real = [letter ? `(?:\\b${letter}:|/${letter})` : "", ...rest.map((d) => d.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))].join("[\\\\/]+");
+  const real = [letter ? `(?:\\b${letter}:|[\\\\/]${letter}\\$?)` : "",...rest.map((d) => d.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))].join("[\\\\/]+");
   return new RegExp(`(?:LOCALAPPDATA[%}]?|AppData[\\\\/]+Local)[\\\\/]+Jarvis\\b|${real}(?![\\w-])`, "i");
 })();
+// Имя папки данных шаблоном: `cat "$LOCALAPPDATA"/J*/r*/v*` раскроется во вход издалека или в хранилище
+const LOCAL_GLOB = /(?:LOCALAPPDATA[%}]?|AppData[\\/]+Local)[\\/]+([^\s;|&<>()]*[*?[][^\s;|&<>()]*)/gi;
+const globsVault = (text: string) =>
+  [...text.matchAll(LOCAL_GLOB)].some(([, tail]) => {
+    const [top, sub, ...rest] = tail!.split(/[\\/]+/).filter(Boolean);
+    const hits = (pat: string | undefined, name: string) => {
+      try {
+        return pat !== undefined && globName(pat).test(name);
+      } catch {
+        return true; // шаблон не разобран — судим строже
+      }
+    };
+    return hits(top, "Jarvis") && (rest.length ? hits(sub, "remote") : hits(sub, "vault.json"));
+  });
 
 /**
  * Правила ядра Jarvis: оттуда исполнитель мог бы мимо карточек выдать себе ключ, сделать экспорт со своим
@@ -2025,8 +2201,14 @@ const DATA_PARTS = /(?:LOCALAPPDATA|LocalApplicationData)(?![%}]?\s*=)[\s\S]*?(?
  */
 const FULL_PATH = /(?<![\w%$}.\\/])(?:[A-Za-z]:[\\/]|\/[A-Za-z]\/|~[\\/])[^\s"'`;|&<>(),=]*/g;
 const dataParts = (text: string) => DATA_PARTS.test(text.replace(FULL_PATH, (p) => (/AppData|\.\.|[$%]|~\d/i.test(p) ? p : " ")));
-/** Признаки API ядра без адреса: заголовок, маршруты ключей и решений. */
-const CORE_API = /\bx-jarvis\b|\/api\/keys\b|\/api\/runs\/[^\s/'"]+\/decide\b/i;
+/**
+ * Папка входа издалека внутри папки данных: ключи связи и сертификата, секрет кодов, журнал входов. Целым путём или по
+ * частям (`cd "$LOCALAPPDATA/Jarvis" && cat remote/…`): наравне с хранилищем ключей, прочесть её — уже правило хранилища.
+ */
+const REMOTE_PART = /(?<!\bgit\s+)(?<=^|[\\/\s"'`=(,{])remote(?=$|[\\/\s"'`;|&),}*])/i;
+const remoteDir = (text: string) => REMOTE_PART.test(text) && (DATA_PATH.test(text) || dataParts(text));
+/** Признаки API ядра без адреса: заголовок, маршруты ключей, решений и доступа издалека. */
+const CORE_API = /\bx-jarvis\b|\/api\/(?:keys|remote)\b|\/api\/runs\/[^\s/'"]+\/decide\b/i;
 /** DPAPI: им завёрнут мастер-ключ хранилища. */
 const DPAPI = /\b(?:ProtectedData|CryptUnprotectData|CryptProtectData|DataProtectionScope)\b/i;
 const LOCAL_URL = new RegExp(`${LOCAL_HOST}:(\\d{2,5})\\b`, "gi");
@@ -2041,17 +2223,74 @@ function ownPortOnly(text: string): boolean {
   return ports.length > 0 && ports.every((p) => !CORE_PORTS.has(p));
 }
 
+/** Денежные режимы недоступны агенту даже на Турбо. Внешний файл --settings может включать fastMode,
+ * а проверить содержимое на момент запуска нельзя. Настройки прямо в аргументе проверяем по тексту. */
+export function paidMode(command: string, shell: Shell, depth = 0): string | null {
+  const text = command.replace(LINE_JOIN[shell], "$1");
+  const segments = lex(text, shell);
+  const claude = "Платный режим Claude закрыт для агентов.";
+  const codex = "Быстрые тарифы Codex включает только владелец в панели.";
+  const agy = "Расход кредитов Google закрыт для агентов.";
+  if (!segments) return /\b(?:claude|codex|agy)\b/i.test(text) && /ultrareview|code-review\s+ultra|fast[_-]?mode|service[_-]?tier|--profile|--settings|--(?:ultra)?fast|credits/i.test(text)
+    ? "Не удалось проверить тариф в команде. Запусти программу отдельной командой." : null;
+  for (const seg of segments) {
+    const words = shellWords(seg).ws.map((w) => w.text.toLowerCase());
+    const first = words.findIndex((w) => !/^\w+=/.test(w));
+    const assignments = words.slice(0, first < 0 ? words.length : first);
+    if (/^(?:export|set|env|set-item|setx)$/.test(words[0] ?? "")) assignments.push(...words.slice(1));
+    if (words[0]?.startsWith("$env:")) assignments.push(words[0]);
+    for (const key of assignments) {
+      if (/^(?:\$?env:)?claude_(?:code_)?(?:enable_|use_)?fast_mode(?:=|$)/.test(key)) return claude;
+      if (/^(?:\$?env:)?codex_(?:service_tier|fast_mode|ultrafast_mode)(?:=|$)/.test(key)) return codex;
+      if (/^(?:\$?env:)?agy_use_(?:ai|g1)_credits(?:=|$)/.test(key)) return agy;
+    }
+    const call = deleterOf(seg);
+    let prog = call.prog.replace(/\.(?:cmd|ps1)$/, "");
+    const args = call.args.map((w) => w.text.toLowerCase());
+    if (/^(?:env|npx|bunx|start-process|start)$/.test(prog)) {
+      while (/^(?:\w+=|-y$|--yes$|-filepath$)/.test(args[0] ?? "")) args.shift();
+      prog = (args.shift() ?? "").replace(/^.*[\\/]/, "").replace(/\.(?:exe|cmd|ps1)$/, "");
+      if (prog === "claude-code") prog = "claude";
+    }
+    if (/^(?:pwsh|powershell|bash|sh|cmd)$/.test(prog)) {
+      const i = args.findIndex((w) => /^(?:-command|-[a-z]*c|\/c)$/.test(w));
+      if (i !== -1) {
+        const nested = depth < 4 ? paidMode(args.slice(i + 1).join(" "), /sh$/.test(prog) && prog !== "pwsh" ? "bash" : "powershell", depth + 1) : "Слишком много вложенных оболочек для проверки тарифа.";
+        if (nested) return nested;
+      }
+    }
+    if (prog === "claude") {
+      if (assignments.some((key) => /^fast_mode=/.test(key)) ||
+          args.some((arg) => /^(?:ultrareview|--fast(?:-mode)?|\/fast)\b/.test(arg)) ||
+          /\/code-review\s+ultra\b/.test(args.join(" "))) return claude;
+      for (const [i, arg] of args.entries()) {
+        if (!/^--settings(?:=|$)/.test(arg)) continue;
+        const settings = arg === "--settings" ? args[i + 1] ?? "" : arg.slice(11);
+        if (!settings.trimStart().startsWith("{") || /fast[_-]?mode/.test(settings)) return claude;
+      }
+    }
+    if (prog === "codex" && args.some((arg) => /^-p|^(?:--profile|--service-tier|--priority|--(?:ultra-?)?fast(?:-mode)?|\/(?:ultra)?fast)\b|(?:^-c|^|[.=\s])(?:service_tier|(?:ultra_?)?fast_mode)\b/.test(arg))) return codex;
+    if ((prog === "agy" || prog === "antigravity") && args.some((arg) => /credits\b|^\/?boost\b/.test(arg))) return agy;
+  }
+  return null;
+}
+
 /**
  * Причина по правилам ядра Jarvis или null. dpapi: false — для адреса страницы: там имя функции DPAPI —
  * это документация, а не расшифровка. api — текст, в котором искать признаки API ядра (по умолчанию весь): браузер
  * убирает из него адреса чужих узлов, у которых свои маршруты /api/keys.
  */
 export function coreOnly(text: string, opts: { dpapi?: boolean; api?: string } = {}): string | null {
+  // Кавычки оболочка снимает сама: «"$LOCALAPPDATA"/Jarvis» — тот же путь, что и без них
+  const bare = text.replace(/["']/g, "");
+  const hit = (test: (t: string) => boolean) => test(text) || (bare !== text && test(bare));
+  if (hit(namesOutside)) return CORE_RULE;
+  if (hit(remoteDir) || globsVault(bare)) return VAULT_RULE;
   // У адреса страницы имя файла токена — документация, как и имя функции DPAPI
-  for (const [re, why] of CORE_RULES) if (re.test(text) && !(why === TOKEN_RULE && opts.dpapi === false)) return why;
-  if (dataParts(text)) return DATA_RULE;
+  for (const [re, why] of CORE_RULES) if (hit((t) => re.test(t)) && !(why === TOKEN_RULE && opts.dpapi === false)) return why;
+  if (hit(dataParts)) return DATA_RULE;
   const api = opts.api ?? text;
-  if (CORE_API.test(api) && !ownPortOnly(api)) return CORE_RULE;
+  if ((CORE_API.test(api) || CORE_API.test(api.replace(/["']/g, ""))) && !ownPortOnly(api)) return CORE_RULE;
   if (opts.dpapi !== false && DPAPI.test(text)) return DPAPI_RULE;
   return null;
 }
@@ -2142,7 +2381,7 @@ export function runGrantTools(command: string, root: string, shell: Shell = "bas
   if (reasons.length !== 1 || reasons[0] !== DEPLOY_RULE) return null;
   let cmd = command.trim();
   if (cmd.length > 2000 || /<<|<\(|>\(/.test(cmd)) return null;
-  if (!TEMP_REASSIGNED.test(cmd)) cmd = cmd.replace(new RegExp(TEMP_VAR, "gi"), () => TMP.replace(/\\/g, "/"));
+  if (!TEMP_REASSIGNED.test(cmd)) cmd = cmd.replace(new RegExp(TEMP_VAR, "gi"), () => (commandTemp.getStore() ?? TMP).replace(/\\/g, "/"));
   cmd = cmd.replace(harmlessRedirect(shell), " ").replace(FILE_REDIRECT, (all: string, lead: string, a?: string, b?: string, c?: string) => (isTempTarget(a ?? b ?? c ?? "", false) ? lead : all));
   const piped: boolean[] = [];
   const parts = split(cmd, shell, piped);
@@ -2391,7 +2630,7 @@ export function sshReadOnly(command: string, root: string, shell: Shell = "bash"
   const reasons = ownerReasons(command, shell, del);
   if (reasons.length !== 1 || reasons[0] !== SSH_RULE) return null;
   const cmd = command.trim();
-  // Обход серверов циклом по буквальному списку: `for h in fi nl msk1; do ssh $h 'df -h'; done` — то же, что команда
+  // Обход серверов циклом по буквальному списку: `for h in web db cache; do ssh $h 'df -h'; done` — то же, что команда
   // на каждый узел; тело проверяется для каждого с подставленным именем
   const loop = /^for\s+([A-Za-z_]\w*)\s+in\s+([\w.@-]+(?:[ \t]+[\w.@-]+)*)\s*;\s*do\s+([\s\S]+?)\s*;?\s*done$/.exec(cmd);
   if (loop) {

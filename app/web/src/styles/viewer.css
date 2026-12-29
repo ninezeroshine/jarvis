@@ -1,0 +1,1117 @@
+/* Просмотрщик файлов (ui/viewer), ссылки на файлы и миниатюры под ответом, подсветка кода. */
+
+/* ---------- окно: на весь экран у любого файла; на виду сам файл и одна строка над ним ---------- */
+.lightbox-file {
+  width: 100vw;
+  height: 100dvh;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  overflow: hidden;
+}
+/* Прячет ленту само окно, а не затемнение: снимок, который смахивают вниз, открывает её под собой */
+.lightbox-file[open] {
+  animation: fvLate var(--d-2) var(--ease) both;
+}
+.lightbox-file::backdrop {
+  background: none;
+}
+.fv {
+  /* Высота шапки: по ней же встаёт меню «⋯» */
+  --fv-head: 56px;
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  padding: var(--sat, 0px) var(--sar, 0px) var(--sab, 0px) var(--sal, 0px);
+  /* --gone — насколько снимок смахнули вниз (viewer/gestures.ts) */
+  background: rgb(9 9 10 / calc(1 - var(--gone, 0)));
+  overflow: hidden;
+}
+.fv-head {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 2px;
+  height: var(--fv-head);
+  padding: 0 10px 0 20px;
+  border-bottom: 1px solid var(--edge);
+}
+/* Под снимком и над ним — один фон: линия делила бы экран */
+.fv.is-shot .fv-head {
+  border-bottom-color: transparent;
+}
+.fv.is-shot :is(.fv-head, .fv-under) {
+  opacity: calc(1 - 4 * var(--gone, 0));
+}
+.fv-title {
+  display: grid;
+  flex: 1;
+  min-width: 0;
+  margin-right: 8px;
+  font-size: var(--t-12);
+  line-height: 1.4;
+}
+.fv-title b {
+  font-size: var(--t-14);
+  font-weight: 550;
+}
+.fv-tool.btn {
+  flex: none;
+  width: 40px;
+  height: 40px;
+  color: var(--fg-2);
+}
+.fv-tool.btn:hover:not(:disabled) {
+  color: var(--fg-1);
+}
+.fv-tool.btn svg {
+  width: 18px;
+  height: 18px;
+}
+.fv-flip {
+  display: flex;
+}
+.fv-narrow.fv-narrow {
+  display: none;
+}
+
+/* «⋯»: сведения о файле и действия */
+.fv-more {
+  position: fixed;
+  inset: calc(var(--fv-head) + var(--sat, 0px)) calc(10px + var(--sar, 0px)) auto auto;
+  width: min(320px, calc(100vw - 20px));
+  max-height: calc(100dvh - var(--fv-head) - 24px);
+  margin: 0;
+  padding: 6px;
+  overflow-y: auto;
+  border: 0;
+  border-radius: var(--r-inner);
+  background: var(--bg-2);
+  box-shadow:
+    var(--edge-top),
+    0 0 0 1px var(--edge-2),
+    0 18px 44px -12px rgba(0, 0, 0, 0.9);
+  color: var(--fg-1);
+  font-size: var(--t-13);
+}
+.fv-more:popover-open {
+  animation: attIn var(--d-1) var(--ease) both;
+}
+.fv-more > :is(button, a) {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  min-height: 38px;
+  padding: 0 10px;
+  border-radius: 9px;
+  text-align: left;
+  transition: background-color var(--hover-out) var(--ease);
+}
+.fv-more > :is(button, a):hover {
+  background: var(--bg-3);
+  transition-duration: var(--hover-in);
+}
+.fv-more > :is(button, a) svg {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  color: var(--fg-3);
+}
+.fv-more .fv-more-on {
+  margin-left: auto;
+  color: var(--fg-1);
+}
+.fv-about {
+  display: grid;
+  gap: 3px;
+  margin-bottom: 6px;
+  padding: 8px 10px 12px;
+  border-bottom: 1px solid var(--edge);
+  font-size: var(--t-12);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.fv-about b {
+  font-size: var(--t-13);
+  font-weight: 550;
+}
+.fv-about .mono {
+  font-size: 11px;
+}
+
+/* Содержимое едет за пальцем, новый файл входит с той стороны, куда листали */
+.fv-main {
+  position: relative;
+  display: flex;
+  flex: 1;
+  min-height: 0;
+}
+.fv-body {
+  position: relative;
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  outline: 0;
+}
+.fv-one {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+/* Галерея: открытый снимок и соседи по бокам */
+.fv.is-shot .fv-one {
+  position: absolute;
+  inset: 0;
+}
+.fv-note {
+  position: absolute;
+  z-index: 2;
+  top: 10px;
+  left: 50%;
+  max-width: min(420px, calc(100% - 24px));
+  padding: 8px 14px;
+  border-radius: var(--r-inner);
+  background: var(--bg-3);
+  box-shadow: 0 0 0 1px var(--edge-2);
+  font-size: var(--t-12);
+  translate: -50% 0;
+}
+.fv-note:empty {
+  display: none;
+}
+/* Листание мышью: край снимка, а не только значок */
+.fv-side {
+  position: absolute;
+  z-index: 1;
+  top: 50%;
+  display: none;
+  width: 48px;
+  height: 48px;
+  place-items: center;
+  border-radius: 50%;
+  background: var(--bg-2);
+  color: var(--fg-1);
+  opacity: 0;
+  translate: 0 -50%;
+  transition:
+    opacity var(--hover-out) var(--ease),
+    background-color var(--hover-out) var(--ease);
+}
+.fv-side.is-prev {
+  left: 16px;
+}
+.fv-side.is-next {
+  right: 16px;
+}
+.fv-side:hover {
+  background: var(--bg-3);
+}
+.fv-side:disabled {
+  visibility: hidden;
+}
+@media (hover: hover) {
+  .fv-side {
+    display: grid;
+  }
+  .fv-main:hover .fv-side,
+  .fv-side:focus-visible {
+    opacity: 1;
+    transition-duration: var(--hover-in);
+  }
+}
+
+/* ---------- под снимком: подпись и лента миниатюр ---------- */
+.fv-under {
+  flex: none;
+}
+/* Две строки стоят и у снимка без подписи: иначе соседние снимки были бы разной высоты */
+.fv-cap {
+  display: grid;
+  align-items: center;
+  height: 40px;
+  margin: 0 auto;
+  padding: 0 20px;
+  max-width: 720px;
+  font-size: var(--t-13);
+  line-height: 18px;
+  text-align: center;
+  color: var(--fg-2);
+}
+.fv-cap span {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow-wrap: anywhere;
+}
+.fv-strip {
+  container-type: inline-size;
+  padding: 8px 0 12px;
+  overflow-x: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: none;
+}
+.fv-strip::-webkit-scrollbar {
+  display: none;
+}
+/* Поля по бокам — в пол-окна: и первая, и последняя миниатюра встают посередине */
+.fv-cells {
+  position: relative;
+  box-sizing: content-box;
+  height: 48px;
+  padding: 0 calc(50% - 26px);
+}
+.fv-cell {
+  position: absolute;
+  top: 0;
+  /* шаг 52 px (STEP в viewer/Strip.tsx): 48 и промежуток 4 */
+  width: 48px;
+  height: 48px;
+  margin-left: calc(50cqw - 24px);
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  border-radius: 8px;
+  background: var(--bg-2);
+  color: var(--fg-3);
+  opacity: 0.5;
+  transition: opacity var(--hover-out) var(--ease);
+}
+.fv-cell:hover {
+  opacity: 0.85;
+  transition-duration: var(--hover-in);
+}
+.fv-cell[aria-current="true"] {
+  opacity: 1;
+}
+.fv-cell[aria-current="true"]::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  box-shadow: inset 0 0 0 2px var(--fg-1);
+}
+.fv-cell :is(img, video) {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  pointer-events: none;
+}
+.fv-cell-play {
+  position: relative;
+  box-sizing: content-box;
+  padding: 5px;
+  border-radius: 50%;
+  background: rgba(9, 9, 10, 0.72);
+  color: var(--fg-1);
+}
+.fv-one:is(.is-next, .is-prev) {
+  animation: fvEnter var(--d-2) var(--ease) both;
+}
+.fv-one.is-prev {
+  --from: -28px;
+}
+@keyframes fvEnter {
+  from {
+    opacity: 0;
+    transform: translateX(var(--from, 28px));
+  }
+}
+.fv-miss {
+  display: grid;
+  flex: 1;
+  align-content: center;
+  justify-items: center;
+  gap: 8px;
+  padding: 40px 24px;
+  text-align: center;
+  font-size: var(--t-13);
+  color: var(--fg-2);
+}
+/* Быстрый файл открывается без мигания слов о загрузке */
+.fv-miss[role="status"] {
+  animation: fvLate var(--d-1) var(--ease) 180ms both;
+}
+@keyframes fvLate {
+  from {
+    opacity: 0;
+  }
+}
+.fv-miss b {
+  font-size: var(--t-14);
+  font-weight: 550;
+  color: var(--fg-1);
+  overflow-wrap: anywhere;
+}
+.fv-miss span {
+  max-width: 460px;
+}
+.fv-cut {
+  margin: 0;
+  padding: 8px 16px;
+  font-size: var(--t-12);
+  color: var(--amber);
+  background: var(--amber-dim);
+}
+
+/* ---------- видео, звук, рамка ---------- */
+.fv-stage {
+  display: grid;
+  flex: 1;
+  min-height: 0;
+  place-content: center;
+  place-items: center;
+  gap: 24px;
+}
+.fv-stage:has(> video) {
+  place-content: stretch;
+}
+.fv-note-pic {
+  color: var(--fg-3);
+}
+.fv-stage video {
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  outline: 0;
+}
+.fv-stage audio {
+  width: min(560px, 90vw);
+}
+.fv-frame {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  border: 0;
+  background: var(--bg-0);
+}
+/* Страница без своего фона рассчитывает на белый лист браузера */
+.fv-frame.is-page {
+  background: #fff;
+  color-scheme: light;
+}
+
+/* ---------- картинка ---------- */
+.fv-pic {
+  position: relative;
+  display: flex;
+  flex: 1;
+  min-height: 0;
+}
+.fv-pic-box {
+  display: grid;
+  flex: 1;
+  min-width: 0;
+  /* safe: картинка больше окна иначе ушла бы за левый и верхний край, куда не прокрутить */
+  place-content: safe center;
+  overflow: auto;
+  overscroll-behavior: contain;
+  cursor: grab;
+  /* Щипок и двойное касание — свои (viewer/gestures.ts), прокрутка пальцем — браузера */
+  touch-action: pan-x pan-y;
+}
+.fv-pic-box:active {
+  cursor: grabbing;
+}
+.fv-pic-in {
+  position: relative;
+}
+.fv-pic-box img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  transition: opacity var(--d-2) var(--ease);
+}
+.fv-pic-box img.is-ready {
+  opacity: 1;
+}
+.fv-zoom {
+  position: absolute;
+  left: 50%;
+  bottom: 14px;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px 12px 3px 3px;
+  border-radius: var(--r-pill);
+  background: var(--bg-1);
+  box-shadow: 0 0 0 1px var(--edge-2);
+  font-size: var(--t-12);
+  white-space: nowrap;
+  transform: translateX(-50%);
+}
+/* У картинки масштаб виден, пока над ней мышь: в остальное время под ней ничего не лежит */
+.fv-zoom.is-pic {
+  padding-right: 3px;
+  opacity: 0;
+  transition: opacity var(--hover-out) var(--ease);
+}
+.fv-main:hover .fv-zoom.is-pic,
+.fv-zoom.is-pic:focus-within {
+  opacity: 1;
+  transition-duration: var(--hover-in);
+}
+
+/* ---------- PDF страницами: телефон. Масштаб и номер страницы стоят своей строкой под листами: на листе они закрывали бы текст ---------- */
+.fv-pic.is-pdf {
+  flex-direction: column;
+}
+.is-pdf .fv-zoom {
+  position: static;
+  flex: none;
+  justify-content: center;
+  padding: 2px 12px;
+  border-radius: 0;
+  box-shadow: 0 -1px 0 var(--edge);
+  transform: none;
+}
+.fv-pages {
+  flex: 1;
+  min-width: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  background: var(--bg-0);
+  outline-offset: -2px;
+  touch-action: pan-x pan-y;
+}
+.fv-sheets {
+  position: relative;
+  margin: 0 auto;
+}
+.fv-sheet {
+  position: absolute;
+  inset-inline: 0;
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  background: #fff;
+}
+.fv-sheet img {
+  width: 100%;
+  height: 100%;
+}
+.fv-sheet .btn {
+  white-space: normal;
+}
+
+/* ---------- 3D: на средне-сером видны и чёрная деталь, и белая ---------- */
+.fv-model {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  background: #b3b5bb;
+  cursor: grab;
+}
+.fv-model:active {
+  cursor: grabbing;
+}
+.fv-model canvas {
+  position: absolute;
+  inset: 0;
+  display: block;
+}
+
+/* ---------- листы таблицы ---------- */
+.fv-tabs {
+  display: flex;
+  flex: none;
+  gap: 2px;
+  padding: 6px 12px;
+  overflow-x: auto;
+  border-bottom: 1px solid var(--edge);
+}
+.fv-tabs .btn {
+  flex: none;
+}
+.fv-tabs .btn[aria-pressed="true"] {
+  background: var(--bg-3);
+  color: var(--fg-1);
+}
+
+/* ---------- текст, код, таблица ---------- */
+.fv-doc,
+.fv-code,
+.fv-table {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.fv-doc:focus-visible,
+.fv-code:focus-visible,
+.fv-table:focus-visible,
+.fv-pic-box:focus-visible,
+.fv-pages:focus-visible,
+.fv-model:focus-visible {
+  outline: 2px solid var(--edge-2);
+  outline-offset: -2px;
+}
+.fv-doc {
+  padding: 24px 32px 48px;
+}
+.fv-doc > .prose {
+  max-width: 820px;
+  margin: 0 auto;
+}
+.fv-code {
+  padding: 8px 0 24px;
+  background: var(--bg-0);
+  font-size: var(--t-12);
+  line-height: 20px;
+  color: var(--fg-1);
+  tab-size: 4;
+}
+/* Блок из 200 строк раскладывается, только когда подходит к экрану */
+.fv-block {
+  width: max-content;
+  min-width: 100%;
+  content-visibility: auto;
+}
+.fv-line {
+  min-height: 20px;
+  padding-right: 16px;
+  white-space: pre;
+}
+.fv-line::before {
+  content: attr(data-n);
+  position: sticky;
+  left: 0;
+  display: inline-block;
+  width: calc(var(--fv-gutter) + 28px);
+  margin-right: 12px;
+  padding-right: 12px;
+  text-align: right;
+  color: var(--fg-3);
+  background: var(--bg-0);
+}
+.fv-line.is-target,
+.fv-line.is-target::before {
+  background: #20260f;
+}
+.fv-line.is-target {
+  box-shadow: inset 2px 0 0 var(--lime);
+}
+.fv-long {
+  color: var(--amber);
+}
+.fv-code.is-wrap .fv-block {
+  width: auto;
+}
+.fv-code.is-wrap .fv-line {
+  position: relative;
+  padding-left: calc(var(--fv-gutter) + 40px);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.fv-code.is-wrap .fv-line::before {
+  position: absolute;
+}
+.fv-table table {
+  width: max-content;
+  border-collapse: separate;
+  border-spacing: 0;
+  font-size: var(--t-13);
+  font-variant-numeric: tabular-nums;
+}
+.fv-table th,
+.fv-table td {
+  max-width: min(420px, 70vw);
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--edge);
+  text-align: left;
+  vertical-align: top;
+  overflow-wrap: break-word;
+  color: var(--fg-2);
+}
+.fv-table th {
+  position: sticky;
+  top: 0;
+  background: var(--bg-2);
+  color: var(--fg-1);
+  font-weight: 550;
+}
+.fv-table .fv-num {
+  color: var(--fg-3);
+  text-align: right;
+}
+.fv-foot {
+  position: sticky;
+  left: 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 0;
+  padding: 12px 16px;
+  font-size: var(--t-12);
+}
+
+/* ---------- в тексте: ссылка на файл, картинка, блок кода ---------- */
+.prose .md-file {
+  cursor: pointer;
+  text-decoration: underline;
+  text-decoration-color: var(--fg-4);
+  text-underline-offset: 3px;
+  transition: text-decoration-color var(--hover-out) var(--ease);
+}
+.prose .md-file:hover {
+  text-decoration-color: var(--fg-1);
+  transition-duration: var(--hover-in);
+}
+/* Медиа, PDF, страница, модель, документ — чипом: значок вида и имя, полный путь в подсказке */
+.prose .md-chip {
+  display: inline-block;
+  max-width: 100%;
+  padding: 0 8px 0 6px;
+  overflow: hidden;
+  border-radius: var(--r-pill);
+  background: var(--bg-3);
+  color: var(--fg-1);
+  font-size: 0.92em;
+  line-height: 1.55;
+  text-decoration: none;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: bottom;
+  /* Долгое нажатие открывает меню файла, а не выделяет слово */
+  user-select: none;
+  -webkit-touch-callout: none;
+  transition: background-color var(--hover-out) var(--ease);
+}
+.prose .md-chip:hover {
+  background: var(--bg-4);
+  transition-duration: var(--hover-in);
+}
+.md-chip::before {
+  content: "";
+  display: inline-block;
+  width: 1em;
+  height: 1em;
+  margin-right: 5px;
+  background: var(--fg-3);
+  vertical-align: -0.14em;
+  mask: var(--look, var(--look-file)) center / contain no-repeat;
+}
+.md-chip {
+  --look-file: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8zM14 3v5h5'/%3E%3C/svg%3E");
+}
+.md-chip[data-look="image"] {
+  --look: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='3' y='3' width='18' height='18' rx='2'/%3E%3Ccircle cx='9' cy='9' r='2'/%3E%3Cpath d='m21 15-3-3a2 2 0 0 0-3 0l-9 9'/%3E%3C/svg%3E");
+}
+.md-chip[data-look="video"] {
+  --look: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='3' y='4' width='18' height='16' rx='2'/%3E%3Cpath d='m10 9 5 3-5 3z'/%3E%3C/svg%3E");
+}
+.md-chip[data-look="audio"] {
+  --look: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M9 18V5l12-2v13'/%3E%3Ccircle cx='6' cy='18' r='3'/%3E%3Ccircle cx='18' cy='16' r='3'/%3E%3C/svg%3E");
+}
+.md-chip[data-look="page"] {
+  --look: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='12' cy='12' r='9'/%3E%3Cpath d='M3 12h18M12 3a14 14 0 0 1 0 18a14 14 0 0 1 0-18'/%3E%3C/svg%3E");
+}
+.md-chip[data-look="model"] {
+  --look: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m12 3 8 4.5v9L12 21l-8-4.5v-9zM4 7.5l8 4.5 8-4.5M12 12v9'/%3E%3C/svg%3E");
+}
+.prose .md-shot {
+  display: block;
+  max-width: min(100%, 560px);
+  max-height: 420px;
+  margin: 8px 0;
+  border-radius: var(--r-inner);
+  background: var(--bg-3);
+  cursor: zoom-in;
+}
+.md-code {
+  position: relative;
+}
+.md-copy {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  padding: 3px 9px;
+  border-radius: 8px;
+  background: var(--bg-3);
+  color: var(--fg-2);
+  font-size: 11px;
+  opacity: 0;
+  transition: opacity var(--hover-out) var(--ease);
+}
+.md-code:hover .md-copy,
+.md-copy:focus-visible {
+  opacity: 1;
+  transition-duration: var(--hover-in);
+}
+.md-copy:hover {
+  color: var(--fg-1);
+}
+/* Под палец кнопка видна всегда, поэтому стоит строкой над кодом, а не на нём */
+@media (hover: none) {
+  .md-code {
+    margin: 10px 0;
+    border-radius: 12px;
+    background: var(--bg-2);
+  }
+  .md-code .md-copy {
+    position: relative;
+    inset: auto;
+    display: block;
+    margin-left: auto;
+    padding: 10px 14px 4px;
+    background: none;
+    color: var(--fg-3);
+  }
+  .prose .md-code pre {
+    margin: 0;
+    padding-top: 2px;
+    background: none;
+  }
+}
+.th-report-text {
+  max-height: 460px;
+  overflow: auto;
+  padding: 12px 14px;
+  border-radius: var(--r-inner);
+  background: var(--bg-2);
+}
+
+/* ---------- миниатюры файлов под ответом ---------- */
+.fthumbs {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 10px 0 0;
+  padding: 0;
+  list-style: none;
+}
+.fthumb {
+  display: grid;
+  gap: 4px;
+  width: 132px;
+  text-align: left;
+  font-size: 11px;
+  color: var(--fg-2);
+  transition:
+    transform var(--d-1) var(--ease),
+    color var(--hover-out) var(--ease);
+}
+.fthumb:hover {
+  color: var(--fg-1);
+  transition-duration: var(--d-1), var(--hover-in);
+}
+.fthumb:active {
+  transform: scale(0.97);
+}
+.fthumb .file-pic {
+  height: 84px;
+}
+/* Картинка файла (ui/FileThumb.tsx): высоту задаёт место — плитка под текстом, плитка или строка карточки */
+.file-pic {
+  position: relative;
+  display: grid;
+  place-items: center;
+  border-radius: 10px;
+  overflow: hidden;
+  background-color: var(--bg-3);
+  box-shadow: inset 0 0 0 1px var(--edge);
+}
+.file-pic.is-icon {
+  color: var(--fg-2);
+}
+.file-pic img,
+.file-pic video {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: top;
+  pointer-events: none;
+}
+/* Логотип или схема обрезанными не узнаются */
+.file-pic img.is-whole {
+  padding: 8px;
+  object-fit: contain;
+  object-position: center;
+}
+.fv ::-webkit-scrollbar-corner {
+  background: transparent;
+}
+.file-play {
+  position: relative;
+  padding: 7px;
+  box-sizing: content-box;
+  border-radius: 50%;
+  background: rgba(9, 9, 10, 0.72);
+  color: var(--fg-1);
+}
+.fthumbs-more {
+  font-size: var(--t-12);
+}
+
+/* ---------- файлы, приложенные к ответу (ui/feed/Files.tsx) ---------- */
+.fcards {
+  display: grid;
+  gap: 12px;
+}
+.fshots,
+.frows {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.fshot,
+.frow {
+  position: relative;
+  min-width: 0;
+  user-select: none;
+  -webkit-touch-callout: none;
+}
+/* Снимок и есть карточка: без рамки и подложки. Ряды раскладывает feed/rows.ts: ширина — доля пропорций снимка (--ar) в сумме ряда
+   (--sum), поэтому высота в ряду одна. Лишний пиксель оставлен на округление: без него последний снимок уходил бы на новый ряд */
+.fshots {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px 6px;
+}
+.fshots-br {
+  flex: 0 0 100%;
+}
+.fshot {
+  width: min(calc((100% - var(--gaps) * 6px - 1px) * var(--ar) / var(--sum)), calc(var(--ar) * 260px));
+}
+.fshots.is-one .fshot {
+  width: min(100%, 520px, calc(var(--ar) * 340px));
+}
+.fshot-open {
+  position: relative;
+  display: block;
+  width: 100%;
+  border-radius: 12px;
+  cursor: zoom-in;
+  transition: opacity var(--hover-out) var(--ease);
+}
+.fshot-open:hover {
+  opacity: 0.88;
+  transition-duration: var(--hover-in);
+}
+.fshot .file-pic {
+  aspect-ratio: var(--ar);
+  border-radius: inherit;
+  background-color: var(--bg-2);
+  box-shadow: none;
+}
+.fshot-more {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  border-radius: inherit;
+  background: rgba(9, 9, 10, 0.66);
+  color: var(--fg-1);
+  font-size: var(--t-14);
+  font-weight: 550;
+}
+/* Подпись сокращается, отметка о файле — никогда: рядом не поместилась — встаёт своей строкой */
+.fshot-cap,
+.frow-sub {
+  display: flex;
+  flex-wrap: wrap;
+  column-gap: 8px;
+  font-size: var(--t-12);
+  line-height: 1.4;
+  color: var(--fg-2);
+}
+.fshot-cap {
+  margin-top: 6px;
+  padding-right: 6px;
+}
+.fshot-cap > :not(.fmark) {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+.fmark {
+  color: var(--fg-3);
+}
+.fshot > .more-btn {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  background: var(--bg-1);
+}
+/* Остальное — одним списком: строки разделены линией, а не рамками */
+.frows {
+  overflow: hidden;
+  max-width: 560px;
+  border-radius: var(--r-inner);
+  background: var(--bg-2);
+}
+.frows > li + li {
+  border-top: 1px solid var(--edge);
+}
+.frow-open {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  min-height: 54px;
+  padding: 7px 44px 7px 12px;
+  text-align: left;
+  transition: background-color var(--hover-out) var(--ease);
+}
+.frow-open:hover,
+.frows-more:hover {
+  background: var(--bg-3);
+  transition-duration: var(--hover-in);
+}
+.frow .file-pic {
+  flex: none;
+  width: 32px;
+  height: 40px;
+  border-radius: 5px;
+  box-shadow: none;
+}
+.frow .file-pic.is-icon {
+  background: none;
+  color: var(--fg-3);
+}
+.frow-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
+  line-height: 1.4;
+}
+.frow-name {
+  font-size: var(--t-13);
+  font-weight: 500;
+  color: var(--fg-1);
+}
+.frow > .more-btn {
+  position: absolute;
+  top: calc(50% - 12px);
+  right: 10px;
+}
+.frows-more {
+  width: 100%;
+  min-height: 40px;
+  font-size: var(--t-12);
+  color: var(--fg-2);
+}
+.is-miss > button .file-pic {
+  opacity: 0.4;
+}
+.is-miss .frow-name {
+  color: var(--fg-2);
+}
+/* В отчёте исполнителя список лежит на его поверхности, своей не заводит */
+.th-report .frows {
+  background: none;
+  margin-inline: -12px;
+}
+/* Пальцем меню файла открывают долгим нажатием, и всё то же есть в просмотрщике */
+@media (hover: none) {
+  :is(.fshot, .frow) > .more-btn {
+    display: none;
+  }
+  .frow-open {
+    padding-right: 12px;
+  }
+}
+
+/* ---------- «Поделиться» (ui/ShareBar.tsx): скачивание и второе касание ---------- */
+.share-bar {
+  position: fixed;
+  z-index: 122;
+  bottom: calc(20px + var(--sab, 0px));
+  left: 50%;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: max-content;
+  max-width: min(480px, calc(100vw - 24px));
+  padding: 10px 10px 10px 14px;
+  translate: -50% 0;
+  border-radius: var(--r-inner);
+  background: var(--bg-3);
+  box-shadow:
+    var(--edge-top),
+    0 0 0 1px var(--edge-2),
+    0 14px 36px -10px rgba(0, 0, 0, 0.85);
+  animation: attIn var(--d-2) var(--ease) both;
+}
+.share-text {
+  display: grid;
+  min-width: 0;
+  font-size: var(--t-12);
+  line-height: 1.4;
+  color: var(--fg-2);
+  font-variant-numeric: tabular-nums;
+}
+.share-text b {
+  font-size: var(--t-13);
+  font-weight: 550;
+  color: var(--fg-1);
+}
+.share-bar.is-error .share-text span {
+  color: var(--coral);
+}
+.fv-ways {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 6px;
+}
+
+/* ---------- подсветка: лайм, янтарь и коралл заняты смыслом, поэтому код — приглушённые холодные тона ---------- */
+.hljs-comment,
+.hljs-quote,
+.hljs-meta {
+  color: #7a7a84;
+}
+.hljs-keyword,
+.hljs-selector-tag,
+.hljs-built_in,
+.hljs-tag .hljs-name,
+.hljs-section {
+  color: #a9b8ff;
+}
+.hljs-string,
+.hljs-regexp,
+.hljs-template-variable,
+.hljs-addition,
+.hljs-code {
+  color: #9fd8c4;
+}
+.hljs-number,
+.hljs-literal,
+.hljs-symbol,
+.hljs-bullet {
+  color: #d8b4e8;
+}
+.hljs-title,
+.hljs-type,
+.hljs-attr,
+.hljs-attribute,
+.hljs-property,
+.hljs-selector-class,
+.hljs-selector-id {
+  color: #8fc7ea;
+}
+.hljs-deletion {
+  color: #d69a94;
+}
+.hljs-emphasis {
+  font-style: italic;
+}
+.hljs-strong,
+.hljs-section {
+  font-weight: 600;
+}

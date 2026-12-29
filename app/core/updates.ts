@@ -8,12 +8,16 @@ import { cleanEnv } from "./env.ts";
 import { fail } from "./errors.ts";
 import { readJson, writeAtomic } from "./files.ts";
 import { paths } from "./paths.ts";
+import { Capabilities, type Choice } from "./capabilities.ts";
+import type { Engines } from "./engines/types.ts";
+import { caddyExe, caddyVersion, VERSION as CADDY } from "./remote/caddy.ts";
 
-const IDS = ["sdk", "claude", "codex", "agy", "jarvis"] as const;
+const IDS = ["sdk", "claude", "codex", "agy", "caddy", "jarvis"] as const;
 export type UpdateId = (typeof IDS)[number];
 export const isUpdateId = (v: unknown): v is UpdateId => (IDS as readonly unknown[]).includes(v);
 
 export interface UpdateItem {
+  engine?: string;
   id: UpdateId;
   title: string;
   /** Установленная версия; null — узнать не вышло. */
@@ -31,6 +35,7 @@ export interface UpdateItem {
   note: string | null;
 }
 export interface UpdatesView {
+  capabilities?: ReturnType<Capabilities["view"]> & { project: string | null };
   on: boolean;
   items: UpdateItem[];
   checkedAt: number | null;
@@ -47,7 +52,12 @@ interface Source {
   tested: string | null;
   command: (latest: string) => string;
   notesUrl: string;
-  latest: (get: Get) => Promise<string | null>;
+  /** Строка вместо запроса — версия закреплена в самом Jarvis: за ней в сеть не ходят. */
+  latest: string | ((get: Get) => Promise<string | null>);
+  /** Нужна ли строка сейчас; нет поля — нужна. */
+  when?: () => boolean;
+  /** Что сказать об отставшей. */
+  hint?: string;
 }
 /** Запрос JSON по адресу; ошибка сети или не-200 — исключение. */
 export type Get = (url: string) => Promise<unknown>;
@@ -56,6 +66,8 @@ const text = (v: unknown): string | null => (typeof v === "string" && /^v?\d+\.\
 const npm = (name: string) => async (get: Get) => text(((await get(`https://registry.npmjs.org/-/package/${name}/dist-tags`)) as { latest?: unknown }).latest);
 const release = (repo: string) => async (get: Get) => text(((await get(`https://api.github.com/repos/${repo}/releases/latest`)) as { tag_name?: unknown }).tag_name);
 
+/** Папка доступа издалека в данных ядра: там стоит программа связи. */
+const REMOTE = path.join(paths.data, "remote");
 const AGY_MANIFEST = "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/windows_amd64.json";
 
 export const SOURCES: Source[] = [
@@ -63,7 +75,7 @@ export const SOURCES: Source[] = [
     id: "sdk",
     title: "Claude внутри Jarvis (Agent SDK)",
     engine: "claude",
-    tested: "0.3.357",
+    tested: "0.3.358",
     command: (v) => `npm install --save-exact @anthropic-ai/claude-agent-sdk@${v}; if ($?) { npm run check }`,
     notesUrl: "https://github.com/anthropics/claude-agent-sdk-typescript/blob/main/CHANGELOG.md",
     latest: npm("@anthropic-ai/claude-agent-sdk"),
@@ -72,7 +84,7 @@ export const SOURCES: Source[] = [
     id: "claude",
     title: "Claude Code в терминале",
     engine: "claude",
-    tested: "2.1.357",
+    tested: "2.1.358",
     command: () => "claude update",
     notesUrl: "https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md",
     latest: npm("@anthropic-ai/claude-code"),
@@ -98,6 +110,18 @@ export const SOURCES: Source[] = [
       const own = await get(AGY_MANIFEST).then((m) => text((m as { version?: unknown }).version), () => null);
       return own ?? release("google-antigravity/antigravity-cli")(get);
     },
+  },
+  {
+    // Ставит её сам Jarvis и только закреплённую: отстать она может лишь от него
+    id: "caddy",
+    title: "Программа связи для доступа издалека (Caddy)",
+    engine: null,
+    tested: CADDY,
+    command: () => "npm run remote:caddy",
+    notesUrl: "https://github.com/caddyserver/caddy/releases",
+    latest: CADDY,
+    when: () => fs.existsSync(caddyExe(REMOTE)),
+    hint: "Проще кнопкой: «Доступ издалека», «Заменить программу связи»",
   },
 ];
 
@@ -154,6 +178,7 @@ export function repoOf(pkg: { repository?: unknown } | null): string | null {
 export async function installedVersion(id: UpdateId): Promise<string | null> {
   if (id === "sdk") return text(packageAt(path.join(APP, "node_modules", "@anthropic-ai", "claude-agent-sdk"))?.version);
   if (id === "jarvis") return text(packageAt(APP)?.version);
+  if (id === "caddy") return caddyVersion(REMOTE);
   return programVersion(id);
 }
 
@@ -176,6 +201,7 @@ const versions = (v: unknown): Partial<Record<UpdateId, string>> =>
   v && typeof v === "object" ? (Object.fromEntries(Object.entries(v).filter(([, x]) => text(x) !== null)) as Partial<Record<UpdateId, string>>) : {};
 
 export interface UpdatesDeps {
+  capabilities?: { engines: Engines; choices: () => Choice[]; project: () => string | null; file?: string };
   /** Выключатель проверки: выключена — ядро не ходит за версиями в сеть ни по таймеру, ни по кнопке. */
   enabled: () => boolean;
   /** Включён ли движок: о программе, которой Jarvis не пользуется, не напоминаем. */
@@ -189,6 +215,7 @@ export interface UpdatesDeps {
 }
 
 export class Updates {
+  private readonly capabilities?: Capabilities;
   private readonly d: UpdatesDeps;
   private readonly file: string;
   private readonly now: () => number;
@@ -201,6 +228,7 @@ export class Updates {
 
   constructor(d: UpdatesDeps) {
     this.d = d;
+    if (d.capabilities) this.capabilities = new Capabilities({ ...d.capabilities, changed: () => d.changed(this.view()) });
     this.file = d.file ?? path.join(paths.data, "updates.json");
     this.now = d.now ?? Date.now;
     this.sources = d.sources ?? [...SOURCES, ...selfSource()];
@@ -213,17 +241,22 @@ export class Updates {
   }
 
   private wanted(): Source[] {
-    return this.sources.filter((s) => s.engine === null || this.d.engineOn(s.engine));
+    return this.sources.filter((s) => (s.engine === null || this.d.engineOn(s.engine)) && (s.when?.() ?? true));
+  }
+
+  private latest(s: Source): string | null {
+    return typeof s.latest === "string" ? s.latest : (this.saved.latest[s.id] ?? null);
   }
 
   view(): UpdatesView {
     const items = this.wanted().map((s): UpdateItem => {
       const installed = this.have[s.id] ?? null;
-      const latest = this.saved.latest[s.id] ?? null;
+      const latest = this.latest(s);
       const behind = !!installed && !!latest && compareVersions(latest, installed) > 0;
       const newer = !!installed && !!s.tested && compareVersions(installed, s.tested) > 0;
       return {
         id: s.id,
+        ...(s.engine ? { engine: s.engine } : {}),
         title: s.title,
         installed,
         latest,
@@ -232,11 +265,13 @@ export class Updates {
         major: behind && installed!.split(".")[0] !== latest!.split(".")[0],
         command: s.command(latest ?? "latest"),
         notesUrl: s.notesUrl,
-        note: newer ? "Новее той, с которой проверен этот Jarvis: если что-то сломалось, причина может быть здесь" : null,
+        note: newer ? "Новее той, с которой проверен этот Jarvis: если что-то сломалось, причина может быть здесь" : behind ? (s.hint ?? null) : null,
       };
     });
     const fresh = items.filter((i) => i.behind && this.saved.dismissed[i.id] !== i.latest).map((i) => i.id);
-    return { on: this.d.enabled(), items, checkedAt: this.saved.checkedAt, error: this.error, fresh };
+    const v: UpdatesView = { on: this.d.enabled(), items, checkedAt: this.saved.checkedAt, error: this.error, fresh };
+    if (this.capabilities && this.d.capabilities) v.capabilities = { ...this.capabilities.view(), project: this.d.capabilities.project() };
+    return v;
   }
 
   /** Раз в сутки, а после сбоя сети — не чаще раза в час. Зовётся таймером ядра. */
@@ -253,6 +288,9 @@ export class Updates {
     const ask = this.d.installed ?? installedVersion;
     const got = await Promise.all(this.wanted().map(async (s) => [s.id, await ask(s.id).catch(() => null)] as const));
     this.have = { ...this.have, ...Object.fromEntries(got) };
+    // Лишь у Codex версия из PATH относится к рабочему процессу и каталог можно получить без начала сессии.
+    const codex = got.find(([id]) => id === "codex")?.[1];
+    if (codex) await this.capabilities?.refresh("codex", codex);
     this.d.changed(this.view());
   }
 
@@ -266,7 +304,7 @@ export class Updates {
   private async run(): Promise<UpdatesView> {
     this.triedAt = this.now();
     const get = this.d.get ?? getJson;
-    const list = this.wanted();
+    const list = this.wanted().flatMap((s) => (typeof s.latest === "string" ? [] : [{ id: s.id, title: s.title, latest: s.latest }]));
     const [found] = await Promise.all([Promise.all(list.map(async (s) => [s, await s.latest(get).catch(() => null)] as const)), this.readInstalled()]);
     const missed = found.filter(([, v]) => v === null).map(([s]) => s.title);
     for (const [s, v] of found) if (v) this.saved.latest[s.id] = v;
@@ -281,7 +319,9 @@ export class Updates {
 
   /** Владелец закрыл уведомление об этой версии: о ней больше не напоминаем, о следующей — скажем. */
   dismiss(id: UpdateId, version: string): UpdatesView {
-    if (this.saved.latest[id] === version) {
+    const source = this.sources.find(s => s.id === id);
+    if (source?.engine && version.startsWith("installed/")) this.capabilities?.dismiss(source.engine, version.slice("installed/".length));
+    if (source && this.latest(source) === version) {
       this.saved.dismissed[id] = version;
       this.save();
     }
@@ -308,6 +348,7 @@ function selfSource(): Source[] {
     engine: null,
     tested: null,
     command: () => "git pull; if ($?) { powershell -ExecutionPolicy Bypass -File install.ps1 }",
+    hint: `Выполни в PowerShell в папке ${path.dirname(APP)}. Установщик попросит выключить Jarvis и дождётся этого`,
     notesUrl: `https://github.com/${repo}/releases`,
     latest: release(repo),
   }];

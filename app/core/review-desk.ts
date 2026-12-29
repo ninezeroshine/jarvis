@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import type { ReviewOutcome } from "./contract.ts";
+import type { TurnSettings } from "./engines/modes.ts";
 import { fail } from "./errors.ts";
 import type { Lead } from "./lead.ts";
 import type { Leads } from "./leads.ts";
@@ -21,7 +22,7 @@ export interface ReviewHost {
   tasksFile(): string | null;
   /** Список задач изменился: снимок уходит панели. */
   emitTasks(list: ReturnType<typeof tasks.list>): void;
-  sendLead(id: string, text: string, files?: string[], shown?: string): Run;
+  sendLead(id: string, text: string, files?: string[], shown?: string, turn?: TurnSettings): Run;
 }
 
 export class ReviewDesk {
@@ -87,19 +88,19 @@ export class ReviewDesk {
    * сообщение принято: отказ (закрытый помощник, чужое вложение) его не трогает. Письма, ответы на опрос, кнопки
    * действий и утренний обход сюда не ходят — сохранённое подхватывает только сообщение самого владельца.
    */
-  ownerSend(id: string, text: string, files: string[] = []): Run {
+  ownerSend(id: string, text: string, files: string[] = [], turn?: TurnSettings): Run {
     const file = this.h.tasksFile();
     const saved = file ? tasks.readSaved(file) : null;
-    if (!file || !saved?.items.length) return this.h.sendLead(id, text, files);
+    if (!file || !saved?.items.length) return this.h.sendLead(id, text, files, undefined, turn);
     const lead = this.h.leads.open(id);
     const open = this.h.leads.list().map((l) => l.id);
     const mine = savedFor(saved, lead.id, open);
-    if (!mine.items.length) return this.h.sendLead(id, text, files);
+    if (!mine.items.length) return this.h.sendLead(id, text, files, undefined, turn);
     const valid = new Set(tasks.uniqueOpen(tasks.list(file)).filter((t) => t.section === "Жду").map((t) => t.text));
     const stale = mine.items.filter((i) => !valid.has(i.text));
     mine.items = mine.items.filter((i) => valid.has(i.text));
     const { body, shown } = mine.items.length ? withSaved(text, mine) : { body: text, shown: undefined };
-    const run = this.h.sendLead(lead.id, body, files, shown);
+    const run = this.h.sendLead(lead.id, body, files, shown, turn);
     // Заметка — после принятого сообщения: отказ (негодное вложение) следа в разговоре не оставляет
     if (stale.length) run.note(`Не отправил сохранённые ответы на изменённые или повторяющиеся пункты (${stale.length}). Ответы остались в TASKS-saved.json. Проверь «От тебя».`, "amber");
     if (!mine.items.length) return run;

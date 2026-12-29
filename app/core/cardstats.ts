@@ -8,7 +8,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { UPLOAD_RULE } from "./browser.ts";
-import { CORE_RULE, DATA_RULE, DEPLOY_RULE, DPAPI_RULE, MCP_KEYS_RULE, SSH_RULE, TOKEN_RULE, VAULT_RULE } from "./commands.ts";
+import { CORE_RULE, DATA_RULE, DEPLOY_RULE, DPAPI_RULE, MCP_KEYS_RULE, SSH_RULE, TAILSCALE_RULE, TOKEN_RULE, VAULT_RULE } from "./commands.ts";
 import { journalDirs, RUNS_DIR } from "./paths.ts";
 import { CARD_RULE, GUARD_RULE } from "./policy.ts";
 
@@ -39,6 +39,7 @@ export const RULES: Record<string, { kind: string | null; reason: string }> = {
   [TOKEN_RULE]: { kind: "токен подписки Claude", reason: CORE },
   [MCP_KEYS_RULE]: { kind: "ключи MCP Jarvis", reason: CORE },
   [DPAPI_RULE]: { kind: "расшифровка DPAPI", reason: CORE },
+  [TAILSCALE_RULE]: { kind: "связь Tailscale", reason: CORE },
   [CARD_RULE.claudeSettings]: { kind: "настройки Claude Code", reason: CORE },
   [CARD_RULE.jarvisCode]: { kind: "правка кода Jarvis", reason: CARD_RULE.jarvisEdit },
   [GUARD_RULE]: { kind: "настройки программы-исполнителя", reason: "настройки программы" },

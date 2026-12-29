@@ -1,13 +1,14 @@
 // Настройки (#/settings/<раздел>): слева разделы, справа открытый; строки — из реестра (ui/settings/registry.tsx).
 // Поиск сверху находит саму настройку: её можно изменить прямо в найденном.
-import { Search, X } from "lucide-react";
+import { ChevronLeft, ChevronRight, Search, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useModels } from "../lib/control.ts";
 import { href, useRoute } from "../lib/router.ts";
 import { matches } from "../lib/settings.ts";
 import { useStore } from "../lib/store.ts";
 import { plural } from "../lib/format.ts";
-import { LoadError, Reveal } from "../ui/primitives.tsx";
+import { PHONE } from "../lib/phone.ts";
+import { LoadError, Reveal, useMedia } from "../ui/primitives.tsx";
 import { useNames } from "../ui/settings/names.ts";
 import { SECTIONS, allSettings, saver, useJarvisSettings, type Section, type SettingsCtx } from "../ui/settings/registry.tsx";
 import { SettingRow } from "../ui/settings/SettingRow.tsx";
@@ -63,6 +64,9 @@ function Body({ s, section, onSaved }: { s: Settings; section?: string; onSaved:
   }, [route]);
 
   const looking = q.trim().length > 0;
+  // На телефоне разделы и открытый раздел — два экрана: ряд с прокруткой вбок прятал половину разделов
+  const phone = useMedia(PHONE);
+  const list = phone && !section && !looking;
   const found = looking
     ? defs.filter((d) => {
         const sec = LIST.find((x) => x.id === d.section)!;
@@ -93,17 +97,37 @@ function Body({ s, section, onSaved }: { s: Settings; section?: string; onSaved:
       <span className="sr-only" role="status">
         {looking ? (found.length ? `Найдено: ${found.length} ${plural(found.length, ["настройка", "настройки", "настроек"])}` : "Ничего не нашлось") : ""}
       </span>
+      {phone && section && !looking && (
+        <a className="set-back" href={href.settings()}>
+          <ChevronLeft size={18} /> Все разделы
+        </a>
+      )}
       <div className="set-grid">
-        <nav ref={nav} className="set-nav" aria-label="Разделы настроек">
-          {LIST.map((sec) => (
-            <a key={sec.id} className={`set-link ${!looking && sec.id === open.id ? "is-on" : ""}`} href={href.settings(sec.id)} aria-current={!looking && sec.id === open.id ? "page" : undefined}>
-              {sec.title}
-              {sec.id === "updates" && behind && <span className="dot dot-amber" role="img" aria-label="вышли обновления" />}
-            </a>
-          ))}
-        </nav>
-        <div className="set-main">
-          {!looking ? (
+        {list ? (
+          <nav className="card set-list" aria-label="Разделы настроек">
+            {LIST.map((sec) => (
+              <a key={sec.id} href={href.settings(sec.id)}>
+                <span>
+                  {sec.title}
+                  <span className="faint">{sec.about}</span>
+                </span>
+                {sec.id === "updates" && behind && <span className="dot dot-amber" role="img" aria-label="вышли обновления" />}
+                <ChevronRight size={16} className="faint" />
+              </a>
+            ))}
+          </nav>
+        ) : !phone && (
+          <nav ref={nav} className="set-nav" aria-label="Разделы настроек">
+            {LIST.map((sec) => (
+              <a key={sec.id} className={`set-link ${!looking && sec.id === open.id ? "is-on" : ""}`} href={href.settings(sec.id)} aria-current={!looking && sec.id === open.id ? "page" : undefined}>
+                {sec.title}
+                {sec.id === "updates" && behind && <span className="dot dot-amber" role="img" aria-label="вышли обновления" />}
+              </a>
+            ))}
+          </nav>
+        )}
+        <div className="set-main" hidden={list}>
+          {list ? null : !looking ? (
             <section className="card set-card" aria-labelledby="set-title">
               <header className="set-head">
                 <h2 id="set-title" className="card-title">

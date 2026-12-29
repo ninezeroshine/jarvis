@@ -3,10 +3,10 @@
 // те же функции владельца из lib/control.ts, что у кнопок на страницах. Подключение к элементу — {...menuProps(вид, предмет)}.
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import {
-  Archive, ArrowUpRight, Check, ChevronsUpDown, CircleDot, CircleStop, ClipboardList, Copy, Crosshair, ExternalLink, Folder, FolderKanban, FolderOpen, Hash,
-  History, Image, Link2, ListPlus, MessageSquare, MessagesSquare, MoreHorizontal, Pause, Play, Quote, ScrollText, ShieldQuestion, Sparkles, Star, Undo2,
+  Archive, ArrowUpRight, Check, ChevronsUpDown, CircleDot, CircleStop, ClipboardList, Copy, Crosshair, Download, ExternalLink, Folder, FolderKanban, FolderOpen, Hash,
+  History, Image, Link2, ListPlus, MessageSquare, MessagesSquare, MoreHorizontal, Pause, Play, Quote, ScrollText, Share2, ShieldQuestion, Sparkles, Star, Undo2,
 } from "lucide-react";
-import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from "react";
 import { createPortal } from "react-dom";
 import type { ProjectStatus, RunItem, RunView, StepDetail } from "../lib/types.ts";
 import {
@@ -15,7 +15,10 @@ import {
 } from "../lib/menu.ts";
 import { askShown, showLead, useActiveLead, useLeads } from "../lib/leads.ts";
 import { SENIOR, leadName, leadOf } from "../lib/derive.ts";
+import { AWAY } from "../lib/away.ts";
 import { addTask, ensureThread, fetchStep, interruptRun, openFolder, openNewSession, setProjectStatus, setUi, stopRun, useThread } from "../lib/control.ts";
+import { diskDownload, diskRaw, openFile, reveal, save } from "../lib/files.ts";
+import { share, shareable } from "../lib/share.ts";
 import { announce, useStore } from "../lib/store.ts";
 import { go, href, useRoute } from "../lib/router.ts";
 import { ago } from "../lib/format.ts";
@@ -25,7 +28,7 @@ export const ICON: Record<IconKey, typeof Copy> = {
   open: ArrowUpRight, newtab: ExternalLink, copy: Copy, link: Link2, folder: Folder, stop: CircleStop, pause: Pause, message: MessageSquare,
   survey: ClipboardList, decision: ShieldQuestion, history: History, project: FolderKanban, quote: Quote, reuse: Undo2, task: ListPlus,
   ask: Sparkles, preview: ChevronsUpDown, image: Image, session: MessagesSquare, play: Play, pinned: Star, active: CircleDot, paused: Pause, archived: Archive,
-  output: ScrollText, goto: Crosshair, explorer: FolderOpen, section: Hash,
+  output: ScrollText, goto: Crosshair, explorer: FolderOpen, section: Hash, download: Download, share: Share2,
 };
 const STATUS_WORD: Record<ProjectStatus, string> = { pinned: "ключевой", active: "в работе", paused: "на паузе", archived: "в архиве" };
 
@@ -53,8 +56,11 @@ export function menuProps<K extends MenuKind>(kind: K, subject: Subjects[K]) {
   return {
     onContextMenu(e: ReactMouseEvent<HTMLElement>) {
       if (e.defaultPrevented) return;
-      if (Date.now() - keyAt < 800) return e.preventDefault();
+      if (Date.now() - keyAt < 800 || held) return e.preventDefault();
+      dropHold();
       if (wantsNative({ shiftKey: e.shiftKey, target: e.target })) return;
+      // Долгое касание текста — это выделение: своё меню сняло бы его. Действия шага и реплики — в «⋯» и плашке выделения
+      if ((kind === "message" || kind === "tool") && (e.nativeEvent as PointerEvent).pointerType === "touch") return;
       e.preventDefault();
       openMenu({ kind, subject, x: e.clientX, y: e.clientY, back: focused(), selection: selectionIn(e.currentTarget) });
     },
@@ -64,6 +70,66 @@ export function menuProps<K extends MenuKind>(kind: K, subject: Subjects[K]) {
       keyAt = Date.now();
       const at = (e.target as HTMLElement).getBoundingClientRect();
       openMenu({ kind, subject, x: at.left + 8, y: at.top + Math.min(at.height, 36), back: focused(), selection: selectionIn(e.currentTarget) });
+    },
+  };
+}
+
+// ---------- долгое нажатие ----------
+
+const HOLD_MS = 450;
+/** Палец сдвинулся дальше — это прокрутка. */
+const HOLD_SLIP = 10;
+/** Палец один, поэтому и ожидание одно на панель. */
+let waiting: { timer: number; x: number; y: number } | null = null;
+/** Меню открыл палец, который ещё не поднялся: нажатие, которое придёт вслед за ним, файл не открывает. */
+let held = false;
+function dropHold() {
+  if (waiting) clearTimeout(waiting.timer);
+  waiting = null;
+}
+function lift() {
+  dropHold();
+  if (held) setTimeout(() => (held = false), 400);
+}
+
+/**
+ * Меню файла: то же, что menuProps, и ещё долгое нажатие — iPhone события contextmenu не шлёт. subject — функцией: в
+ * тексте один обработчик на все его пути, и какой файл нажали, видно по событию.
+ */
+export function fileMenuProps(subject: (target: Element) => Subjects["file"] | undefined) {
+  const at = (e: { target: EventTarget }) => subject(e.target as Element);
+  return {
+    onContextMenu(e: ReactMouseEvent<HTMLElement>) {
+      const f = at(e);
+      if (f) menuProps("file", f).onContextMenu(e);
+    },
+    onKeyDown(e: ReactKeyboardEvent<HTMLElement>) {
+      const f = at(e);
+      if (f) menuProps("file", f).onKeyDown(e);
+    },
+    onPointerDown(e: ReactPointerEvent<HTMLElement>) {
+      dropHold();
+      held = false;
+      const f = e.pointerType === "touch" && e.isPrimary ? at(e) : undefined;
+      if (!f) return;
+      const { clientX: x, clientY: y } = e;
+      const timer = window.setTimeout(() => {
+        waiting = null;
+        held = true;
+        openMenu({ kind: "file", subject: f, x, y, back: focused(), held: true });
+      }, HOLD_MS);
+      waiting = { timer, x, y };
+    },
+    onPointerMove(e: ReactPointerEvent<HTMLElement>) {
+      if (waiting && Math.hypot(e.clientX - waiting.x, e.clientY - waiting.y) > HOLD_SLIP) dropHold();
+    },
+    onPointerUp: lift,
+    onPointerCancel: lift,
+    onClickCapture(e: ReactMouseEvent<HTMLElement>) {
+      if (!held) return;
+      held = false;
+      e.preventDefault();
+      e.stopPropagation();
     },
   };
 }
@@ -199,10 +265,20 @@ function MenuPop({ req }: { req: MenuRequest }) {
     quote: quoteTarget,
     step: (r, s) => (step?.key === `${r}/${s}` ? step.d : undefined),
     runKind: (id) => snap?.runs.find((r) => r.id === id)?.kind ?? null,
-    openFolder: async (id) => {
+    // Проводник открылся бы на домашнем экране: издалека пункта нет
+    openFolder: AWAY ? undefined : async (id) => {
       const r = await openFolder(id);
       if (r) announce({ tone: "plain", title: "Открываю в Проводнике", detail: r.name });
     },
+    file: (f) => ({
+      open: f.open ?? (() => openFile(f.path, { scope: f.scope, line: f.line, was: f.was })),
+      save: () => save(diskDownload(f.path, f.scope), f.name),
+      share: shareable(f) ? () => share({ name: f.name, kind: f.kind, size: f.size, url: diskRaw(f.path, f.scope) }) : undefined,
+      reveal: AWAY ? undefined : () => reveal(f.path, f.scope).then(
+        () => announce({ tone: "plain", title: "Открываю в Проводнике", detail: f.name }),
+        (e: Error) => announce({ tone: "coral", title: "Проводник не открылся", detail: e.message }),
+      ),
+    }),
   };
 
   const own = MENUS[req.kind](subject as never, env);
@@ -245,17 +321,27 @@ function MenuPop({ req }: { req: MenuRequest }) {
       closeMenu();
     };
     const gone = () => closeMenu();
+    let down = !!req.held;
+    const lifted = () => (down = false);
+    const swiped = (e: Event) => !down && away(e);
+    // Меняется одна высота — это клавиатура телефона ушла, потому что фокус перешёл в меню
+    const width = window.innerWidth;
+    const resized = () => window.innerWidth !== width && gone();
     window.addEventListener("pointerdown", away, true);
     window.addEventListener("wheel", away, { capture: true, passive: true });
-    window.addEventListener("touchmove", away, { capture: true, passive: true });
-    window.addEventListener("resize", gone);
+    window.addEventListener("touchmove", swiped, { capture: true, passive: true });
+    window.addEventListener("touchend", lifted, true);
+    window.addEventListener("touchcancel", lifted, true);
+    window.addEventListener("resize", resized);
     window.addEventListener("blur", gone);
     window.addEventListener("hashchange", gone);
     return () => {
       window.removeEventListener("pointerdown", away, true);
       window.removeEventListener("wheel", away, true);
-      window.removeEventListener("touchmove", away, true);
-      window.removeEventListener("resize", gone);
+      window.removeEventListener("touchmove", swiped, true);
+      window.removeEventListener("touchend", lifted, true);
+      window.removeEventListener("touchcancel", lifted, true);
+      window.removeEventListener("resize", resized);
       window.removeEventListener("blur", gone);
       window.removeEventListener("hashchange", gone);
     };

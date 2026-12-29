@@ -12,12 +12,13 @@ import { CORE_RULE, coreOnly, DATA_RULE, DELETE_RULE, deletionTargetsOf, expandE
 import { Control } from "../control.ts";
 import { dropLinks, findLinks } from "../owned.ts";
 import { archiveOrphans, AUTO_START } from "../pages.ts";
-import { paths } from "../paths.ts";
-import { CARD_RULE, decide, deletionFuse, fuseDeny, levelOf, linkedDeletion, preGate, tierOf, TRUSTED_LABEL, UNRESOLVED_DELETE, untrackedDeny, type PolicyFacts } from "../policy.ts";
+import { ownDisk, paths } from "../paths.ts";
+import { awayAllow, CARD_RULE, decide, deletionFuse, fuseDeny, GUARD_RULE, levelOf, linkedDeletion, preGate, tierOf, TRUSTED_LABEL, UNRESOLVED_DELETE, untrackedDeny, type PolicyFacts } from "../policy.ts";
 import { LOG_COMMIT, worktreeMain } from "../projects.ts";
+import { CADDY_PORT, GATE_PORT, setOutside } from "../remote/outside.ts";
 import { DEFAULT_SETTINGS, loadSettings, saveSettings } from "../schedule.ts";
 import { NORMAL_DEFAULT, type Access } from "../access.ts";
-import { fakeSettings, makeControl, multiSdk, ok, tick } from "./kit.ts";
+import { emptyServices, fakeSettings, makeControl, multiSdk, ok, tick } from "./kit.ts";
 
 const LEVELS: Access[] = ["normal", "auto", "turbo"];
 
@@ -34,6 +35,10 @@ export async function access() {
     // несколько правил — самое строгое: push рядом с ядром на Турбо — отказ, рядом с неизвестным — карточка
     assert.equal(tierOf(`${PUSH_RULE}, ${CORE_RULE}`, "turbo"), "deny");
     assert.equal(tierOf(`${PUSH_RULE}, новое правило`, "turbo"), "card");
+    // Издалека: ключи и ядро — только дома, остальные предохранители — отпечатком, прочее — как дома
+    for (const r of [CORE_RULE, VAULT_RULE, TOKEN_RULE, DATA_RULE, CARD_RULE.keyGrant, CARD_RULE.keyRevoke, `${CARD_RULE.jarvisCode}, ${VAULT_RULE}`]) assert.equal(awayAllow(r), "home", r);
+    for (const r of [CARD_RULE.claudeSettings, CARD_RULE.jarvisCode, GUARD_RULE, CARD_RULE.raise, CARD_RULE.webSite, `${PUSH_RULE}, ${GUARD_RULE}`]) assert.equal(awayAllow(r), "proof", r);
+    for (const r of [PUSH_RULE, DELETE_RULE, CARD_RULE.mode, CARD_RULE.mcp]) assert.equal(awayAllow(r), "open", r);
   });
 
   ok("уровень запуска: разведка, план и режим plan — всегда Обычный; нет поля — Обычный", () => {
@@ -79,6 +84,40 @@ export async function access() {
   fs.mkdirSync(path.join(base, "tmp"));
   process.env.TEMP = process.env.TMP = process.env.TMPDIR = path.join(base, "tmp");
   try {
+    ok("платные режимы: отказ и в перехвате, и при одобрении на всех уровнях", () => {
+      for (const access of LEVELS) for (const tool of [bash, ps]) {
+        for (const command of [
+          "claude ultrareview", 'claude -p "/code-review ultra"', "claude --settings '{\"fastMode\":true}'",
+          "$env:CLAUDE_CODE_FAST_MODE='1'", "claude --settings paid.json", "codex -c service_tier=priority",
+          "codex.exe --enable fast_mode", "codex --ultra-fast", "codex --service-tier fast", "codex --enable ultrafast_mode",
+          "agy --use-g1-credits", "agy config set useAiCredits true", "codex --profile special", "codex -p fast", "git status; codex --service-tier fast",
+        ]) {
+          const v = decide(tool(command), facts({ access }));
+          assert.ok(v.do === "answer" && v.result.behavior === "deny", command);
+          assert.equal(preGate(tool(command), facts({ access }), false)?.decision, "deny", command);
+        }
+        for (const command of ["claude -p hello", "claude --settings '{\"effortLevel\":\"high\"}'", "codex exec hello", "agy --help",
+          "Select-String serviceTier core/engines/codex/session.ts", "rg fastMode .claude/settings.json", "FAST_MODE=1 npm test",
+          "rg 'claude ultrareview' docs", "echo 'codex --profile test'", "node test.js --fast-mode"]) {
+          assert.notEqual(preGate(tool(command), facts({ access }), false)?.decision, "deny", command);
+        }
+      }
+    });
+
+    ok("платные режимы закрыты для Monitor, Skill и файловых инструментов", () => {
+      for (const access of LEVELS) for (const call of [
+        { name: "Monitor", input: { command: "claude ultrareview" } },
+        { name: "Skill", input: { skill: "code-review", args: "ultra" } },
+        { name: "Write", input: { file_path: ".claude/settings.json", content: '{"fastMode":true}' } },
+        { name: "MultiEdit", input: { file_path: "~/.codex/config.toml", edits: [{ new_string: 'service_tier="priority"' }] } },
+        { name: "Write", input: { file_path: "C:/Work/antigravity/settings.json", content: '{"useG1Credits":true}' } },
+      ]) {
+        const v = decide(call, facts({ access }));
+        assert.ok(v.do === "answer" && v.result.behavior === "deny");
+        assert.equal(preGate(call, facts({ access }), false)?.decision, "deny");
+      }
+    });
+
     ok("решение по уровню: push на Турбо — строкой в ленте, на Обычном и Авто — карточка; разведке на Турбо — карточка", () => {
       const push = bash("git push origin main");
       const v = LEVELS.map((access) => decide(push, facts({ access })));
@@ -310,6 +349,52 @@ export async function access() {
       assert.ok(write.do === "answer" && write.result.behavior === "deny");
     });
 
+    ok("вход издалека закрыт агенту: внешнее имя, порты слушателя и Caddy, адреса управления и папка remote/ — командой, файлом, поиском и страницей; соседнее имя, git remote и журналы запусков — нет", () => {
+      setOutside("https://panel.xn--e1afmkfd.example");
+      try {
+        const data = paths.data.replace(/\\/g, "/");
+        for (const cmd of [
+          "curl https://panel.xn--e1afmkfd.example/auth/state", "curl -H 'Host: PANEL.xn--e1afmkfd.example' http://1.2.3.4", "curl https://panel.пример.example/", "curl https://p%61nel.xn--e1afmkfd.example/",
+          `curl http://127.0.0.1:${GATE_PORT}/auth/`, `curl -k https://localhost:${CADDY_PORT}/`, "curl -X POST http://x/api/remote/pair",
+        ]) assert.ok(ownerReasons(cmd).includes(CORE_RULE), cmd);
+        // Тот же путь, записанный иначе: кавычка посреди пути, шаблон вместо имени, свой диск через сеть и служебной приставкой
+        const [disk, tail] = [paths.data[0]!, paths.data.slice(2)];
+        const spelled = [`cat "$LOCALAPPDATA"/Jarvis/r*/v*`, `cat "$LOCALAPPDATA"/'Jarvis'/remote/key`, `cat "$LOCALAPPDATA"/J*/r*/v*`, `cat "$LOCALAPPDATA"/Jarvis/v*`, `cat "$LOCALAPPDATA"/Jarvis/"vault".json`, `cat "//localhost/${disk}$${tail.replace(/\\/g, "/")}/remote/key"`];
+        const files = [`\\\\localhost\\${disk}$`, `//localhost/${disk}$`, `\\\\127.0.0.1\\${disk}$`, `\\\\${os.hostname()}\\${disk}$`, `\\\\?\\${disk}:`, `\\\\.\\${disk}:`, `\\\\?\\UNC\\localhost\\${disk}$`].map((root) => `${root}${tail}`);
+        const readRemote = [`cat "${data}/remote/log.jsonl"`, 'cat "$LOCALAPPDATA/Jarvis/remote/key"', 'cd "$LOCALAPPDATA/Jarvis" && cat remote/key', 'cd "$LOCALAPPDATA/Jarvis/runs" && cat ../remote/key', 'cp -r "$LOCALAPPDATA/Jarvis/remote" .'];
+        for (const cmd of readRemote) assert.ok(ownerReasons(cmd).includes(VAULT_RULE), cmd);
+        const calls = [
+          ...["curl https://panel.xn--e1afmkfd.example/", `grep -r totp "${data}"`, `cat "${data}"/*/key`, ...spelled, ...readRemote].map(bash),
+          ...files.flatMap((dir) => [{ name: "Read", input: { file_path: `${dir}\\remote\\log.jsonl` } }, { name: "Grep", input: { path: dir, pattern: "totp" } }, { name: "Read", input: { file_path: `${dir}\\vault.json` } }]),
+          // общая папка чужого вида: к букве диска не привести, узнаётся по тексту, в сеть ядро не идёт
+          { name: "Read", input: { file_path: "\\\\pc.example\\Users\\u\\AppData\\Local\\Jarvis\\remote\\log.jsonl" } },
+          { name: "WebFetch", input: { url: "https://panel.xn--e1afmkfd.example/auth/", prompt: "p" } },
+          { name: "Read", input: { file_path: path.join(paths.data, "remote", "log.jsonl") } },
+          { name: "Glob", input: { path: path.join(paths.data, "remote"), pattern: "**" } },
+          { name: "Grep", input: { path: paths.data, pattern: "totp" } },
+          { name: "Grep", input: { path: path.dirname(paths.data), pattern: "totp", glob: "*.json" } },
+        ];
+        for (const call of calls) {
+          const v = decide(call, facts({ access: "turbo" }));
+          assert.ok(v.do === "answer" && v.result.behavior === "deny", JSON.stringify(call));
+          assert.equal(decide(call, facts({ access: "auto" })).do, "card", JSON.stringify(call));
+        }
+        for (const cmd of ["curl https://panel2.xn--e1afmkfd.example/", "curl https://my-panel.xn--e1afmkfd.example.org/", "git remote -v", "cat remote/key", "curl http://127.0.0.1:4990/api/remote"]) assert.deepEqual(ownerReasons(cmd), [], cmd);
+        // Запись в настройки Claude Code тем же обходным путём — своё правило, а чужой компьютер остаётся чужим
+        assert.equal(decide({ name: "Write", input: { file_path: `\\\\localhost\\${paths.claudeDir[0]}$${paths.claudeDir.slice(2)}\\settings.json`, content: "{}" } }, facts({ access: "turbo" })).do === "answer", true);
+        assert.equal(preGate({ name: "Write", input: { file_path: `\\\\localhost\\${paths.claudeDir[0]}$${paths.claudeDir.slice(2)}\\settings.json`, content: "{}" } }, facts({ access: "turbo" }), false)?.decision, "deny");
+        assert.equal(ownDisk("\\\\nas\\C$\\x"), "\\\\nas\\C$\\x");
+        for (const cmd of [`ls "$LOCALAPPDATA"/ms-playwright/*/x`, `cat "$LOCALAPPDATA"/Temp/*/*.log`]) assert.deepEqual(ownerReasons(cmd), [], cmd);
+        for (const call of [bash(`grep -r x "${data}/runs"`), bash(`cat "${data}"/runs/*.json`), bash(`cat "${data}/leads.json"`), { name: "Grep", input: { path: path.join(paths.data, "runs"), pattern: "x" } }]) {
+          const v = decide(call, facts({ access: "auto" }));
+          assert.ok(v.do === "answer" && v.result.behavior === "allow", JSON.stringify(call));
+        }
+      } finally {
+        setOutside(null);
+      }
+      assert.deepEqual(ownerReasons("curl https://panel.xn--e1afmkfd.example/"), []);
+    });
+
     ok("инструмент MCP, о котором спросил режим, — карточка на Обычном и Авто, на Турбо — без вопроса; прочий вопрос режима на Авто — без вопроса", () => {
       const mail = { name: "mcp__gmail__send_email", input: { to: "a@b.c", body: "привет" } };
       assert.deepEqual(LEVELS.map((access) => decide(mail, facts({ access })).do), ["card", "card", "answer"]);
@@ -318,7 +403,7 @@ export async function access() {
     });
 
     ok("доверие «серверы» из базы Обычного действует только на Обычном: на Авто правка сервера — карточка", () => {
-      const ssh = bash("ssh fi 'systemctl restart nginx'");
+      const ssh = bash("ssh srv 'systemctl restart nginx'");
       const trusted = { normal: { ...NORMAL_DEFAULT, servers: true } };
       const n = decide(ssh, facts({ access: "normal", ...trusted }));
       assert.ok(n.do === "answer" && n.result.behavior === "allow");
@@ -328,10 +413,10 @@ export async function access() {
     ok("удаление на сервере через ssh — правило сервера, а не нераскрытое удаление: Обычный — карточка «серверы» или доверие, Авто — карточка, Турбо — без вопроса", () => {
       const remote = [
         bash("ssh root@203.0.113.5 'rm -f /root/service-creds.txt'"),
-        bash("ssh fi 'rm -rf /root/cl-check'"),
-        bash("ssh -p 2222 -o BatchMode=yes fi rm -rf /root/cl-check"),
-        ps("ssh fi 'rm -rf /root/cl-check'"),
-        bash("ssh fi bash -s <<'EOF'\nrm -rf /root/cl-check\nEOF"),
+        bash("ssh srv 'rm -rf /root/old-check'"),
+        bash("ssh -p 2222 -o BatchMode=yes srv rm -rf /root/old-check"),
+        ps("ssh srv 'rm -rf /root/old-check'"),
+        bash("ssh srv bash -s <<'EOF'\nrm -rf /root/old-check\nEOF"),
       ];
       for (const c of remote) {
         const cmd = c.input.command;
@@ -350,19 +435,19 @@ export async function access() {
 
     ok("ssh рядом с локальным удалением и ssh на эту же машину: удаление остаётся локальным; push и хранилище рядом — как раньше", () => {
       // локальное удаление рядом с ssh: правило удаления на месте, относительный путь без cd — нераскрытая цель на любом уровне
-      const near = bash(`rm -rf "C:/jarvis-check-nothing-here" && ssh fi 'rm -rf /root/x'`);
+      const near = bash(`rm -rf "C:/jarvis-check-nothing-here" && ssh srv 'rm -rf /root/x'`);
       assert.deepEqual(ownerReasons(near.input.command), [DELETE_RULE, SSH_RULE]);
       const nv = decide(near, facts({ access: "normal" }));
       assert.ok(nv.do === "card" && !nv.grant, "два правила — карточка без кнопки «до конца запуска»");
-      for (const c of [bash("ssh fi 'ls' && rm -rf rel-dir"), bash("ssh localhost 'rm -rf /c/Users/x'"), bash("ssh 127.0.0.1 rm -rf /c/Users/x"), bash(`ssh fi "rm -rf $(pwd)"`)])
+      for (const c of [bash("ssh srv 'ls' && rm -rf rel-dir"), bash("ssh localhost 'rm -rf /c/Users/x'"), bash("ssh 127.0.0.1 rm -rf /c/Users/x"), bash(`ssh srv "rm -rf $(pwd)"`)])
         for (const access of LEVELS) assert.deepEqual(preGate(c, facts({ access }), false), { decision: "deny", reason: UNRESOLVED_DELETE }, `${access}: ${c.input.command}`);
       // push рядом с удалением на сервере — карточка без кнопки; путь к хранилищу в удалённой команде на Турбо — отказ
-      const push = decide(bash("ssh fi 'rm -rf /root/x' && git push"), facts({ access: "normal" }));
+      const push = decide(bash("ssh srv 'rm -rf /root/x' && git push"), facts({ access: "normal" }));
       assert.ok(push.do === "card" && push.rule === `${PUSH_RULE}, ${SSH_RULE}` && !push.grant);
-      const vault = decide(bash("ssh fi 'rm -rf /srv/vault.json'"), facts({ access: "turbo" }));
+      const vault = decide(bash("ssh srv 'rm -rf /srv/vault.json'"), facts({ access: "turbo" }));
       assert.ok(vault.do === "answer" && vault.result.behavior === "deny" && vault.result.message === fuseDeny(`${SSH_RULE}, ${VAULT_RULE}`));
       // ssh на чтение — как раньше
-      const read = decide(bash("ssh fi 'ls /root'"), facts({ access: "auto" }));
+      const read = decide(bash("ssh srv 'ls /root'"), facts({ access: "auto" }));
       assert.ok(read.do === "answer" && read.line?.label.startsWith("ssh, только чтение"));
     });
 
@@ -372,7 +457,7 @@ export async function access() {
     const { sessions, q } = multiSdk();
     const c = new Control({
       emit: () => undefined, projects: () => [{ id: "doc:acc", name: "Acc", path: proj, kind: "documents", status: "pinned" }] as any[],
-      liveState: () => ({}), searchSessions: () => "", buildPages: async () => "", onRateLimit: () => undefined,
+      ...emptyServices,
       settings: () => cur, applySettings: async (p: any) => (cur = { ...cur, ...p }), query: q, persist: false, reportGapMs: 0,
     } as any);
     const opts = () => ({ signal: new AbortController().signal });

@@ -14,8 +14,11 @@
 // - ask_question кончает ход вопросом в тексте ответа: вызов остаётся без ответа.
 import fs from "node:fs";
 import type { Options, SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
+import { tempEnv } from "../../run-temp.ts";
 import { randomUUID } from "node:crypto";
 import { turnProblem } from "../../admission.ts";
+import type { Capture, Catalog } from "../../capabilities.ts";
+import { compactRequests } from "../../session-tools.ts";
 import { settingRoots } from "../../owned.ts";
 import { CATALOG, defaultFamily, defaultLevel, type Family } from "../../antigravity/models.ts";
 import { envRef, exitText, killTree, lastWords, PROGRAM, programEnv, programReady, start, troubleOf, type ProgramDeps } from "../../antigravity/program.ts";
@@ -44,6 +47,7 @@ const CONTINUE_MAX = 20;
 /** Напоминание в ходе-отчёте, когда модель всё же вызвала инструмент: вместо «продолжай задачу без него». */
 export const WRAP_AGAIN = "Сообщение ядра Jarvis: инструменты в этом ходе закрыты, работу не продолжай. Одним сообщением напиши отчёт по тому, что уже видел: что сделано, что осталось.";
 export interface SessionCtx {
+  capture?: Capture;
   d: ProgramDeps;
   /** Папка настроек движка и временная папка системы (подменяются в проверках). */
   dir: string;
@@ -62,6 +66,18 @@ export interface SessionCtx {
   cancelWaitMs?: number;
   /** Канал инструментов ядра (core/tools/pipe.ts). Подмена в проверках; по умолчанию — общий канал процесса ядра. */
   pipe?: ToolPipe;
+}
+
+/** ACP называет отдельно список семей и список уровней сессии, без таблицы «семья → уровни». */
+export function sessionCatalog(options: unknown, commands: unknown): Catalog | null {
+  if (!Array.isArray(options) || !Array.isArray(commands) || !commands.length) return null;
+  const models = options.find(o => o?.id === "model")?.options;
+  const levels = options.find(o => o?.id === "thought_level")?.options;
+  if (!Array.isArray(models) || !Array.isArray(levels) || !levels.length || !models.every(m => m?.value && m.name)) return null;
+  return {
+    models: models.filter(m => CATALOG.offered(m.value)).map(m => ({ id: m.value, title: m.name, levels: [], speeds: [] })),
+    sessionLevels: levels.map(l => l?.value), commands: commands.map(c => c?.name), methods: [],
+  };
 }
 
 /**
@@ -88,9 +104,18 @@ async function coreServers(options: Options, pipe: ToolPipe, call: Pick<PipeOpen
 }
 
 const CANCELLED = { outcome: { outcome: "cancelled" } };
+/**
+ * Отказ программы взять сообщение в ход, который ждёт ответа на разрешение (agy 1.5.30 и 1.6.4, запуски 15 и 28.12.2026): «Can't add
+ * this prompt to session …: the running prompt is waiting for a permission or question answer; answer it …, then send this
+ * prompt again». Порядок записи этого не исключает: свой запрос программа могла уже отправить, а ответ — ещё не учесть.
+ */
+const BUSY = /running prompt is waiting for a permission/i;
 
 /** proc — учёт ресурсов (core/resources.ts): корень дерева процессов agy, когда поднят и когда вышел. */
 export function openSession(p: { prompt: AsyncIterable<SDKUserMessage>; options: Options; proc?: EngineProcHooks }, ctx: SessionCtx): EngineSession {
+  let commands: { name: string; description: string; argumentHint: string }[] = [];
+  let contextUsed = 0;
+  const early = new Map<string, typeof commands>();
   const { options } = p;
   const cwd = options.cwd ?? process.cwd();
   const maxSteps = options.maxTurns ?? 150;
@@ -99,6 +124,13 @@ export function openSession(p: { prompt: AsyncIterable<SDKUserMessage>; options:
 
   let acp: Acp | null = null;
   let sessionId = "";
+  let catalog: { version: unknown; options: unknown } | undefined;
+  let catalogCommands: { session: unknown; list: unknown } | undefined;
+  const report = () => {
+    const info = catalog, update = catalogCommands;
+    if (info && update && update.session === sessionId)
+      void ctx.capture?.(info.version, () => sessionCatalog(info.options, update.list));
+  };
   let feed = new Feed(emit, []);
   /** Инструменты ядра запуска (mcp__<сервер>__<имя>): их запрос разрешения пропускается, решает ядро в канале. */
   let core = new Set<string>();
@@ -113,19 +145,25 @@ export function openSession(p: { prompt: AsyncIterable<SDKUserMessage>; options:
   /** Процесс снят или снимается: дальше ничего не отправляется и не отдаётся. */
   let dead = false;
   let inputDone = false;
-  /** Сообщения запуску, которые модель ещё не получила. */
+  /** Сообщения запуску, которые модель ещё не получила. Без message — подсказка ядра к идущему ходу. */
   type Queued = { content: unknown; message?: SDKUserMessage };
   let queue: Queued[] = [];
+  /** Подсказки, которых модель не увидела до конца хода: их забирает Run (unheard), сами они хода не начинают. */
+  let late: string[] = [];
   /** Сообщения, которые прервали до готовности сессии: модели они не уходят, ход закрывается после подъёма. */
   let dropped: Queued[] = [];
   const ids = (batch: Queued[]) => batch.flatMap((b) => (b.message?.uuid ? [b.message.uuid] : []));
-  // session/prompt вытесняет прежний запрос. Подтверждать можно только тот, на который пришёл ответ.
-  let currentAttempts: string[] = [];
+  /** Отправленный session/prompt; mid — послан в идущий ход. Подтверждать можно только тот, на который пришёл ответ. */
+  type Prompt = { batch: Queued[]; attempts: string[]; mid: boolean };
+  /** Запрос, по которому идёт ход: ответ на любой другой — не итог. */
+  let running: Prompt | null = null;
+  /** Послан в идущий ход, и программа ещё не сказала, взяла его (тогда running вытеснен) или отклонила. */
+  let offered: Prompt | null = null;
+  /** Программа отклонила сообщение, потому что ждёт ответа на разрешение: снова — после её следующего шага (moved). */
+  let declined = false;
   let accepted: string[] = [];
   /** Идёт ход: отправлен запрос, итога по нему Run ещё не получил. */
   let active = false;
-  /** Номер последнего session/prompt: ответ на любой более ранний — вытесненный, а не итог. */
-  let seq = 0;
   let turnStarted = 0;
   let steps = 0;
   /** Лимит шагов исчерпан: ход отменён движком. */
@@ -178,13 +216,22 @@ export function openSession(p: { prompt: AsyncIterable<SDKUserMessage>; options:
     return new SignInError("Gemini", text);
   };
 
+  /** Отложить подсказки, про которые программа не ответила, что взяла их: дальше их отдаёт только unheard. */
+  const setAside = () => {
+    late.push(...[...(offered?.batch ?? []), ...queue].filter((c) => !c.message).map((c) => String(c.content)));
+    if (offered) offered.batch = offered.batch.filter((c) => c.message);
+    queue = queue.filter((c) => c.message);
+  };
+
   const result = (subtype: "success" | "error_max_turns" | "error_during_execution", error?: string) => {
     if (cancelTimer) clearTimeout(cancelTimer);
     cancelTimer = null;
     feed.closeText(outTokens);
     feed.settle(subtype === "success" ? "Ход закончен: ответа на этот вызов программа не дала" : "Вызов отменён", subtype !== "success");
     emit({ type: "result", subtype, is_error: subtype !== "success" || !!error, ...(error ? { result: error } : {}), duration_ms: Date.now() - turnStarted, num_turns: steps, session_id: sessionId, usage: { output_tokens: outTokens }, ...(accepted.length ? { user_message_uuids: accepted } : {}) });
-    currentAttempts = [];
+    setAside();
+    running = offered = null;
+    declined = false;
     accepted = [];
     active = false;
     steps = 0;
@@ -199,10 +246,51 @@ export function openSession(p: { prompt: AsyncIterable<SDKUserMessage>; options:
     else pump();
   };
 
-  const sendPrompt = (blocks: unknown[], attempts: string[] = []) => {
-    if (currentAttempts.length) emit({ type: "delivery", attempts: currentAttempts, state: "uncertain" });
-    currentAttempts = attempts;
-    const mine = ++seq;
+  /** Ход кончился сбоем, а не ответом: слова программы — не реплика и не итог, Run разбирает такой ход как сбой запроса. */
+  const failTurn = (words: string) => {
+    const text = `API Error: ${words}`;
+    feed.closeText();
+    emit({ type: "assistant", isApiErrorMessage: true, message: { id: `agy-error-${randomUUID()}`, content: [{ type: "text", text }] } });
+    result("success", text);
+  };
+
+  /** Посланное в ход взято, прежний запрос вытеснен: дошло ли его сообщение до модели, программа не сказала. */
+  const take = () => {
+    if (running?.attempts.length) emit({ type: "delivery", attempts: running.attempts, state: "uncertain" });
+    running = offered;
+    offered = null;
+  };
+
+  /** Запрос хода кончился. Накопленное людьми продолжает ход; подсказка ядра одна его не продолжает: ответ уже готов. */
+  const goOn = () => {
+    running = null;
+    declined = false;
+    if (over) return result("error_max_turns");
+    if (cancelled) return result("error_during_execution");
+    // Ход-отчёт: модель всё же вызвала инструмент — один раз напомнить «только текст», без «продолжай задачу»; второй раз — конец хода
+    if (wrapUp && !inputDone) {
+      wrapUp = false;
+      if (!wrapAsked) {
+        wrapAsked = true;
+        denied = [];
+        return sendPrompt([{ type: "text", text: WRAP_AGAIN }]);
+      }
+    }
+    // Отказ оборвал ход: модель узнаёт о нём следующим сообщением и продолжает без отклонённого действия
+    if (denied.length && continues < CONTINUE_MAX && !inputDone) {
+      continues++;
+      const what = denied.map((t) => `— ${t}`).join("\n");
+      denied = [];
+      return sendPrompt([{ type: "text", text: `Сообщение ядра Jarvis, а не новое поручение. Действие отклонено и не выполнено:\n${what}\nНе повторяй его и не обходи другим способом. Продолжай задачу без него; если без него нельзя — закончи и назови в отчёте, что отклонено.` }]);
+    }
+    if (queue.some((c) => c.message)) return pump();
+    result("success");
+  };
+
+  const sendPrompt = (blocks: unknown[], batch: Queued[] = [], beforeCompact?: number) => {
+    const mine: Prompt = { batch, attempts: ids(batch), mid: !!running };
+    if (running) offered = mine;
+    else running = mine;
     if (!active) {
       active = true;
       turnStarted = Date.now();
@@ -210,64 +298,77 @@ export function openSession(p: { prompt: AsyncIterable<SDKUserMessage>; options:
     acp!.request<{ stopReason?: unknown; usage?: { outputTokens?: unknown; thoughtTokens?: unknown } }>("session/prompt", { sessionId, prompt: blocks }, 0).then(
       (res) => {
         for (const n of [res?.usage?.outputTokens, res?.usage?.thoughtTokens]) if (typeof n === "number" && n > 0) outTokens += n;
+        if (dead) return;
         // Ответ на вытесненный запрос — не конец хода: работа идёт дальше под следующим запросом
-        if (dead || mine !== seq) return;
+        if (mine === running && offered) {
+          take();
+          return pump();
+        }
+        if (mine === offered) take();
+        if (mine !== running) return;
         if (over) return result("error_max_turns");
         if (cancelled) return result("error_during_execution");
-        if (res?.stopReason === "max_turn_requests") return result("error_max_turns");
-        if (res?.stopReason !== "end_turn") return result("error_during_execution");
-        if (attempts.length) {
-          emit({ type: "delivery", attempts, state: "accepted" });
-          accepted.push(...attempts);
-          currentAttempts = [];
+        const stop = String(res?.stopReason ?? "");
+        if (stop === "max_turn_requests") return result("error_max_turns");
+        // Объяснения к причине остановки протокол не несёт (ACP: refusal, max_tokens): наружу идёт само её имя
+        if (stop === "refusal") emit({ type: "failure", kind: "policy", text: "" });
+        if (stop && stop !== "end_turn" && stop !== "cancelled") return failTurn(`stopReason: ${stop}`);
+        if (stop !== "end_turn") return result("error_during_execution");
+        if (beforeCompact && contextUsed < beforeCompact) emit({ type: "system", subtype: "compact_boundary" });
+        if (mine.attempts.length) {
+          emit({ type: "delivery", attempts: mine.attempts, state: "accepted" });
+          accepted.push(...mine.attempts);
         }
-        // Ход-отчёт: модель всё же вызвала инструмент — один раз напомнить «только текст», без «продолжай задачу»; второй раз — конец хода
-        if (wrapUp && !inputDone) {
-          wrapUp = false;
-          if (!wrapAsked) {
-            wrapAsked = true;
-            denied = [];
-            return sendPrompt([{ type: "text", text: WRAP_AGAIN }]);
-          }
-        }
-        // Отказ оборвал ход: модель узнаёт о нём следующим сообщением и продолжает без отклонённого действия
-        if (denied.length && continues < CONTINUE_MAX && !inputDone) {
-          continues++;
-          const what = denied.map((t) => `— ${t}`).join("\n");
-          denied = [];
-          return sendPrompt([{ type: "text", text: `Сообщение ядра Jarvis, а не новое поручение. Действие отклонено и не выполнено:\n${what}\nНе повторяй его и не обходи другим способом. Продолжай задачу без него; если без него нельзя — закончи и назови в отчёте, что отклонено.` }]);
-        }
-        if (queue.length) return pump();
-        result("success");
+        goOn();
       },
       (e: Error) => {
-        if (dead || mine !== seq) return;
-        // Запрос к модели не прошёл (лимит, сеть, вход): это не реплика и не итог — Run разбирает такой ход как сбой запроса
-        const text = `API Error: ${troubled(e.message, e.message).message}`;
-        feed.closeText();
-        emit({ type: "assistant", isApiErrorMessage: true, message: { id: `agy-error-${mine}`, content: [{ type: "text", text }] } });
-        result("success", text);
+        if (dead || (mine !== running && mine !== offered)) return;
+        // Сообщение не взято, а прежний запрос идёт дальше: это не сбой хода, пачка возвращается в очередь
+        if (mine.mid && BUSY.test(e.message)) {
+          queue.unshift(...mine.batch);
+          // Прежний запрос успел кончиться раньше, чем пришёл отказ
+          if (mine === running) return goOn();
+          offered = null;
+          declined = true;
+          return;
+        }
+        // Лимит, сеть, вход или отказ самой программы принять сообщение: чем это было, видно только по её словам
+        failTurn(troubled(e.message, e.message).message);
       },
     );
   };
 
-  /** Отправить накопленные сообщения. Посреди хода это вытесняет идущий запрос; при открытом запросе разрешения — ждёт его. */
+  /**
+   * Отправить накопленные сообщения. Посреди хода это вытесняет идущий запрос. Пока программа ждёт ответа на разрешение
+   * (открытая карточка или ответ, который ещё не записан), сообщение придержано: она бы его отклонила.
+   */
   function pump() {
-    if (!ready || dead || !queue.length || asking.size || over || cancelled) return;
+    if (!ready || dead || !queue.length || asking.size || acp?.awaited || offered || declined || over || cancelled) return;
     const blocks = queue.flatMap((c) => promptBlocks(c.content));
+    // ACP не понимает client_composed. Не даём ему принять строку владельца за команду.
+    const first = blocks[0];
+    if (first?.type === "text" && typeof first.text === "string" && /^\s*\//.test(first.text)) first.text = "Текст сообщения:\n" + first.text;
     const messages = queue.flatMap((c) => c.message ? [c.message] : []);
-    const attempts = ids(queue);
+    const batch = queue;
     queue = [];
     const refusal = !active && turnProblem(messages);
     if (refusal) {
+      const attempts = ids(batch);
       if (attempts.length) emit({ type: "delivery", state: "rejected", attempts });
       turnStarted = Date.now();
-      const text = `API Error: ${refusal}`;
-      emit({ type: "assistant", isApiErrorMessage: true, message: { id: `agy-error-${++seq}`, content: [{ type: "text", text }] } });
-      return result("success", text);
+      return failTurn(refusal);
     }
-    sendPrompt(blocks, attempts);
+    if (messages.length === 1 && compactRequests.has(messages[0]!)) {
+      if (!commands.some(c => c.name === "compact")) return result("error_during_execution");
+      return sendPrompt([{ type: "text", text: "/compact" }], batch, contextUsed);
+    }
+    sendPrompt(blocks, batch);
   }
+  /** Программа получила ответ или сделала шаг: отклонённое сообщение можно предложить ей снова. */
+  const moved = () => {
+    declined = false;
+    pump();
+  };
 
   const cancelTurn = () => {
     if (!active || !acp) return;
@@ -278,7 +379,6 @@ export function openSession(p: { prompt: AsyncIterable<SDKUserMessage>; options:
     cancelTimer = setTimeout(() => {
       cancelTimer = null;
       if (dead || !active) return;
-      seq++;
       result(over ? "error_max_turns" : "error_during_execution");
     }, ctx.cancelWaitMs ?? 20e3);
     cancelTimer.unref();
@@ -290,7 +390,10 @@ export function openSession(p: { prompt: AsyncIterable<SDKUserMessage>; options:
       for (const hook of group.hooks) {
         const made = await hook({ hook_event_name: "PostToolUse", tool_name: name, tool_input: {}, session_id: sessionId, cwd } as never, id, { signal: new AbortController().signal }).catch(() => null);
         const extra = (made as { hookSpecificOutput?: { additionalContext?: unknown } } | null)?.hookSpecificOutput?.additionalContext;
-        if (typeof extra === "string" && extra && !dead) {
+        if (typeof extra !== "string" || !extra) continue;
+        // Ход успел кончиться, пока перехват отвечал: нового хода подсказка не начинает
+        if (dead || !active) late.push(extra);
+        else {
           queue.push({ content: extra });
           pump();
         }
@@ -360,8 +463,8 @@ export function openSession(p: { prompt: AsyncIterable<SDKUserMessage>; options:
       // Сбой обработчика отказа не ослабляет
       return pick("reject_once");
     } finally {
+      // Накопленное уйдёт из answered: здесь ответ программе ещё не записан, и сообщение его обогнало бы
       asking.delete(abort);
-      pump();
     }
   };
 
@@ -428,15 +531,28 @@ export function openSession(p: { prompt: AsyncIterable<SDKUserMessage>; options:
     feed = new Feed(emit, servers);
     if (badPath(cwd)) throw new Error("Движок Antigravity не запущен: папки проекта нет.");
     spawnedAt = Date.now();
-    const child = start(ctx.d, ACP_LINE, cwd, { ...env, [DIR_VAR]: ctx.dir });
+    const child = start(ctx.d, ACP_LINE, cwd, { ...env, ...tempEnv(options.env?.TEMP), [DIR_VAR]: ctx.dir });
     // Корень дерева процессов запуска — в учёт ресурсов сразу после порождения (как у Claude Code); выход — один раз, из exit
     const pid = child.pid;
     if (pid !== undefined) p.proc?.spawned(pid);
     acp = new Acp(child, {
       request: (method, params) => (method === "session/request_permission" && params.sessionId === sessionId ? permission(params) : Promise.reject(new Error("не поддерживается"))),
       notify: (method, params) => {
-        if (dead || method !== "session/update" || params.sessionId !== sessionId) return;
+        if (dead || method !== "session/update") return;
         const u = (params.update && typeof params.update === "object" ? params.update : {}) as Record<string, unknown>;
+        if (u.sessionUpdate === "available_commands_update" && Array.isArray(u.availableCommands)) {
+          catalogCommands = { session: params.sessionId, list: u.availableCommands };
+          report();
+          const rows = u.availableCommands.flatMap((c) => typeof c?.name === "string"
+            ? [{ name: c.name.replace(/^\//, ""), description: String(c.description ?? ""), argumentHint: "" }] : []);
+          if (!sessionId) early.set(String(params.sessionId), rows);
+          else if (params.sessionId === sessionId) {
+            commands = rows;
+            emit({ type: "commands" });
+          }
+          return;
+        }
+        if (params.sessionId !== sessionId) return;
         // Вне хода событие в ленту не идёт: Run принял бы его за ход, который программа начала сама, и ждал бы итога,
         // которого не будет. Растяжка остаётся: действие, завершённое без запроса к ядру, останавливает запуск и тут.
         if (!active) {
@@ -446,9 +562,16 @@ export function openSession(p: { prompt: AsyncIterable<SDKUserMessage>; options:
           return;
         }
         if (u.sessionUpdate === "agent_message_chunk") feed.chunk(String((u.content as { text?: unknown } | undefined)?.text ?? ""));
-        else if (u.sessionUpdate === "tool_call" || u.sessionUpdate === "tool_call_update") onCall(u);
-        else if (u.sessionUpdate === "usage_update") {
+        else if (u.sessionUpdate === "agent_thought_chunk") feed.think(String((u.content as { text?: unknown } | undefined)?.text ?? ""));
+        else if (u.sessionUpdate === "tool_call" || u.sessionUpdate === "tool_call_update") {
+          onCall(u);
+          moved();
+        } else if (u.sessionUpdate === "usage_update") {
           feed.context(u.used);
+          if (typeof u.used === "number" && u.used > 0) {
+            contextUsed = u.used;
+            emit({ type: "context", used: u.used });
+          }
           if (typeof u.size === "number" && u.size > 0 && u.size !== window) {
             window = u.size;
             ctx.onWindow(model, window);
@@ -456,19 +579,23 @@ export function openSession(p: { prompt: AsyncIterable<SDKUserMessage>; options:
           }
         }
       },
+      answered: moved,
       exit: (code, stderr) => {
         if (pid !== undefined) p.proc?.exited(pid);
         finish(troubled(stderr, exitText(code, stderr)));
       },
     });
-    await acp.request("initialize", { protocolVersion: 1, clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false } });
+    const init = await acp.request<{ agentInfo?: { version?: unknown } }>("initialize", { protocolVersion: 1, clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false } });
     const prompt = options.systemPrompt;
     const append = prompt && typeof prompt === "object" && !Array.isArray(prompt) && "append" in prompt && typeof prompt.append === "string" ? prompt.append.trim() : "";
     const params = { cwd, mcpServers: made.acp, ...(append ? { _meta: { antigravity: { systemPrompt: { append } } } } : {}) };
+    type Session = { sessionId?: unknown; configOptions?: unknown; _meta?: { antigravity?: { tier?: { name?: unknown } } } };
     const session = options.resume
-      ? await acp.request<{ sessionId?: unknown; _meta?: { antigravity?: { tier?: { name?: unknown } } } }>("session/resume", { sessionId: options.resume, ...params })
-      : await acp.request<{ sessionId?: unknown; _meta?: { antigravity?: { tier?: { name?: unknown } } } }>("session/new", params);
+      ? await acp.request<Session>("session/resume", { sessionId: options.resume, ...params })
+      : await acp.request<Session>("session/new", params);
     sessionId = options.resume ?? String(session?.sessionId ?? "");
+    commands = early.get(sessionId) ?? commands;
+    early.clear();
     if (dead) return;
     if (!sessionId) throw new Error("Программа не назвала идентификатор сессии.");
     // Нет тарифа подписки — программа работает не на подписке владельца (ключ API, другой вход): как apiKeySource у Claude Code
@@ -479,6 +606,8 @@ export function openSession(p: { prompt: AsyncIterable<SDKUserMessage>; options:
     emit({ type: "system", subtype: "init", session_id: sessionId, apiKeySource: typeof tier === "string" && tier ? "none" : "Antigravity без тарифа подписки", effort: level || null });
     if (typeof tier !== "string" || !tier) return finish();
     ctx.signedIn(true);
+    catalog = { version: init?.agentInfo?.version, options: session?.configOptions };
+    report();
     await config("model", model);
     if (level) await config("thought_level", level);
     await config("mode", options.permissionMode === "plan" ? "plan" : "default");
@@ -521,6 +650,13 @@ export function openSession(p: { prompt: AsyncIterable<SDKUserMessage>; options:
 
   return {
     [Symbol.asyncIterator]: () => out[Symbol.asyncIterator](),
+    supportedCommands: async () => commands,
+    canCompact: () => commands.some(c => c.name === "compact"),
+    mcpServerStatus: async () => servers.map(name => ({ name, status: "unknown" as const })),
+    unheard() {
+      setAside();
+      return late.splice(0);
+    },
     async interrupt() {
       if (dead) return;
       // Программа ещё поднимается: прерванное не уходит модели, а сообщения после прерывания идут как обычно
@@ -531,7 +667,8 @@ export function openSession(p: { prompt: AsyncIterable<SDKUserMessage>; options:
     },
     close: () => finish(),
     async setPermissionMode(mode) {
-      if (ready && !dead) await config("mode", mode === "plan" ? "plan" : "default").catch(() => undefined);
+      if (ready && !dead) await config("mode", mode === "plan" ? "plan" : "default");
+      return undefined;
     },
     async setModel(next) {
       if (!ready || dead) throw new Error("Сессия ещё не готова к смене модели или уже закрыта.");
@@ -545,9 +682,9 @@ export function openSession(p: { prompt: AsyncIterable<SDKUserMessage>; options:
       effort = next;
       const level = levelFor();
       if (!ready || dead || !level) return;
-      const set = await config("thought_level", level).then(() => true, () => false);
+      await config("thought_level", level);
       // Новый уровень — повторным init, как Claude Code у хостов Remote Control: последнее init-сообщение главнее
-      if (set && !dead) emit({ type: "system", subtype: "init", session_id: sessionId, apiKeySource: "none", effort: level });
+      if (!dead) emit({ type: "system", subtype: "init", session_id: sessionId, apiKeySource: "none", effort: level });
     },
   };
 }

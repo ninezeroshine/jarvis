@@ -68,6 +68,29 @@ export function maskVault(s: string): string {
   return out;
 }
 
+/** Сколько знаков в конце текста — начало значения хранилища, которое ещё не пришло целиком; короче пяти знаков не в счёт. */
+export function vaultPart(s: string): number {
+  let n = 0;
+  for (const v of exact) for (let k = Math.min(v.length - 1, s.length); k > Math.max(n, 4); k--) if (s.endsWith(v.slice(0, k))) n = k;
+  return n;
+}
+
+/** Ссылка на переменную окружения вместо самого значения: %NAME%, $NAME, ${NAME}, $env:NAME. */
+const ENV_REF = /%\w+%|\$\{\w+\}|\$(?:env:)?\w+/gi;
+/** Ключ в тексте команды там, где правила истории его не ждут: OPENAI_API_KEY=…, --token …, логин с паролем в адресе. */
+const COMMAND_SECRETS = [
+  /(?:token|password|passwd|passphrase|pwd|secret|(?:api|access|secret|private|auth)[_-]?key|пароль|токен|ключ)=["']?[^\s"'&|<>]{6,}/i,
+  /[A-Z0-9_]KEY=["']?[^\s"'&|<>]{6,}/,
+  /(?:^|\s)--?[\w-]*(?:token|password|passwd|passphrase|secret|api-?key|access-?key)\s+["']?(?!-)[^\s"'&|<>]{6,}/i,
+  /:\/\/[^\s/:@]+:[^\s/@]{3,}@/,
+];
+/** В тексте команды лежит сам ключ, а не ссылка на переменную. Почта — не ключ, относительный путь в команде — тоже. */
+export function secretIn(command: string): boolean {
+  const s = command.replace(ENV_REF, "$").replace(/(^|[\s"'=])(?=[\w.-]+\/[\w.-])/g, "$1./");
+  const marks = (t: string) => t.match(/\[(?:ключ|токен|скрыто)\]/g)?.length ?? 0;
+  return maskVault(command) !== command || COMMAND_SECRETS.some((re) => re.test(s)) || marks(redact(s)) > marks(s);
+}
+
 /**
  * То же для данных перед сериализацией в ответ ядра или событие панели: маскируются только строковые
  * значения. Имена полей и числа не трогаются, поэтому ответ остаётся тем же JSON с теми же ключами.

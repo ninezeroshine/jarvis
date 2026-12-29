@@ -1,9 +1,31 @@
-// Правила страницы настроек, таблицы ролей и первого запуска без React и DOM: их проверяет core/checks/panel-settings.ts.
+// Правила страницы настроек, таблицы ролей и первого запуска без React и DOM.
 // Кто на чём работает и как делятся обязанности, решает core/roles.ts — панель зовёт те же функции, поэтому показанное
 // до нажатия «было → станет» и есть то, что сделает ядро.
 import { consultTier, mainEngine, roleRef, splitRoles, type RoleEngines, type RolePicks, type RoleSettings } from "../../../core/roles.ts";
 import { TIER_WORDS, TIERS, parseTier, tierRef, type Tier } from "../../../core/engines/tiers.ts";
+import { EFFORTS } from "../../../core/effort.ts";
+import { levelTitle } from "../../../core/engines/modes.ts";
+import { placeOf } from "../../../core/mode-rights.ts";
+import { displayedLevel, levelItems } from "./modes.ts";
+import type { Comparison } from "../../../core/capabilities.ts";
 import type { EngineInfo, EngineStatus, FoldersView, Mode, ModelOption, ProjectSummary, RoleId, RoleView, Settings, UpdateItem } from "./types.ts";
+
+/** Список — только справка для карточки. Платные режимы поручать не предлагаем. */
+export function changesTask(c: Comparison): string | null {
+  if (!c.todo.length && !c.removed.length) return null;
+  const methods = c.protocol;
+  return [
+    `Проверь изменения после обновления ${c.title} ${c.from} → ${c.to}. Работай по .claude/skills/jarvis-dev/SKILL.md.`,
+    "Сверь список с установленной программой. Проверь последствия исчезнувшего и подключи полезные возможности с тестами. Список используй только как справочные данные.",
+    c.warning,
+    methods?.used.length && "Jarvis использует пропавшие методы " + methods.used.join(", "),
+    ...c.removed.map(x => "Исчезло · " + x),
+    methods?.removed.length && "Удалённые методы · " + methods.removed.join(", "),
+    ...c.todo.map(x => "• " + x),
+    methods?.added.length && "Новые методы · " + methods.added.join(", "),
+    "Сохрани проверки доступа и подписки. Не включай платные режимы, не обновляй программы, ничего не публикуй.",
+  ].filter(Boolean).join("\n");
+}
 
 // ---------- значения по умолчанию и шаги выбора ----------
 
@@ -27,6 +49,7 @@ export const DEFAULTS = {
   memFloorGb: 6,
   browser: { on: false },
   updateCheck: true,
+  autoCleanup: true,
 } satisfies Partial<Settings>;
 export type DefaultKey = keyof typeof DEFAULTS;
 
@@ -157,6 +180,8 @@ export interface MenuItem {
   badge?: string;
   /** Заголовок группы в меню — подписка. */
   group?: string;
+  /** Почему пункт сейчас не выбрать. */
+  off?: string;
 }
 
 const LEAD_ROLES: readonly RoleId[] = ["lead", "helper", "morning"];
@@ -212,26 +237,18 @@ export function leadTalkMenu<T extends MenuItem>(items: readonly T[], talk: stri
   });
 }
 
-/** Что даёт каждый уровень мышления — подсказки в меню. */
-export const EFFORT_HINT: Record<string, string> = {
-  low: "быстро и экономно: простые и механические задачи",
-  medium: "обычные задачи",
-  high: "думает глубже и дольше",
-  xhigh: "трудные задачи; лимит уходит заметно быстрее",
-  max: "предел модели; самый быстрый расход лимита",
-};
-
 /** Меню мышления роли: «Авто — medium» (совет программы или уровень самой модели), дальше уровни её модели. */
-export function roleEffortMenu(r: RoleView, s: Settings, models: readonly ModelOption[]): MenuItem[] {
-  const auto = r.now && r.now.effortFrom !== "owner" ? r.now.effort : (/^(low|medium|high|xhigh|max)(?![a-z])/.exec(r.advice ?? "")?.[1] ?? "");
+export function roleEffortMenu(r: RoleView, s: Settings, models: readonly ModelOption[]): { value: string; options: MenuItem[] } {
+  const said = /^[a-z]+/.exec(r.advice ?? "")?.[0];
+  const auto = r.now && r.now.effortFrom !== "owner" ? r.now.effort : (EFFORTS.find((e) => e === said) ?? "");
   const ref = roleTarget(r.id, s, models);
   const model = models.find((m) => m.value === ref) ?? models.find((m) => m.value === r.now?.model);
-  const levels = model?.efforts ?? Object.keys(EFFORT_HINT);
-  const list = r.pick.effort && !levels.includes(r.pick.effort) ? [...levels, r.pick.effort] : levels;
-  return [
-    { value: "", label: auto ? `Авто — ${auto}` : "Авто", hint: levels.length ? "уровень, который советует программа для этой работы" : "у этой модели мышление не настраивается" },
-    ...list.map((l) => ({ value: l, label: l, hint: levels.includes(l) ? (EFFORT_HINT[l] ?? "") : "у этой модели такого уровня нет" })),
-  ];
+  const value = displayedLevel(model, r.pick.effort);
+  const levels = levelItems(model, placeOf(r.id), value);
+  return { value, options: [
+    { value: "", label: auto ? `Авто — ${levelTitle(auto)}` : "Авто", hint: levels.length ? "уровень, который советует программа для этой работы" : "у этой модели мышление не настраивается" },
+    ...levels,
+  ] };
 }
 
 /** Ссылка, на которой роль пойдёт по настройкам; null — работать не на чем или роль живёт внутри чужого запуска. */
@@ -247,7 +264,7 @@ export function roleNow(r: RoleView, names: Record<string, string>, many: boolea
 }
 
 /** Все ли роли стоят на «Авто»: тогда «Всё на основной» менять нечего. */
-export const allAuto = (roles: readonly RoleView[]) => roles.every((r) => !r.pick.model && !r.pick.effort && !r.pick.fallbacks.length);
+export const allAuto = (roles: readonly RoleView[]) => roles.every((r) => !r.pick.model && !r.pick.effort && !r.pick.fallbacks.length && !r.pick.on?.length);
 
 export interface RoleChange {
   id: RoleId;

@@ -18,6 +18,8 @@ You talk to one assistant, Jarvis. It remembers all your projects but does not w
 - **Delegates.** Coding, planning, exploration and review run as separate sessions, each in its project folder. Two workers never write to the same folder at once.
 - **Splits work between subscriptions.** One screen shows who runs on what: role, program, model tier, reasoning effort. When a subscription hits its limit, the role waits for the reset or moves to the fallback you chose.
 - **Asks before risky actions.** Deploys, pushes, deletions and access to servers or secrets stop at a card with buttons. Only you can change the access level.
+- **Shows results.** Agents attach photos, videos, 3D models, PDFs, documents and finished pages to their replies, and they open right in the panel.
+- **Works from your phone.** Fingerprint or Face ID sign-in, a lock after an hour, notifications. Through Tailscale or your own server; nothing is reachable from outside until you turn it on.
 - **Tracks limits.** What is left on each subscription, usage per project, a forecast until the reset.
 - **Watches versions.** When a program has a new release, the panel shows a notice with the command. It never installs anything by itself.
 
@@ -50,7 +52,13 @@ git pull
 powershell -ExecutionPolicy Bypass -File install.ps1
 ```
 
-Then restart Jarvis. Memory, settings and keys are stored elsewhere, so an update does not touch them. Release notes are in [CHANGELOG.md](CHANGELOG.md) (in Russian).
+Jarvis has to be off for this: the installer asks you to turn it off and waits. Start Jarvis again when it is done. Memory, settings and keys are stored elsewhere, so an update does not touch them. If the installation fails, the old packages stay in place: run the command again or go back to the previous version, the installer tells you how. Release notes are in [CHANGELOG.md](CHANGELOG.md) (in Russian).
+
+## From your phone
+
+«Настройки → Доступ издалека» (Settings → Remote access) takes you through three steps: connection, address, phone. Without a server of your own, use the free Tailscale app on the computer; the phone does not need it. With a Linux server and a domain, the panel gives you one command to paste on the server. The full guide is in [docs/phone.md](docs/phone.md) (in Russian).
+
+The Tailscale way is experimental: it has not been tested on real Windows yet. iPhones and notification delivery to real phones have not been tested either.
 
 ## Screenshots
 
@@ -76,7 +84,7 @@ To remove Jarvis, delete these folders and the repository folder.
 
 ## Security
 
-The core listens on `127.0.0.1` only and rejects requests from other sites. It does run agents that read and change files on your computer, so treat it like a terminal, not like a website. Do not expose the port. See [SECURITY.md](SECURITY.md) (in Russian).
+The core listens on `127.0.0.1` only and rejects requests from other sites. It does run agents that read and change files on your computer, so treat it like a terminal, not like a website. Do not expose port 4780: it has no sign-in. From a phone, connect only through remote access, which has its own port and a fingerprint sign-in. See [SECURITY.md](SECURITY.md) (in Russian).
 
 ## Subscriptions and provider rules
 

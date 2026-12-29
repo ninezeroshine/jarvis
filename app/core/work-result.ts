@@ -6,9 +6,11 @@ import { versionOf } from "./claim.ts";
 import { fail } from "./errors.ts";
 import { insideDir, placeKey } from "./paths.ts";
 import type { Run } from "./runner.ts";
+import { ReviewChanges } from "./review-changes.ts";
 
 import { labels, type WorkResult, type WorkState, type Evidence } from "./work-types.ts";
 interface Saved {
+  changes?: ReturnType<ReviewChanges["snapshot"]>;
   files: string[];
   history: WorkResult[];
 }
@@ -20,6 +22,7 @@ const safe = (file: unknown): file is string => typeof file === "string" && !!fi
 const hash = (s: string) => createHash("sha256").update(s).digest("hex");
 
 export class WorkReview {
+  readonly changes = new ReviewChanges();
   private tracked = new Set<string>();
   private pending = new Map<string, Omit<Evidence, "ok" | "at">>();
   private evidence = new Map<string, Evidence>();
@@ -65,7 +68,9 @@ export class WorkReview {
       this.generation++;
       this.lastRead = undefined;
       const file = input.file_path ?? input.notebook_path;
-      if (typeof file === "string") this.watch(r, file);
+      if (Array.isArray(input.file_paths) && input.file_paths.length && input.file_paths.every(f => typeof f === "string")) {
+        for (const f of input.file_paths) this.watch(r, f);
+      } else if (typeof file === "string") this.watch(r, file);
       else this.overflow = true;
     }
     if (!["Bash", "PowerShell"].includes(name) || typeof input.command !== "string") return;
@@ -130,13 +135,14 @@ export class WorkReview {
   }
 
   snapshot() {
-    return { generation: this.generation, overflow: this.overflow, files: [...this.tracked], history: this.history };
+    return { generation: this.generation, overflow: this.overflow, files: [...this.tracked], history: this.history, changes: this.changes.snapshot() };
   }
 
   restore(data: unknown) {
     const x = data as Partial<Saved & { generation: number; overflow: boolean }> | null;
     if (!x || !Array.isArray(x.history) || !Array.isArray(x.files)) return;
     this.tracked = new Set(x.files.filter(safe).slice(0, 64));
+    this.changes.restore(x.changes);
     this.generation = Number.isSafeInteger(x.generation) ? x.generation! : 0;
     this.overflow = x.overflow === true;
     this.history = x.history.slice(-20).filter(v => v && Object.hasOwn(labels, v.state) && typeof v.reason === "string" &&

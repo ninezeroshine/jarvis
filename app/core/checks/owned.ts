@@ -111,7 +111,7 @@ export async function owned() {
       assert.ok(reasons("git rm -rf build").some((r) => r.includes("удаление")));
       assert.deepEqual(reasons("rsync -a src/ dst/"), []);
       assert.deepEqual(reasons("rsync -a C:/a/ D:/b/"), []);
-      assert.ok(reasons("rsync -a src/ fi:/srv/app/").includes(SSH_RULE));
+      assert.ok(reasons("rsync -a src/ srv:/srv/app/").includes(SSH_RULE));
       assert.ok(reasons("scp a b:c").includes(SSH_RULE));
       assert.ok(!reasons("cat edge_chaos.py tools/deploy_edge.py").includes(DEPLOY_RULE));
       assert.ok(reasons("python tools/deploy_edge.py").includes(DEPLOY_RULE));
@@ -125,33 +125,33 @@ export async function owned() {
 
     ok("категория серверов: первая карточка с кнопкой на запуск, после клика и при доверии — без карточки со строкой в журнале", () => {
       assert.equal(srv.rule, SSH_RULE);
-      const first = decide(bash("ssh fi 'systemctl restart nginx'"), facts());
+      const first = decide(bash("ssh srv 'systemctl restart nginx'"), facts());
       assert.equal(first.do, "card");
       assert.deepEqual(first.do === "card" && [first.grant, first.grantWhat], [[{ rule: SSH_RULE, tool: srv.tool }], srv.what]);
-      const after = decide(bash("ssh fi 'systemctl restart caddy'"), facts({ grants: [{ rule: SSH_RULE, tool: srv.tool }] }));
+      const after = decide(bash("ssh srv 'systemctl restart caddy'"), facts({ grants: [{ rule: SSH_RULE, tool: srv.tool }] }));
       assert.equal(after.do === "answer" && after.result.behavior, "allow");
       assert.ok(after.do === "answer" && after.line?.label.startsWith(RUN_GRANT_LABEL) && after.line.grant === srv.tool);
-      const trusted = decide(bash("ssh fi 'systemctl restart nginx'"), facts({ normal: { ...NORMAL_DEFAULT, servers: true } }));
+      const trusted = decide(bash("ssh srv 'systemctl restart nginx'"), facts({ normal: { ...NORMAL_DEFAULT, servers: true } }));
       assert.ok(trusted.do === "answer" && trusted.line?.label.startsWith(TRUSTED_LABEL));
       // чтение сервера идёт без карточки и без разрешения
-      const read = decide(bash("ssh fi 'systemctl cat nginx'"), facts());
+      const read = decide(bash("ssh srv 'systemctl cat nginx'"), facts());
       assert.equal(read.do === "answer" && read.result.behavior, "allow");
     });
 
     ok("категория серверов: план и чужое правило рядом (push, удаление, хранилище) кнопки не получают, доверие их не пропускает", () => {
       const normal = { ...NORMAL_DEFAULT, servers: true };
       const grants = [{ rule: SSH_RULE, tool: srv.tool }];
-      const plan = decide(bash("ssh fi 'systemctl restart nginx'"), facts({ role: "plan", normal, grants }));
+      const plan = decide(bash("ssh srv 'systemctl restart nginx'"), facts({ role: "plan", normal, grants }));
       assert.equal(plan.do === "card" && plan.grant, undefined);
-      const push = decide(bash("git push origin main && ssh fi 'systemctl restart nginx'"), facts({ normal, grants }));
+      const push = decide(bash("git push origin main && ssh srv 'systemctl restart nginx'"), facts({ normal, grants }));
       assert.equal(push.do, "card");
       assert.equal(push.do === "card" && push.grant, undefined);
-      const del = decide(bash(`ssh fi 'systemctl restart x' && rm -rf "${fwd("plain")}"`), facts({ normal, grants }));
+      const del = decide(bash(`ssh srv 'systemctl restart x' && rm -rf "${fwd("plain")}"`), facts({ normal, grants }));
       assert.equal(del.do, "card");
       const sub = decide({ name: "Read", input: { file_path: path.join(paths.data, "vault.json") } }, facts({ normal, grants }));
       assert.equal(sub.do, "card");
       // без правок вне проекта Jarvis (runGrants false) кнопки нет, но доверие владельца действует
-      const noBtn = decide(bash("ssh fi 'systemctl restart nginx'"), facts({ runGrants: false }));
+      const noBtn = decide(bash("ssh srv 'systemctl restart nginx'"), facts({ runGrants: false }));
       assert.equal(noBtn.do === "card" && noBtn.grant, undefined);
     });
 

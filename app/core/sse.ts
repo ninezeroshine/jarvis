@@ -4,7 +4,11 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { maskDeep } from "./redact.ts";
 
-export type EventType = "live" | "session" | "limits" | "projects" | "index" | "reset" | "runs" | "run-item" | "navigate" | "tasks" | "settings" | "notice" | "system" | "keys" | "leads" | "machine" | "alarms" | "roles" | "updates";
+/**
+ * remote — сигнал без данных: состояние доступа издалека у каждого своё, панель перечитывает его сама. news — новость для
+ * уведомления (core/news.ts): страница дома показывает то же, что ядро отправило на телефоны.
+ */
+export type EventType = "remote" | "news" | "live" | "session" | "limits" | "projects" | "index" | "reset" | "runs" | "run-item" | "navigate" | "tasks" | "settings" | "notice" | "system" | "keys" | "leads" | "machine" | "alarms" | "roles" | "models" | "updates" | "actions";
 
 interface Ev {
   id: number;
@@ -13,29 +17,37 @@ interface Ev {
 }
 
 const BUFFER = 400;
+/** Клиент не забрал столько — он отстал (спящий телефон, оборванная связь): соединение рвётся, вернётся он со своего номера. */
+const BEHIND_MAX = 4 * 1024 * 1024;
 /**
  * События, которые несут состояние целиком: панель заменяет им прежнее, поэтому в буфере хватает последнего каждого вида.
  * Иначе частые снимки по сотне килобайт занимали бы весь буфер и вытесняли из него сессии и шаги запусков.
  */
-const WHOLE: ReadonlySet<EventType> = new Set<EventType>(["live", "limits", "projects", "index", "runs", "tasks", "settings", "system", "leads", "machine", "alarms", "roles", "updates"]);
+const WHOLE: ReadonlySet<EventType> = new Set<EventType>(["live", "limits", "projects", "index", "runs", "tasks", "settings", "system", "leads", "machine", "alarms", "roles", "updates", "actions"]);
 
 export class Hub {
-  private seq = 0;
+  /** Счёт начинается от часов: номер прошлой жизни ядра всегда меньше, и отставший на неё клиент получает reset. */
+  private seq = Date.now();
   private ring: Ev[] = [];
   /** Номер последнего события, вытесненного переполнением: клиент, отставший до него, буфером уже не догонит. */
-  private lost = 0;
+  private lost = this.seq;
   private clients = new Set<ServerResponse>();
 
   constructor() {
     // Именованное событие, а не комментарий: клиент видит его и по тишине понимает, что связь
     // потеряна (прокси, например dev-сервер Vite, может держать мёртвое соединение открытым).
     setInterval(() => {
-      for (const c of this.clients) c.write("event: ping\ndata: {}\n\n");
+      this.write("event: ping\ndata: {}\n\n");
     }, 10e3).unref();
   }
 
   get size() {
     return this.clients.size;
+  }
+
+  /** Номер последнего события: снимок несёт его, и панель знает, какие события он уже учёл. */
+  get last() {
+    return this.seq;
   }
 
   /**
@@ -44,9 +56,7 @@ export class Hub {
    */
   send(type: EventType, payload: unknown, transient = false) {
     if (transient) {
-      const frame = `event: ${type}\ndata: ${JSON.stringify(maskDeep(payload))}\n\n`;
-      for (const c of this.clients) c.write(frame);
-      return;
+      return this.write(`event: ${type}\ndata: ${JSON.stringify(maskDeep(payload))}\n\n`);
     }
     const ev: Ev = { id: ++this.seq, type, data: JSON.stringify(maskDeep(payload)) };
     if (WHOLE.has(type)) {
@@ -55,8 +65,16 @@ export class Hub {
     }
     this.ring.push(ev);
     if (this.ring.length > BUFFER) this.lost = this.ring.shift()!.id;
-    const frame = this.frame(ev);
-    for (const c of this.clients) c.write(frame);
+    this.write(this.frame(ev));
+  }
+
+  private write(frame: string) {
+    for (const c of this.clients) {
+      if (c.writableLength > BEHIND_MAX) {
+        this.clients.delete(c);
+        c.destroy();
+      } else c.write(frame);
+    }
   }
 
   private frame(ev: Ev) {

@@ -26,6 +26,13 @@ body {
   min-height: 100vh;
   overflow-y: scroll;
 }
+/* Под открытым окном страница стоит: вторая полоса прокрутки рядом с полосой окна не нужна, место под неё остаётся */
+html:has(.modal-back) {
+  scrollbar-gutter: stable;
+}
+html:has(.modal-back) body {
+  overflow-y: hidden;
+}
 ::selection {
   background: var(--lime-dim);
   color: var(--fg-1);
@@ -98,6 +105,13 @@ p {
   text-overflow: ellipsis;
   white-space: nowrap;
   min-width: 0;
+  max-width: 100%;
+}
+/* Строчному тегу обрезать нечего: без своей коробки многоточия нет, а длинный адрес растягивает всё вокруг. :where — чтобы
+   любое своё display у места было сильнее */
+:where(a, b, code, em, i, small, span, strong).clip {
+  display: inline-block;
+  vertical-align: bottom;
 }
 .clip-2 {
   display: -webkit-box;
@@ -203,7 +217,8 @@ a.card:hover {
 .btn:active {
   transform: scale(0.97);
 }
-.btn:disabled {
+.btn:disabled,
+.btn[aria-disabled="true"] {
   opacity: 0.55;
   cursor: default;
 }
@@ -220,8 +235,17 @@ a.card:hover {
   color: var(--fg-1);
 }
 .btn-icon {
+  flex: none;
   width: 32px;
   padding: 0;
+}
+/* Кнопка-значок без .btn: значок по центру, цель нажатия квадратная */
+.btn-icon:not(.btn) {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 32px;
+  border-radius: var(--r-pill);
 }
 .spin {
   animation: spin 0.9s linear infinite;
@@ -318,7 +342,7 @@ a.card:hover {
   background: var(--bg-4);
   z-index: 0;
 }
-.seg-item > span {
+.seg-item > span:not(.seg-pill) {
   position: relative;
   z-index: 1;
   display: inline-flex;
@@ -328,18 +352,6 @@ a.card:hover {
 .seg-count {
   color: var(--fg-3);
   font-variant-numeric: tabular-nums;
-}
-/* Не поместились — прокручиваются внутри строки, а не раздвигают страницу */
-@media (max-width: 760px) {
-  .seg {
-    max-width: 100%;
-    overflow-x: auto;
-    scrollbar-width: none;
-  }
-  .seg-item {
-    flex: none;
-    white-space: nowrap;
-  }
 }
 
 /* Поле ввода поиска */
@@ -390,16 +402,15 @@ kbd {
   background: var(--bg-3);
 }
 
-/* Подсказка по наведению: вверх по умолчанию, вниз при [data-tip-below], к правому краю при [data-tip-end]. */
 [data-tip] {
   position: relative;
 }
-[data-tip]:hover::after {
-  content: attr(data-tip);
-  position: absolute;
-  bottom: calc(100% + 8px);
-  left: 50%;
-  transform: translateX(-50%);
+/* Подсказка (ui/Tip.tsx): одна на панель, в верхнем слое; место считает код */
+.tip {
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  border: 0;
   background: var(--bg-4);
   color: var(--fg-1);
   font-size: var(--t-12);
@@ -410,22 +421,13 @@ kbd {
   max-width: 260px;
   width: max-content;
   white-space: normal;
+  overflow-wrap: anywhere;
   text-align: left;
   pointer-events: none;
-  z-index: 90;
   box-shadow:
     inset 0 0 0 1px var(--edge-2),
     0 10px 28px rgba(0, 0, 0, 0.55);
   animation: tipIn var(--d-1) var(--ease) both;
-}
-[data-tip-below]:hover::after {
-  bottom: auto;
-  top: calc(100% + 8px);
-}
-[data-tip-end]:hover::after {
-  left: auto;
-  right: 0;
-  transform: none;
 }
 @keyframes tipIn {
   from {
@@ -483,6 +485,12 @@ kbd {
 .smenu-btn.tone-coral .smenu-lead {
   color: var(--coral);
 }
+/* Кнопка меню среди чипов страницы запуска: их высота и шрифт, название модели не режется раньше края */
+.smenu-btn.is-chip {
+  height: 22px;
+  max-width: 100%;
+  padding: 0 7px 0 9px;
+}
 /* Уровень допуска «Турбо» в строке ввода: исполнители идут без карточек — кнопка видна издалека */
 .smenu-btn.access-turbo,
 .smenu-btn.access-turbo:hover {
@@ -533,6 +541,35 @@ kbd {
   overflow-y: auto;
   overscroll-behavior: contain;
 }
+/* Меню режимов (brief): строка на пункт и одно пояснение внизу — уровни и «На этот ход» видны без прокрутки */
+.smenu-list.is-brief {
+  max-height: 540px;
+}
+.smenu-list.is-tall {
+  max-height: none;
+}
+.smenu-list.is-brief .smenu-item {
+  min-height: 30px;
+  padding: 5px 10px;
+}
+.smenu-list.is-brief .smenu-item-icon {
+  width: 14px;
+  height: 14px;
+  background: none;
+}
+.smenu-list.is-brief .smenu-group {
+  padding: 8px 10px 2px;
+}
+.smenu-said {
+  flex: none;
+  /* две строки всегда: меню не дёргается, пока курсор идёт по пунктам */
+  min-height: calc(2lh + 15px);
+  padding: 8px 10px 6px;
+  border-top: 1px solid var(--edge);
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--fg-2);
+}
 .smenu-item {
   width: 100%;
   display: flex;
@@ -582,8 +619,10 @@ kbd {
 }
 .smenu-item-top {
   display: flex;
+  /* длинная метка («быстро тратит лимит, возможна доплата») уходит строкой ниже, а не сжимает название */
+  flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
+  gap: 2px 6px;
   font-size: var(--t-13);
   font-weight: 500;
 }
@@ -600,6 +639,15 @@ kbd {
   line-height: 1.35;
   color: var(--fg-3);
 }
+/* Пункт, который сейчас не выбрать: название гаснет, причина читается наравне с подсказкой */
+.smenu-item.is-off,
+.smenu-item.is-off:hover {
+  color: var(--fg-3);
+  cursor: default;
+}
+.smenu-item-why {
+  color: var(--fg-2);
+}
 .smenu-check {
   width: 16px;
   display: grid;
@@ -611,6 +659,11 @@ kbd {
   flex: none;
   border-top: 1px solid var(--edge);
   padding-top: 5px;
+}
+.smenu-foot > span {
+  display: block;
+  padding: 5px 9px 4px;
+  font-size: var(--t-12);
 }
 .smenu-action {
   width: 100%;

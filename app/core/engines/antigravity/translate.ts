@@ -118,6 +118,21 @@ function diffText(d: { path?: unknown; oldText?: unknown; newText?: unknown }): 
   return [`Изменён файл ${file}`, ...lines.slice(0, 40), ...(lines.length > 40 ? [`… и ещё ${lines.length - 40} строк`] : [])].join("\n");
 }
 
+/** Правка структурно, как tool_use_result у Claude Code: из текстов «до» и «после» ядро строит «было — стало» (core/step-diff.ts). */
+function changesOf(u: Record<string, unknown>): Record<string, unknown> {
+  const files = (Array.isArray(u.content) ? (u.content as Record<string, unknown>[]) : [])
+    .filter((c) => c?.type === "diff" && typeof c.newText === "string")
+    .map((c) => ({ path: String(c.path ?? "").replace(/^\/(?=[A-Za-z]:)/, ""), before: typeof c.oldText === "string" ? c.oldText : null, after: c.newText }));
+  return files.length ? { tool_use_result: { files } } : {};
+}
+
+/** Шаги плана программы (update_steps) — тем же TodoWrite, что у Claude Code. Только для ленты: ядро судит вызов под именем программы. */
+function planOf(name: string, raw: unknown): { name: string; input: Record<string, unknown> } | null {
+  const steps = name === "update_steps" ? (raw as { steps?: unknown } | null | undefined)?.steps : null;
+  if (!Array.isArray(steps)) return null;
+  return { name: "TodoWrite", input: { todos: (steps as Record<string, unknown>[]).map((s) => ({ content: String(s?.title ?? ""), status: s?.status })) } };
+}
+
 /** Ответ инструмента текстом: вывод команды, дифф правки, текст отказа. */
 export function resultText(u: Record<string, unknown>): string {
   const parts: string[] = [];
@@ -131,6 +146,12 @@ export function resultText(u: Record<string, unknown>): string {
   if (raw && typeof raw === "object" && typeof (raw as { output?: unknown }).output === "string") return (raw as { output: string }).output;
   return "";
 }
+
+/** Картинки из ответа инструмента: блоки той же формы, что у MCP и Claude Code, — ядро сохранит их копии. */
+const resultImages = (content: unknown): Record<string, unknown>[] =>
+  (Array.isArray(content) ? (content as Record<string, unknown>[]) : [])
+    .map((c) => (c?.type === "content" ? (c.content as Record<string, unknown> | undefined) : undefined))
+    .filter((c): c is Record<string, unknown> => c?.type === "image");
 
 /** Сообщение пользователя из очереди Run в блоки ACP. Тип, который программа не принимает, остаётся строкой-пометкой. */
 export function promptBlocks(content: unknown): { type: string; [k: string]: unknown }[] {
@@ -159,7 +180,10 @@ export class Feed {
   private readonly emit: Emit;
   private readonly servers: readonly string[];
   private text: { id: string; said: string } | null = null;
-  private calls = new Map<string, { name: string; done: boolean; raw: unknown }>();
+  /** Идёт сводка размышления: закрывает её текст, вызов или конец хода. */
+  private thinking = false;
+  /** content — содержимое вызова по последнему событию: событие заменяет его целиком, а без поля оставляет прежнее. */
+  private calls = new Map<string, { name: string; done: boolean; raw: unknown; content?: unknown }>();
   /** Занято в окне контекста по последнему usage_update программы. */
   private used = 0;
 
@@ -184,6 +208,7 @@ export class Feed {
   /** Кусок текста модели: первый открывает реплику в потоке. */
   chunk(text: string) {
     if (!text) return;
+    this.closeThought();
     if (!this.text) {
       this.text = { id: `agy-${randomUUID()}`, said: "" };
       this.emit({ type: "stream_event", event: { type: "message_start", message: { id: this.text.id } } });
@@ -193,8 +218,27 @@ export class Feed {
     this.emit({ type: "stream_event", event: { type: "content_block_delta", delta: { type: "text_delta", text } } });
   }
 
+  /** Кусок сводки размышления (agent_thought_chunk). Готовой реплики у неё нет: Run принял бы её за ход. */
+  think(text: string) {
+    if (!text || (!this.thinking && !text.trim())) return;
+    if (!this.thinking) {
+      this.closeText();
+      this.thinking = true;
+      this.emit({ type: "stream_event", event: { type: "message_start", message: { id: `agy-${randomUUID()}` } } });
+      this.emit({ type: "stream_event", event: { type: "content_block_start", content_block: { type: "thinking" } } });
+    }
+    this.emit({ type: "stream_event", event: { type: "content_block_delta", delta: { type: "thinking_delta", thinking: text } } });
+  }
+
+  private closeThought() {
+    if (!this.thinking) return;
+    this.thinking = false;
+    this.emit({ type: "stream_event", event: { type: "content_block_stop" } });
+  }
+
   /** Реплика кончилась: дальше инструмент или конец хода. output — токены ответа, когда программа их назвала. */
   closeText(output = 0) {
+    this.closeThought();
     const t = this.text;
     if (!t) return;
     this.text = null;
@@ -218,14 +262,18 @@ export class Feed {
       this.emit({
         type: "assistant",
         ...(isSubCall(id) ? { parent_tool_use_id: id.slice(0, id.indexOf(":")) } : {}),
-        message: { id: `agy-${randomUUID()}`, content: [{ type: "tool_use", id, name: toolName(c.name, this.servers, c.raw), input: toolInput(c.name, c.raw, this.servers) }], usage: this.usage() },
+        message: { id: `agy-${randomUUID()}`, content: [{ type: "tool_use", id, ...(planOf(c.name, c.raw) ?? { name: toolName(c.name, this.servers, c.raw), input: toolInput(c.name, c.raw, this.servers) }) }], usage: this.usage() },
       });
     }
+    if (!c.done && u.content !== undefined) c.content = u.content;
     const ended = !c.done && (u.status === "completed" || u.status === "failed") ? u.status : null;
-    const text = ended ? resultText(u) : "";
+    const last = { ...u, content: c.content };
+    const text = ended ? resultText(last) : "";
     if (ended) {
       c.done = true;
-      this.emit({ type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: id, content: text, is_error: ended === "failed" }] } });
+      c.content = undefined;
+      const images = resultImages(last.content);
+      this.emit({ type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: id, content: images.length ? [...(text ? [{ type: "text", text }] : []), ...images] : text, is_error: ended === "failed" }] }, ...changesOf(last) });
     }
     return { id, name: c.name, raw: c.raw, fresh, ended, text };
   }
@@ -235,7 +283,7 @@ export class Feed {
     for (const [id, c] of this.calls) {
       if (c.done) continue;
       c.done = true;
-      this.emit({ type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: id, content: note, is_error: isError }] } });
+      this.emit({ type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: id, content: note, is_error: isError, unanswered: true }] } });
     }
   }
 }

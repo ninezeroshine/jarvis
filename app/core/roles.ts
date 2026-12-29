@@ -5,6 +5,7 @@
 // Роль на «авто» (пустая модель) идёт на основной программе владельца, уровнем из таблицы ROLE_DEFS. Поэтому хватает
 // любой одной подписки: выключил остальные — роли сами остались на той, что есть.
 import { cleanEffort, type Effort } from "./effort.ts";
+import { cleanSwitches } from "./engines/modes.ts";
 import { parseTier, type Tier } from "./engines/tiers.ts";
 import type { WorkerRole } from "./run-types.ts";
 
@@ -22,7 +23,11 @@ export interface RolePick {
   effort: Effort | "";
   /** Резервы по порядку: на них роль переходит, когда у её программы кончился лимит. Пусто — ждать сброса. */
   fallbacks: string[];
+  /** Переключатели, с которыми стартуют запуски роли (id режимов): только у «Работы», меняет только владелец. Нет поля — ни одного. */
+  on?: string[];
 }
+/** Роль, запуски которой умеют раздавать работу агентам. */
+export const SWITCH_ROLE = "work";
 export type RolePicks = Record<RoleId, RolePick>;
 
 export interface RoleDef {
@@ -85,7 +90,8 @@ export function cleanRoles(v: unknown): RolePicks {
   for (const [id, raw] of Object.entries(v)) {
     if (!isRole(id) || !raw || typeof raw !== "object") continue;
     const p = raw as Record<string, unknown>;
-    out[id] = { model: cleanModel(p.model), effort: cleanEffort(p.effort), fallbacks: cleanFallbacks(p.fallbacks) };
+    const on = id === SWITCH_ROLE ? cleanSwitches(p.on) : [];
+    out[id] = { model: cleanModel(p.model), effort: cleanEffort(p.effort), fallbacks: cleanFallbacks(p.fallbacks), ...(on.length ? { on } : {}) };
   }
   return out;
 }
@@ -147,6 +153,7 @@ export function splitRoles(s: RoleSettings, e: RoleEngines): RolePicks | null {
   if (main === null || !others.length) return null;
   const out = autoRoles();
   for (const r of ROLES) out[r].effort = s.roles[r].effort;
+  if (s.roles[SWITCH_ROLE].on) out[SWITCH_ROLE].on = s.roles[SWITCH_ROLE].on;
   for (const { role, prefer } of SPLIT) {
     const tier = ROLE_DEFS[role].tier;
     const rank = (id: string) => (prefer.includes(id) ? prefer.indexOf(id) : prefer.length);

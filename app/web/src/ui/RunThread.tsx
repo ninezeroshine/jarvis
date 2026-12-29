@@ -1,50 +1,41 @@
-// Лента запуска: реплики, поток ответа, инструменты и карточки решений владельца.
-// Общая для разговора с Джарвисом и для рабочих сессий.
+// Лента запуска: сборка записей, прокрутка и карточки ведущего. Общая для разговора с Джарвисом и для рабочих сессий.
+// Части лежат в ui/feed/: реплики — Messages.tsx, шаги и субагенты — Steps.tsx, вопрос, разрешение и план — Decisions.tsx.
 import { AnimatePresence, motion } from "motion/react";
-import { ArrowDown, ArrowRight, ArrowUpRight, Bot, Brain, Check, ChevronDown, ClipboardList, Copy, Cpu, FilePen, FileText, FolderSearch, Globe, ListTodo, Loader2, Mail, Paperclip, Play, ScrollText, Search, ShieldCheck, ShieldQuestion, Sparkles, Terminal, Undo2, Wrench, X } from "lucide-react";
-import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import type { FileRef, Mode, RunItem, WorkerRole } from "../lib/types.ts";
-import { fileState, kindText, rawUrl, sizeText } from "../lib/attachments.ts";
-import { askAnswer, unanswered } from "../lib/ask.ts";
-import { AttachmentChip } from "./AttachmentChip.tsx";
-import { ActionView, type ActionDetail } from "./ActionView.tsx";
-import { answerProposal, BROWSER_NOTE, confirmDelivery, decide, effortMenu, effortsOf, ensureThread, loadThread, modelBadge, openFocusPicker, openNewSession, pickAction, queuedWords, resumeCut, runModelLabel, startAnyway, useModeOptions, useModels, useThread } from "../lib/control.ts";
+import { ArrowDown, ArrowRight, ArrowUpRight, Bot, Check, ChevronDown, ClipboardList, Cpu, Loader2, Mail, Play, ShieldCheck, Sparkles, Undo2, X } from "lucide-react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import type { Mode, RunItem, WorkerRole } from "../lib/types.ts";
+import { answerProposal, BROWSER_NOTE, confirmDelivery, ensureThread, loadThread, modelBadge, openFocusPicker, openNewSession, pickAction, queuedWords, resumeCut, runModelLabel, startAnyway, useModeOptions, useModels, useThread } from "../lib/control.ts";
+import { LongFields, useBudget } from "./LongJob.tsx";
 import { deliveryLabels, labels } from "../../../core/work-types.ts";
 import { ACCESS } from "../../../core/access.ts";
-import { handoffLead, readLetterNow, restoreLeadRun } from "../lib/leads.ts";
+import { handoffLead, readLetterNow } from "../lib/leads.ts";
+import { PastCard, ReturnTalk } from "./ReturnTalk.tsx";
 import { SENIOR, leadOf } from "../lib/derive.ts";
 import { useStore } from "../lib/store.ts";
+import { Feed, FileScope, scopeOf, talkedAbout } from "../lib/files.ts";
 import { hhmm, modelName, tok } from "../lib/format.ts";
+import { levelFits, longLevel } from "../lib/modes.ts";
+import { useFastStart } from "../lib/turn.ts";
 import { go } from "../lib/router.ts";
 import { Markdown } from "./Markdown.tsx";
 import { CardShell, Closed, SoftStopChip } from "./cards.tsx";
 import { DraftCard } from "./DraftCard.tsx";
+import { isAgentStep } from "./AgentBlock.tsx";
+import { WorkflowBlock, isFlowStep } from "./WorkflowBlock.tsx";
+import { FeedTop } from "./PlanPin.tsx";
+import { LiveThought } from "./Thought.tsx";
+import { useFeedLevel } from "../lib/feed.ts";
 import { SurveySheet } from "./SurveySheet.tsx";
 import { SpecBody, SpecCard } from "./SpecCard.tsx";
+import { ModeMenu } from "./ModeMenu.tsx";
+import { ULTRA, UltraSwitch, UltraTag, useUltraFits } from "./UltraCode.tsx";
 import { SelectMenu, SwapText, ease } from "./primitives.tsx";
 import { MenuButton, menuProps } from "./ContextMenu.tsx";
-import { PREVIEW_CUT } from "../lib/menu.ts";
-
-const TOOL_ICON: Record<string, typeof Wrench> = {
-  Bash: Terminal, PowerShell: Terminal, Edit: FilePen, Write: FilePen, MultiEdit: FilePen, NotebookEdit: FilePen,
-  Read: FileText, Grep: Search, Glob: FolderSearch, Agent: Bot, Task: Bot, WebFetch: Globe, WebSearch: Globe, Skill: Sparkles, TodoWrite: ListTodo,
-  live_state: Sparkles, refresh_pages: ClipboardList, search_sessions: Search, tasks: ListTodo, propose_session: Play, show: ArrowUpRight,
-  dispatch_worker: Bot, list_workers: ClipboardList, message_worker: Bot, stop_worker: X, attachment: Paperclip,
-  self_config: Sparkles, manage_projects: FolderSearch, propose_self_upgrade: Sparkles, suggest_actions: Sparkles, project_facts: ClipboardList,
-  consult: Bot, draft: FilePen, survey: ClipboardList,
-};
-// Подписи шагов человеческими словами; рядом с подписью лента показывает файл или команду.
-const TOOL_LABEL: Record<string, string> = {
-  Read: "читаю", Grep: "ищу в файлах", Glob: "ищу файлы", Edit: "правлю", MultiEdit: "правлю", Write: "записываю файл", NotebookEdit: "правлю блокнот",
-  Bash: "команда", PowerShell: "команда", WebFetch: "открываю страницу", WebSearch: "ищу в интернете", TodoWrite: "веду план", Agent: "субагент", Task: "субагент", Skill: "навык",
-  project_facts: "смотрю факты о проектах",
-  live_state: "смотрю живые сессии и лимит", refresh_pages: "пересобираю страницы проектов", search_sessions: "ищу в истории",
-  tasks: "работаю с задачами", propose_session: "готовлю предложение", show: "открываю страницу",
-  dispatch_worker: "отправляю агента", list_workers: "проверяю агентов", message_worker: "пишу агенту", stop_worker: "останавливаю агента",
-  attachment: "открываю вложение", consult: "спрашиваю консультанта", draft: "прошу черновик правок", survey: "готовлю вопросы",
-  self_config: "обновляю настройки", manage_projects: "разбираю проекты", propose_self_upgrade: "готовлю улучшение Jarvis", suggest_actions: "подбираю быстрые шаги",
-};
-const short = (n: string) => n.replace(/^mcp__(.+?)__/, "");
+import { TextReply, UserMessage } from "./feed/Messages.tsx";
+import { Steps, Subagent, type StepItem } from "./feed/Steps.tsx";
+import { AskCard, PermissionCard, PlanCard, useSend } from "./feed/Decisions.tsx";
+import { FileCards } from "./feed/Files.tsx";
+import { openInFeed } from "./feed/gallery.ts";
 
 /** quiet — разговор с Джарвисом: строка «ход за N с · контекст» скрыта, контекст и так виден в шапке разговора. */
 export function RunThread({
@@ -55,6 +46,7 @@ export function RunThread({
   /** Шаг из ссылки (#/r/<id>?at=<шаг>): прокрутить к нему, подсветить и поставить на него фокус. */ focusStep?: string;
 }) {
   const box = useRef<HTMLDivElement>(null);
+  const level = useFeedLevel();
   const stick = useRef(true);
   const [scrolledUp, setScrolledUp] = useState(false);
   const scroller = () => box.current?.closest<HTMLElement>("[data-scroll]") ?? null;
@@ -66,11 +58,15 @@ export function RunThread({
   sheetRef.current = sheetOpen;
 
   // Прилипаем к низу, пока человек сам не прокрутил вверх; при прокрутке вверх показываем кнопку «↓».
+  // Слушает с самой первой раскладки: место в ленте экран возвращает сразу за ней (useScrollMemory в LeadTools.tsx)
   const recheck = useRef<() => void>(() => undefined);
-  useEffect(() => {
+  useLayoutEffect(() => {
     const s = scroller();
     if (!s) return;
+    let height = s.clientHeight;
     const onScroll = () => {
+      // Окно сжалось (на телефоне — клавиатурой), а событие прокрутки пришло раньше подгонки ниже: это не человек ушёл вверх
+      if (stick.current && s.clientHeight !== height) return;
       const gap = s.scrollHeight - s.scrollTop - s.clientHeight;
       stick.current = gap < 80;
       setScrolledUp(gap > 180 && !sheetRef.current);
@@ -80,6 +76,7 @@ export function RunThread({
     // Окно ленты стало ниже (раскрылась строка острова, выросло поле ввода): событий прокрутки нет, а последняя реплика
     // ушла бы за край
     const sizes = new ResizeObserver(() => {
+      height = s.clientHeight;
       if (stick.current) s.scrollTop = s.scrollHeight;
     });
     sizes.observe(s);
@@ -97,7 +94,7 @@ export function RunThread({
     // высоту прокрутки — событие в этот момент оставило бы «Вниз» висеть. Перепроверка после конца анимации (0,32 с).
     const t = setTimeout(() => recheck.current(), 400);
     return () => clearTimeout(t);
-  }, [items, working]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [items, working, level]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Переход к шагу: один раз на каждый шаг из ссылки, когда его строка появилась в ленте; прилипание к низу снимается,
   // иначе следующий шаг работающего агента утащил бы ленту вниз
@@ -110,7 +107,7 @@ export function RunThread({
     stick.current = false;
     requestAnimationFrame(() => {
       el.scrollIntoView({ block: "center" });
-      el.querySelector<HTMLElement>(".th-step")?.focus({ preventScroll: true });
+      el.querySelector<HTMLElement>(".step-toggle, button.th-step")?.focus({ preventScroll: true });
     });
   }, [focusStep, items]);
 
@@ -136,34 +133,67 @@ export function RunThread({
     seen.current = items;
   }
 
-  // Подряд идущие инструменты собираются в одну группу «шагов».
-  const groups: (RunItem | RunItem[])[] = [];
+  // Шаги субагента — внутри его блока. Вызова, который его запустил, в ленте уже нет — шаг остаётся обычной строкой
+  const agents = new Map<string, StepItem[]>(items.filter(isAgentStep).map((x) => [x.id, []]));
+  const parents = new Map(items.flatMap((x) => (x.k === "tool" && x.parent ? [[x.id, x.parent]] : [])));
+  // Подряд идущие инструменты и мысли между ними собираются в одну группу «шагов».
+  const groups: (RunItem | StepItem[])[] = [];
+  const todos = items.find((x) => x.k === "todos");
   for (const it of items) {
+    if (it.k === "todos" || (it.k === "think" && level === "plain")) continue;
     // журнал автоодобрений живёт на странице запуска, команда и так видна в шагах; пропущенное уровнем допуска (Авто,
-    // Турбо) — строкой в ленте: без карточки прошло то, о чём на Обычном спросили бы владельца
+    // Турбо) — подписью своего шага: без карточки прошло то, о чём на Обычном спросили бы владельца
     if (it.k === "auto" && !it.by) continue;
+    const parent = it.k === "tool" ? it.parent : it.k === "auto" && it.step ? parents.get(it.step) : undefined;
+    const inside = parent ? agents.get(parent) : undefined;
+    if (inside) {
+      inside.push(it as StepItem);
+      continue;
+    }
+    if (isAgentStep(it) || isFlowStep(it) || (it.k === "think" && it.streaming)) {
+      groups.push(it);
+      continue;
+    }
     if (quiet && it.k === "result") continue;
     // копии мини-ТЗ и листов, перенесённые пересменкой, называет её карточка: второй раз в ленте они не нужны
     if ((it.k === "spec" || it.k === "survey") && it.carried) continue;
     const last = groups.at(-1);
-    if (it.k === "tool" && Array.isArray(last)) last.push(it);
-    else if (it.k === "tool") groups.push([it]);
-    else groups.push(it);
+    const step = it.k === "tool" || it.k === "think" || it.k === "auto";
+    if (step && Array.isArray(last)) last.push(it);
+    else groups.push(step ? [it] : it);
   }
 
   const lastItem = items.at(-1);
-  const lastUserId = onReuse ? items.findLast((x) => x.k === "user")?.id : undefined;
-  const showThinking = !!working && !(lastItem?.k === "text" && lastItem.streaming);
+  const lastUserId = onReuse ? items.findLast((x) => x.k === "user" && !x.longService)?.id : undefined;
+  // Живая мысль сама показывает, что агент думает; строка «чем занят» рядом с ней — только когда есть что добавить
+  const showThinking = !!working && !(lastItem?.k === "text" && lastItem.streaming) && !(lastItem?.k === "think" && lastItem.streaming && level !== "plain" && !doing);
+  // Приложенные файлы меняются редко, а лента — на каждый кусок ответа: тексты перерисовываются, только когда сменился список
+  const cards = items.flatMap((x) => (x.k === "files" || x.k === "report" ? (x.files ?? []).map((f) => f.path) : [])).join("\n");
+  const feed = useMemo((): Feed => ({ paths: new Set(cards.split("\n")), compact, open: (s, o) => openInFeed(seen.current, runId, s, o?.item, o?.among) }), [cards, compact, runId]);
+  const about = talkedAbout(items);
+  // Кнопки стоят под ответом, которым кончился ход: у реплик между шагами они только шумели бы
+  const finals = new Set<string>();
+  let said = "";
+  for (const it of items) {
+    if (it.k === "text") said = it.id;
+    else if (it.k === "user" || it.k === "result") finals.add(said);
+  }
+  if (!working) finals.add(said);
 
   return (
-    // data-sel-*: выделение в сообщениях ленты даёт плашку действий (ui/SelectionBar.tsx), действия идут в разговор runId
+    // Пути к файлам в тексте ленты считаются от папки этого запуска
+    <FileScope value={scopeOf({ runId })}>
+    <Feed value={feed}>
+    {/* data-sel-*: выделение в сообщениях ленты даёт плашку действий (ui/SelectionBar.tsx), действия идут в разговор runId */}
     <div className={`thread ${compact ? "is-compact" : ""}`} ref={box} data-sel-scope="" data-sel-run={runId}>
+      <FeedTop todos={todos?.k === "todos" ? todos : undefined} compact={compact} />
       <AnimatePresence initial={false}>
         {groups.map((g) => {
-          const key = Array.isArray(g) ? `steps-${g[0]!.id}` : g.id;
+          // Живая мысль и группа, которую она потом открывает, — одно место ленты: появление второй раз не играет
+          const key = Array.isArray(g) || g.k === "think" ? `steps-${(Array.isArray(g) ? g[0]! : g).id}` : g.id;
           return (
             <motion.div key={key} layout="position" layoutDependency={shift.current} initial={{ opacity: 0, y: 8, filter: "blur(4px)" }} animate={{ opacity: 1, y: 0, filter: "blur(0px)" }} transition={{ duration: 0.32, ease }}>
-              {Array.isArray(g) ? <Steps runId={runId} items={g as Extract<RunItem, { k: "tool" }>[]} target={focusStep} /> :<Item runId={runId} it={g} onReuse={g.id === lastUserId ? reuse : undefined} />}
+              {Array.isArray(g) ? <Steps runId={runId} items={g} target={focusStep} level={level} /> : g.k === "think" ? <LiveThought it={g} full={level === "full"} /> : isAgentStep(g) ? <Subagent runId={runId} it={g} inside={agents} target={focusStep} level={level} /> : isFlowStep(g) ? <WorkflowBlock runId={runId} it={g} /> : <Item runId={runId} it={g} via={about.get(g.id)} final={finals.has(g.id)} onReuse={g.id === lastUserId ? reuse : undefined} />}
             </motion.div>
           );
         })}
@@ -184,176 +214,44 @@ export function RunThread({
             type="button"
             className="th-jump"
             onClick={jumpBottom}
-            initial={{ opacity: 0, y: 8, scale: 0.94 }}
-            animate={{ opacity: 1, y: 0, scale: 1 }}
-            exit={{ opacity: 0, y: 6, scale: 0.94 }}
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
             transition={{ duration: 0.18, ease }}
-            aria-label="К последнему сообщению"
           >
-            <ArrowDown size={13} /> Вниз
+            <ArrowDown size={14} aria-hidden /> К последнему сообщению
           </motion.button>
         )}
       </AnimatePresence>
     </div>
+    </Feed>
+    </FileScope>
   );
 }
 
-/** Между двумя снимками ленты изменился только последний ответ: пришёл его следующий кусок. */
-const onlyTailGrew = (a: RunItem[], b: RunItem[]) => a.length === b.length && b.at(-1)?.k === "text" && a.at(-1)?.id === b.at(-1)!.id && a.every((x, i) => x === b[i] || i === b.length - 1);
-
-function TextReply({ runId, it }: { runId: string; it: Extract<RunItem, { k: "text" }> }) {
-  const [copied, setCopied] = useState(false);
-  const copy = () => {
-    if (!it.text) return;
-    void navigator.clipboard?.writeText(it.text).then(() => {
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1600);
-    });
-  };
-  // Пока ответ идёт потоком, меню нет: текст ещё не целиком
-  const done = !it.streaming && !!it.text.trim();
-  const subject = { k: "text" as const, id: it.id, runId, text: it.text };
-  return (
-    <div className={`th-text-wrap ${it.streaming ? "is-streaming" : ""}`} data-sel={done ? "msg" : undefined} {...(done ? menuProps("message", subject) : {})}>
-      <div className={`th-text ${it.streaming ? "is-streaming" : ""}`}>
-        {it.text ? <Markdown source={it.text} /> : <span className="th-caret" />}
-      </div>
-      {done && (
-        <span className="th-text-tools">
-          <MenuButton kind="message" subject={subject} label="ответ" />
-          {it.text.length > 20 && (
-            <button type="button" className={`th-copy ${copied ? "is-copied" : ""}`} onClick={copy} aria-label="Скопировать ответ" data-tip-end data-tip={copied ? "Скопировано" : "Скопировать"}>
-              {copied ? <Check size={12} /> : <Copy size={12} />}
-            </button>
-          )}
-        </span>
-      )}
-    </div>
-  );
-}
-
-/** Вложение в ленте: изображение — миниатюрой с просмотром по клику, остальное — чипом со скачиванием. Файл, удалённый по сроку, тускнеет; ядро не ответило — «Повторить». */
-function SentFile({ f, onView }: { f: FileRef; onView: (f: FileRef) => void }) {
-  const [state, setState] = useState<"ok" | "gone" | "error">("ok");
-  const [attempt, setAttempt] = useState(0);
-  const sub = `${sizeText(f.size)} · ${kindText(f)}`;
-  const download = async () => {
-    const s = await fileState(f.id);
-    setState(s);
-    if (s !== "ok") return;
-    const a = document.createElement("a");
-    a.href = rawUrl(f.id);
-    a.download = f.name;
-    a.click();
-  };
-  const retry = () => {
-    if (f.kind !== "image") return void download();
-    setState("ok");
-    setAttempt(attempt + 1);
-  };
-  if (state === "error") return <AttachmentChip name={f.name} kind={f.kind} sub={sub} state="error" error="не загрузился: ядро не ответило" onRetry={retry} />;
-  if (state === "gone") return <AttachmentChip name={f.name} kind={f.kind} sub="удалён по сроку" dim />;
-  if (f.kind === "image")
-    return (
-      <li>
-        <button type="button" className="att-shot" onClick={() => onView(f)} aria-label={`Открыть ${f.name}`} data-tip={`${f.name} · ${sub}`}>
-          <img
-            src={`${rawUrl(f.id)}${attempt ? `?r=${attempt}` : ""}`}
-            alt={f.name}
-            loading="lazy"
-            onError={() => void fileState(f.id).then((s) => setState(s === "gone" ? "gone" : "error"))}
-          />
-        </button>
-      </li>
-    );
-  return <AttachmentChip name={f.name} kind={f.kind} sub={sub} onOpen={() => void download()} />;
-}
-
-/** Реплика владельца: текст, вложения, копирование и «вернуть в поле» у последней реплики (вместо правки сообщения с веткой). */
-function UserMessage({ runId, it, onReuse }: { runId: string; it: Extract<RunItem, { k: "user" }>; onReuse?: (text: string) => void }) {
-  const [copied, setCopied] = useState(false);
-  const [view, setView] = useState<FileRef | null>(null);
-  const copy = () =>
-    void navigator.clipboard?.writeText(it.text).then(() => {
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1600);
-    });
-  const subject = { k: "user" as const, id: it.id, runId, text: it.text, reuse: onReuse ? () => onReuse(it.text) : undefined };
-  return (
-    <div className="th-user" data-sel={it.text ? "msg" : undefined} {...(it.text ? menuProps("message", subject) : {})}>
-      {it.files && it.files.length > 0 && (
-        <ul className="att-list th-files" aria-label="Вложения сообщения">
-          {it.files.map((f) => (
-            <SentFile key={f.id} f={f} onView={setView} />
-          ))}
-        </ul>
-      )}
-      {it.text && <div className="th-user-text">{it.text}</div>}
-      <span className="th-user-tools">
-        {it.text && onReuse && (
-          <button type="button" className="th-user-btn" onClick={() => onReuse(it.text)} aria-label="Вернуть сообщение в поле ввода" data-tip-end data-tip="Вернуть в поле ввода">
-            <Undo2 size={12} />
-          </button>
-        )}
-        {it.text && (
-          <button type="button" className={`th-user-btn ${copied ? "is-copied" : ""}`} onClick={copy} aria-label="Скопировать сообщение" data-tip-end data-tip={copied ? "Скопировано" : "Скопировать"}>
-            {copied ? <Check size={12} /> : <Copy size={12} />}
-          </button>
-        )}
-        {it.text && <MenuButton kind="message" subject={subject} label="сообщение" className="th-user-btn" />}
-        <span className="th-time">{hhmm(it.t)}</span>
-      </span>
-      <ActionView detail={view ? { kind: "image", file: view, origin: { kind: "attachment", text: view.name } } : null} onClose={() => setView(null)} />
-    </div>
-  );
-}
+/** Между двумя снимками ленты изменился только последний ответ или последняя мысль: пришёл следующий кусок. */
+const onlyTailGrew = (a: RunItem[], b: RunItem[]) => a.length === b.length && (b.at(-1)?.k === "text" || b.at(-1)?.k === "think") && a.at(-1)?.id === b.at(-1)!.id && a.every((x, i) => x === b[i] || i === b.length - 1);
 
 /**
- * Картинка, которую увидел агент, под строкой шага: миниатюра, по клику — подробный вид с источником. Пока грузится —
- * заглушка того же размера; файла уже нет (срок хранения вышел) — тусклая плитка со словами; ядро не ответило — «повторить».
+ * memo: запись ленты не меняется, а заменяется — кусок ответа перерисовывает свою запись, а не все шестьсот.
+ * via — исполнитель, о котором говорит этот ответ ведущего; final — ответ, которым кончился ход.
  */
-function SeenShot({ f, onOpen }: { f: FileRef; onOpen: () => void }) {
-  const [state, setState] = useState<"loading" | "ok" | "gone" | "error">("loading");
-  const [attempt, setAttempt] = useState(0);
-  const failed = () => void fileState(f.id).then((s) => setState(s === "gone" ? "gone" : "error"));
-  if (state === "gone")
-    return (
-      <li className="th-shot is-miss" data-tip={`${f.name}: срок хранения вышел, ядро удалило файл`}>
-        срок хранения вышел
-      </li>
-    );
-  if (state === "error")
-    return (
-      <li>
-        <button
-          type="button"
-          className="th-shot is-miss"
-          onClick={() => {
-            setState("loading");
-            setAttempt(attempt + 1);
-          }}
-          data-tip="Ядро не отдало картинку. Нажми, чтобы повторить"
-        >
-          не загрузилась · повторить
-        </button>
-      </li>
-    );
-  return (
-    <li>
-      <button type="button" className={`th-shot ${state === "loading" ? "skel" : "is-ready"}`} onClick={onOpen} aria-label={`Открыть ${f.name}`} data-tip={`${f.name} · ${sizeText(f.size)}${f.width && f.height ? ` · ${f.width}×${f.height}` : ""}`}>
-        <img key={attempt} src={`${rawUrl(f.id)}${attempt ? `?r=${attempt}` : ""}`} alt={f.name} loading="lazy" decoding="async" onLoad={() => setState("ok")} onError={failed} />
-      </button>
-    </li>
-  );
-}
-
-/** memo: запись ленты не меняется, а заменяется — кусок ответа перерисовывает свою запись, а не все шестьсот. */
-const Item = memo(function Item({ runId, it, onReuse }: { runId: string; it: RunItem; onReuse?: (text: string) => void }) {
+const Item = memo(function Item({ runId, it, via, final, onReuse }: { runId: string; it: RunItem; via?: string; final: boolean; onReuse?: (text: string) => void }) {
   switch (it.k) {
     case "user":
+      if (it.longService) return <details className="th-note tone-plain">
+        <summary>{it.longService === "continue" ? "Jarvis продолжил работу" : "Служебное сообщение Jarvis"}</summary>
+        <div>{it.text}</div>
+      </details>;
       return <UserMessage runId={runId} it={it} onReuse={onReuse} />;
     case "text":
-      return <TextReply runId={runId} it={it} />;
+      return (
+        <FileScope value={scopeOf({ runId, via })}>
+          <TextReply runId={runId} it={it} final={final} />
+        </FileScope>
+      );
+    case "files":
+      return <FileCards files={it.files} runId={runId} item={it.id} />;
     case "ask":
       return <AskCard runId={runId} it={it} />;
     case "permission":
@@ -376,18 +274,14 @@ const Item = memo(function Item({ runId, it, onReuse }: { runId: string; it: Run
       return <LetterCard it={it} />;
     case "handoff":
       return <HandoffCard runId={runId} it={it} />;
+    case "past":
+      return <PastCard runId={runId} it={it} />;
     case "report":
       return <ReportCard runId={runId} it={it} />;
     case "resume":
       return <ResumeCard it={it} />;
     case "note":
       return <div className={`th-note tone-${it.tone}`}>{noteText(it.text)}</div>;
-    case "auto":
-      return (
-        <div className={`th-note tone-${it.by === "turbo" ? "amber" : "plain"}`} data-tip={it.command}>
-          {it.label}: <code className="clip">{it.command}</code>
-        </div>
-      );
     case "result":
       return (
         <div className="th-result">
@@ -401,289 +295,7 @@ const Item = memo(function Item({ runId, it, onReuse }: { runId: string; it: Run
   }
 });
 
-interface StepsProps {
-  runId: string;
-  items: Extract<RunItem, { k: "tool" }>[];
-  /** Шаг из ссылки: группа раскрыта, строка подсвечена. */
-  target?: string;
-}
-/** Группа собирается заново на каждый рендер ленты, поэтому сравниваются сами шаги, а не массив. */
-const sameSteps = (a: StepsProps, b: StepsProps) => a.runId === b.runId && a.target === b.target && a.items.length === b.items.length && a.items.every((x, i) => x === b.items[i]);
-
-const Steps = memo(function Steps({ runId, items, target }: StepsProps) {
-  const sessionId = useStore((s) => s.snap?.runs.find((r) => r.id === runId)?.sessionId ?? null);
-  const [open, setOpen] = useState<string | null>(null);
-  const [detail, setDetail] = useState<ActionDetail | null>(null);
-  const [all, setAll] = useState(false);
-  const many = items.length > 5 && !all && !(target && items.some((t) => t.id === target));
-  const shown = many ? [...items.slice(0, 2), null, ...items.slice(-2)] : items;
-  return (
-    <div className="th-steps">
-      {shown.map((t): ReactNode => {
-        if (!t)
-          return (
-            <button key="more" className="th-step th-step-more" onClick={() => setAll(true)}>
-              <ChevronDown size={13} /> ещё {items.length - 4}
-            </button>
-          );
-        const name = short(t.name);
-        // Браузер агентов (вторая приставка — расширение браузера, оно встречается в старых журналах): что агент делает и на каком сайте, ядро уже написало словами
-        const inBrowser = t.name.startsWith("mcp__chrome-devtools__") || t.name.startsWith("mcp__claude-in-chrome__");
-        const Icon = TOOL_ICON[name] ?? (t.name.startsWith("mcp__") ? Globe : Wrench);
-        const isOpen = open === t.id;
-        const label = inBrowser ? "браузер" : (TOOL_LABEL[name] ?? name);
-        const toggle = () => setOpen(isOpen ? null : t.id);
-        const showImage = t.images?.[0] ? () => setDetail({ kind: "image", file: t.images![0]!, origin: t.origin, step: [label, t.target].filter(Boolean).join(" · ") }) : undefined;
-        const stepText = [label, t.target].filter(Boolean).join(" · ");
-        const showOutput = () => setDetail({ kind: "output", runId, stepId: t.id, step: stepText });
-        const subject = { t, runId, label, sessionId, open: isOpen, toggle: t.preview ? toggle : undefined, showImage, showOutput };
-        return (
-          <div key={t.id} className={`th-step-wrap ${target === t.id ? "is-target" : ""}`} data-step={t.id} {...menuProps("tool", subject)}>
-            {/* Шаг без вывода не отключён, а только помечен: отключённая кнопка не берёт фокус, и меню с клавиатуры до неё не дотянется */}
-            <button className={`th-step is-${t.status}`} onClick={() => t.preview && toggle()} aria-disabled={!t.preview || undefined} aria-expanded={t.preview ? isOpen : undefined}>
-              <span className="th-step-icon">{t.status === "run" ? <Loader2 size={13} className="spin" /> : <Icon size={13} />}</span>
-              <span className="th-step-name">{label}</span>
-              {t.target && <span className={inBrowser ? "clip faint" : "mono clip faint"}>{t.target}</span>}
-              {t.status === "err" && <X size={13} className="coral" />}
-            </button>
-            <MenuButton kind="tool" subject={subject} label={[label, t.target].filter(Boolean).join(" · ")} />
-            <AnimatePresence initial={false}>
-              {isOpen && t.preview && (
-                <motion.div className="th-preview-wrap" initial={{ height: 0, opacity: 0 }} animate={{ height: "auto", opacity: 1 }} exit={{ height: 0, opacity: 0 }} transition={{ duration: 0.22, ease }}>
-                  <pre className="th-preview mono">{t.preview}</pre>
-                  {t.preview.length >= PREVIEW_CUT && (
-                    <button type="button" className="th-preview-more" onClick={showOutput}>
-                      <ScrollText size={13} /> Весь вывод
-                    </button>
-                  )}
-                </motion.div>
-              )}
-            </AnimatePresence>
-            {(t.images?.length || t.imagesLost) && (
-              <ul className="th-shots" aria-label="Картинки, которые увидел агент">
-                {t.images?.map((f) => (
-                  <SeenShot key={f.id} f={f} onOpen={() => setDetail({ kind: "image", file: f, origin: t.origin, step: [label, t.target].filter(Boolean).join(" · ") })} />
-                ))}
-                {t.imagesLost && (
-                  <li className="th-shot-lost" data-tip="Картинку агент видел, но ядро её не сохранило: в ленте её не будет">
-                    не сохранено: {t.imagesLost}
-                  </li>
-                )}
-              </ul>
-            )}
-          </div>
-        );
-      })}
-      <ActionView detail={detail} onClose={() => setDetail(null)} />
-    </div>
-  );
-}, sameSteps);
-
-// ---------- карточки решений ----------
-
-/**
- * Одно решение на карточку. Пока запрос в пути, кнопки неактивны, а на нажатой крутится индикатор: клик виден
- * сразу и второй раз не уйдёт. Запросы из lib/control.ts при отказе ядра возвращают null — тогда кнопки оживают,
- * а причину показывает уведомление. При успехе карточку закрывает событие ленты.
- */
-function useSend() {
-  const [busy, setBusy] = useState<string | null>(null);
-  const send = (key: string, request: () => Promise<unknown>) => {
-    if (busy) return;
-    setBusy(key);
-    void request().then((r) => r === null && setBusy(null));
-  };
-  return { busy, send };
-}
-
-function AskCard({ runId, it }: { runId: string; it: Extract<RunItem, { k: "ask" }> }) {
-  const [own, setOwn] = useState<Record<string, string>>({});
-  const [picked, setPicked] = useState<Record<string, string[]>>({});
-  const { busy, send: submit } = useSend();
-  const open = it.state === "open";
-  const send = (answers: Record<string, string>, key = "all") => submit(key, () => decide(runId, it.id, { kind: "ask", answers }));
-  // Одиночный вопрос отвечается кликом по варианту; кнопка появляется, когда ответ вписан своим текстом
-  const single = it.questions.length === 1 && !it.questions[0]!.multiSelect;
-  const left = unanswered(it.questions, picked, own);
-  const sendAll = () => send(Object.fromEntries(it.questions.map((q) => [q.question, askAnswer(q.options.map((o) => o.label), picked[q.question] ?? [], own[q.question] ?? "")])));
-
-  return (
-    <CardShell tone="amber" state={it.state} icon={<ShieldQuestion size={15} />} title={it.questions.length > 1 ? "Несколько вопросов" : (it.questions[0]?.header || "Вопрос")} meta={open ? "ждёт ответа" : undefined}>
-      {it.questions.map((q) => {
-        const ans = it.answers?.[q.question];
-        return (
-          <div key={q.question} className="ask-q">
-            <p className="ask-text">{q.question}</p>
-            {open ? (
-              <>
-                <div className="ask-options">
-                  {q.options.map((o, i) => {
-                    const rec = /рекоменд/i.test(o.label + o.description) || (i === 0 && q.options.length > 1 && /\(рекомендую\)/i.test(o.description));
-                    const sel = picked[q.question]?.includes(o.label);
-                    return (
-                      <button
-                        key={o.label}
-                        className={`ask-opt ${sel || busy === o.label ? "is-picked" : ""}`}
-                        disabled={!!busy}
-                        onClick={() => {
-                          if (single) return send({ [q.question]: askAnswer(q.options.map((x) => x.label), [o.label], own[q.question] ?? "") }, o.label);
-                          setPicked((p) => {
-                            const cur = p[q.question] ?? [];
-                            // Повторный клик снимает отметку в любом вопросе: в ответ уходит всё выделенное вместе со своим текстом,
-                            // и заменить вариант текстом можно только сняв его.
-                            const next = cur.includes(o.label) ? cur.filter((x) => x !== o.label) : q.multiSelect ? [...cur, o.label] : [o.label];
-                            return { ...p, [q.question]: next };
-                          });
-                        }}
-                      >
-                        <span className="ask-opt-label">
-                          {busy === o.label && <Loader2 size={13} className="spin" />}
-                          {o.label.replace(/\s*\(рекомендую\)/i, "")}
-                          {rec && <span className="chip chip-lime">рекомендую</span>}
-                        </span>
-                        {o.description && <span className="ask-opt-desc">{o.description.replace(/\s*\(рекомендую\)/i, "")}</span>}
-                      </button>
-                    );
-                  })}
-                </div>
-                <input
-                  className="ask-own"
-                  placeholder="Свой ответ…"
-                  disabled={!!busy}
-                  value={own[q.question] ?? ""}
-                  onChange={(e) => setOwn((s) => ({ ...s, [q.question]: e.target.value }))}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" && single && !left.length) sendAll();
-                  }}
-                />
-              </>
-            ) : (
-              <Closed text={ans ? `Ответ: ${ans}` : it.state === "expired" ? "Вопрос закрыт без ответа" : "Отвечено"} tone={ans ? "lime" : "plain"} />
-            )}
-          </div>
-        );
-      })}
-      {open && (!single || !left.length) && (
-        <div className="dcard-actions">
-          <button className="btn btn-primary" disabled={!!busy || left.length > 0} onClick={sendAll}>
-            {busy === "all" && <Loader2 className="spin" />} Ответить
-          </button>
-          {left.length > 0 && (
-            <span className="faint ask-left" role="status">
-              {left.length === it.questions.length ? "Отметь вариант или впиши свой ответ" : `Ещё без ответа: ${left.map((q) => q.header || q.question).join(", ")}`}
-            </span>
-          )}
-        </div>
-      )}
-    </CardShell>
-  );
-}
-
-function PermissionCard({ runId, it }: { runId: string; it: Extract<RunItem, { k: "permission" }> }) {
-  const { busy, send } = useSend();
-  const answer = (key: string, d: Record<string, unknown>) => send(key, () => decide(runId, it.id, { kind: "permission", ...d }));
-  const open = it.state === "open";
-  const Icon = TOOL_ICON[short(it.tool)] ?? Wrench;
-  const isEdit = ["Edit", "Write", "MultiEdit", "NotebookEdit"].includes(it.tool);
-  // Кнопку рисует признак от ядра; само право ядро проверяет по своей записи об этой карточке.
-  const grant = it.runGrant?.join(", ");
-  // runGrantWhat — категория рутины (серверы, чтение вне проекта); иначе runGrantRule есть только у загрузки файлов на сайт;
-  // без обоих разрешение — на программу деплоя
-  const routine = it.runGrantWhat;
-  const upload = !routine && !!it.runGrantRule;
-  if (!open)
-    return <Closed text={`${it.title} — ${it.state === "allowed" ? "разрешено" : it.state === "denied" ? "отклонено" : "запрос закрыт"}`} tone={it.state === "allowed" ? "lime" : it.state === "denied" ? "coral" : "plain"} />;
-  return (
-    <CardShell tone="amber" state={it.state} icon={<Icon size={15} />} title={it.title} meta="нужно разрешение">
-      <pre className="dcard-detail mono">{it.detail}</pre>
-      {it.hint && <p className="dcard-why">{it.hint}</p>}
-      <div className="dcard-actions">
-        <button className="btn btn-primary" disabled={!!busy} onClick={() => answer("allow", { allow: true })}>
-          {busy === "allow" ? <Loader2 className="spin" /> : <Check />} Разрешить
-        </button>
-        {grant && (
-          <button
-            className="btn"
-            disabled={!!busy}
-            onClick={() => answer("run", { allow: true, forRun: true })}
-            data-tip={
-              routine
-                ? `Такие действия пойдут без карточки, пока агент не закончит ход. Рядом с push, деплоем, удалением чужого или обращением к ядру карточка останется. Навсегда это включается в настройках. Действия видны на странице запуска, там же отзыв.`
-                : upload
-                  ? `Файлы из папки проекта и временной папки пойдут на ${grant} без карточки, пока агент не закончит ход. Файл из другого места придёт карточкой. Отправки видны на странице запуска, там же отзыв.`
-                  : `Деплой через ${grant} пойдёт без карточки, пока агент не закончит ход. Команды видны на странице запуска, там же отзыв.`
-            }
-          >
-            {busy === "run" && <Loader2 className="spin" />} {routine ? `Разрешить ${routine} до конца этого запуска` : upload ? `Разрешить загрузки на ${grant} до конца этого запуска` : `Разрешить ${grant} до конца этого запуска`}
-          </button>
-        )}
-        {isEdit && (
-          <button className="btn" disabled={!!busy} onClick={() => answer("always", { allow: true, always: true })}>
-            {busy === "always" && <Loader2 className="spin" />} Разрешать правки до конца
-          </button>
-        )}
-        <button className="btn btn-ghost" disabled={!!busy} onClick={() => answer("deny", { allow: false })}>
-          {busy === "deny" && <Loader2 className="spin" />} Отклонить
-        </button>
-      </div>
-    </CardShell>
-  );
-}
-
-function PlanCard({ runId, it }: { runId: string; it: Extract<RunItem, { k: "plan" }> }) {
-  const [fb, setFb] = useState("");
-  const [revising, setRevising] = useState(false);
-  const { busy, send } = useSend();
-  const answer = (key: string, d: Record<string, unknown>) => send(key, () => decide(runId, it.id, { kind: "plan", ...d }));
-  const open = it.state === "open";
-  return (
-    <CardShell tone={open ? "amber" : "plain"} state={it.state} icon={<ClipboardList size={15} />} title="План готов" meta={open ? "утверди или попроси доработать" : undefined}>
-      <div className="dcard-plan">
-        <Markdown source={it.plan} />
-      </div>
-      {open ? (
-        revising ? (
-          <div className="dcard-revise">
-            <textarea autoFocus value={fb} disabled={!!busy} onChange={(e) => setFb(e.target.value)} placeholder="Что поправить в плане?" rows={3} />
-            <div className="dcard-actions">
-              <button className="btn btn-primary" disabled={!fb.trim() || !!busy} onClick={() => answer("revise", { approve: false, feedback: fb.trim() })}>
-                {busy === "revise" && <Loader2 className="spin" />} Отправить замечания
-              </button>
-              <button className="btn btn-ghost" disabled={!!busy} onClick={() => setRevising(false)}>
-                Отмена
-              </button>
-            </div>
-          </div>
-        ) : (
-          <div className="dcard-actions">
-            <button className="btn btn-primary" disabled={!!busy} onClick={() => answer("edits", { approve: true, mode: "acceptEdits" })}>
-              {busy === "edits" ? <Loader2 className="spin" /> : <Play />} Утвердить, правки сами
-            </button>
-            <button className="btn" disabled={!!busy} onClick={() => answer("confirm", { approve: true, mode: "default" })}>
-              {busy === "confirm" && <Loader2 className="spin" />} Утвердить, с подтверждением
-            </button>
-            <button className="btn btn-ghost" disabled={!!busy} onClick={() => setRevising(true)}>
-              Доработать
-            </button>
-          </div>
-        )
-      ) : (
-        <Closed
-          text={
-            it.state === "approved" && it.held
-              ? "План утверждён — правки начнутся, когда в папке проекта закончит исполнитель другого ведущего"
-              : it.state === "approved"
-                ? "План утверждён — агент работает"
-                : it.state === "revise"
-                  ? `Отправлено на доработку: ${it.feedback ?? ""}`
-                  : "План закрыт"
-          }
-          tone={it.state === "approved" && !it.held ? "lime" : "plain"}
-        />
-      )}
-    </CardShell>
-  );
-}
+// ---------- карточки ведущего ----------
 
 function ProposalCard({ runId, it }: { runId: string; it: Extract<RunItem, { k: "proposal" }> }) {
   const models = useModels();
@@ -691,12 +303,19 @@ function ProposalCard({ runId, it }: { runId: string; it: Extract<RunItem, { k: 
   const [mode, setMode] = useState<Mode>(it.mode);
   const modes = useModeOptions(model);
   const [effort, setEffort] = useState(it.effort ?? "");
+  const budget = useBudget();
   const { busy, send } = useSend();
   const open = it.state === "open";
+  const place = it.role ?? "work";
+  const isLong = longLevel(models.find(m => m.value === model), effort);
+  const speed = useFastStart(model, place, it.speed === "fast");
+  // Режим с карточки владелец может снять; модель без него — запуск пойдёт без него
+  const [ultra, setUltra] = useState(!!it.modes?.includes(ULTRA));
+  const fits = useUltraFits(model, place);
   // Сменили модель, а у неё такого уровня нет — уровень возвращается к «по умолчанию»
-  const pickModel = (m: string) => {
-    setModel(m);
-    if (effort && !effortsOf(m, models).includes(effort)) setEffort("");
+  const pickModel = (v: string) => {
+    setModel(v);
+    if (effort && !levelFits(models.find((m) => m.value === v), place, effort)) setEffort("");
   };
   return (
     <CardShell
@@ -728,6 +347,7 @@ function ProposalCard({ runId, it }: { runId: string; it: Extract<RunItem, { k: 
       )}
       {open && it.offer && <p className="dcard-why">Доступ «{ACCESS[it.offer.access].label}»</p>}
       {it.why && <p className="dcard-why">{it.why}</p>}
+      {open && speed.on && <p className="dcard-why">Первый ход — «Быстро»: {speed.fast.fast?.price ?? "расход выше обычного"}</p>}
       {open && it.offer?.guard && !it.why.includes(it.offer.guard) && <p className="dcard-why">{it.offer.guard}</p>}
       {open ? (
         <>
@@ -744,13 +364,8 @@ function ProposalCard({ runId, it }: { runId: string; it: Extract<RunItem, { k: 
                 ...models.map((m) => ({ value: m.value, label: m.label, hint: m.hint, badge: modelBadge(m) })),
               ]}
             />
-            <SelectMenu
-              value={effort}
-              onChange={setEffort}
-              icon={<Brain size={13} />}
-              ariaLabel="Уровень мышления"
-              options={effortMenu(model, models, effort).map((o) => ({ ...o, label: `мышление: ${o.label}` }))}
-            />
+            <ModeMenu long={place === "work" && mode !== "plan"} model={model} place={place} value={effort} turn={isLong ? undefined : speed.fast} onChange={setEffort} ariaLabel="Уровень мышления" />
+            {isLong && <LongFields {...budget} />}
             <SelectMenu
               value={mode}
               onChange={(v) => setMode(v as Mode)}
@@ -759,13 +374,18 @@ function ProposalCard({ runId, it }: { runId: string; it: Extract<RunItem, { k: 
               options={modes}
             />
           </div>
+          {it.modes?.includes(ULTRA) && (
+            <div className="dcard-switch">
+              <UltraSwitch model={model} place={place} on={ultra} onChange={setUltra} />
+            </div>
+          )}
           <div className="dcard-actions">
             <button
               className="btn btn-primary"
               disabled={!!busy}
               onClick={() =>
                 send("start", async () => {
-                  const r = await answerProposal(runId, it.id, true, { model, mode, effort });
+                  const r = await answerProposal(runId, it.id, true, { model, mode, effort, long: isLong ? budget.budget : undefined, fast: !isLong && speed.on, ...(it.modes ? { modes: ultra && fits ? [ULTRA] : [] } : {}) });
                   if (r?.runId) go(`#/r/${r.runId}`);
                   return r;
                 })
@@ -903,6 +523,12 @@ function DelegationCard({ it }: { it: Extract<RunItem, { k: "delegation" }> }) {
           Лента <ArrowUpRight size={12} />
         </a>
       </div>
+      {/* Живой запуск знает, включён ли режим сейчас и не занят ли он агентами по слову в реплике; без него — записанное в карточке */}
+      {((liveRun ? liveRun.on : it.on)?.includes(ULTRA) || liveRun?.flow) && (
+        <div className="del-row">
+          <UltraTag />
+        </div>
+      )}
       {outcome && <div className={needsWork ? "del-verdict coral" : "del-verdict faint"}>{outcome.reason}</div>}
       {liveRun?.status === "waiting" && liveRun.blockedBy ? (
         <HoldBar runId={it.runId} held={liveRun.blockedBy} plan />
@@ -988,7 +614,8 @@ const FRAME_LINE = /^\[(Начало|Конец) [^\]\n]*· метка [0-9a-f]{
 
 /**
  * Отчёт исполнителя в ленте ведущего, свёрнутый: заголовок (проект и задача), время, ссылка на запуск. Раскрытый — тот
- * текст, что ушёл модели, без строк рамки. Так владелец находит «прошлый отчёт», не открывая запуск.
+ * текст, что ушёл модели, без строк рамки. Так владелец находит «прошлый отчёт», не открывая запуск. Файлы, которые
+ * исполнитель приложил, видны и под свёрнутым.
  */
 function ReportCard({ it, runId }: { runId: string; it: Extract<RunItem, { k: "report" }> }) {
   const [open, setOpen] = useState(false);
@@ -1005,7 +632,7 @@ function ReportCard({ it, runId }: { runId: string; it: Extract<RunItem, { k: "r
         </span>
       </div>
       {it.delivery && !it.wait && (
-        <div className="th-report-wait">
+        <div className={`th-report-wait ${it.delivery === "uncertain" || it.delivery === "interrupted" ? "is-ask" : ""}`}>
           {deliveryLabels[it.delivery]}
           {(it.delivery === "uncertain" || it.delivery === "interrupted") && it.reportId && it.attempt && (
             <button type="button" className="btn btn-sm" onClick={() => {
@@ -1030,10 +657,16 @@ function ReportCard({ it, runId }: { runId: string; it: Extract<RunItem, { k: "r
       <AnimatePresence initial={false}>
         {open && (
           <motion.div className="th-handoff-pack" initial={{ height: 0, opacity: 0 }} animate={{ height: "auto", opacity: 1 }} exit={{ height: 0, opacity: 0 }} transition={{ duration: 0.22, ease }}>
-            <pre>{it.text.replace(FRAME_LINE, "").replace(/\n{3,}/g, "\n\n").trim()}</pre>
+            {/* Пути в отчёте — от папки того запуска, который его написал */}
+            <FileScope value={scopeOf({ runId, via: it.from })}>
+              <div className="th-report-text">
+                <Markdown source={it.text.replace(FRAME_LINE, "").replace(/\n{3,}/g, "\n\n").trim()} shots />
+              </div>
+            </FileScope>
           </motion.div>
         )}
       </AnimatePresence>
+      {!!it.files?.length && <FileCards files={it.files} runId={runId} item={it.id} via={it.from} />}
     </div>
   );
 }
@@ -1047,19 +680,11 @@ function noteText(text: string): ReactNode {
 /**
  * Пересменка ведущего: что и почему перенесено (строка ядра) и «где мы остановились» — факты ядра короткими строками,
  * они не зависят от модели. Вторым уровнем — «Текст для модели», ровно тот пакет, что она получила. «Вернуть прошлый
- * разговор» — с ценой и тем, что возврат перенесёт обратно. Кнопка — только в текущем разговоре ведущего и только пока
- * прошлый не возвращён: ядро остальное и так отвергнет.
+ * разговор» — только в текущем разговоре ведущего и только пока прошлый не возвращён.
  */
 function HandoffCard({ runId, it }: { runId: string; it: Extract<RunItem, { k: "handoff" }> }) {
   const [open, setOpen] = useState(false);
-  const [busy, setBusy] = useState(false);
   const current = useStore((s) => s.snap?.leads?.find((l) => l.id === it.lead)?.runId === runId);
-  const back = async () => {
-    setBusy(true);
-    await restoreLeadRun(it.lead, it.from);
-    setBusy(false);
-  };
-  const cost = `дорогой ход: весь прошлый разговор, ${Math.round(it.ctx / 1000)} тыс. токенов, запишется заново. Из этого разговора прошлый узнает только реплики и ответы строкой; мини-ТЗ и листы перенесутся`;
   return (
     <div className="th-handoff">
       <div className="th-handoff-head">
@@ -1082,15 +707,7 @@ function HandoffCard({ runId, it }: { runId: string; it: Extract<RunItem, { k: "
         {it.restored ? (
           <span>Прошлый разговор возвращён</span>
         ) : (
-          current &&
-          !it.program && (
-            <>
-              <button type="button" className="btn btn-sm" disabled={busy} onClick={() => void back()}>
-                {busy ? <Loader2 size={13} className="spin" /> : <ArrowUpRight size={13} />} Вернуть прошлый разговор
-              </button>
-              <span className="faint">{cost}</span>
-            </>
-          )
+          current && <ReturnTalk lead={it.lead} from={it.from} ctx={it.ctx} />
         )}
       </div>
       <AnimatePresence initial={false}>

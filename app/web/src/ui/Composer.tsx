@@ -4,20 +4,27 @@
 // Диктовка подключена хуком useDictationField.ts, подпись под полем — ComposerHint.tsx.
 import { ArrowUp, CircleStop, Paperclip } from "lucide-react";
 import { AnimatePresence } from "motion/react";
-import { useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type ReactNode, type Ref } from "react";
-import type { AttachmentMeta } from "../lib/types.ts";
-import { LIMITS, discard, kindText, prepare, rawUrl, sizeText, takeParcel, unsentMeta, upload, useFileDrag, useInbox } from "../lib/attachments.ts";
+import { useEffect, useId, useImperativeHandle, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode, type Ref } from "react";
+import type { AttachmentMeta, RunItem, TurnPicked } from "../lib/types.ts";
+import { LIMITS, discard, kindText, prepare, sizeText, takeParcel, unsentMeta, upload, useFileDrag, useInbox } from "../lib/attachments.ts";
+import { attachmentThumb, openAttachment } from "../lib/files.ts";
 import { announce, useStore } from "../lib/store.ts";
+import { readDraft, sendId, sentBack, sentDone, sentKeep, sentReturned, sentTake, useSentBack, writeDraft } from "../lib/draft.ts";
+import { putHint, tokenAt, useHints, type Hint } from "../lib/find.ts";
 import { appendQuote } from "../lib/insert.ts";
+import { escTaken } from "../lib/layers.ts";
+import { atDesk, touch } from "../lib/phone.ts";
 import { AttachmentChip } from "./AttachmentChip.tsx";
 import { ComposerHint } from "./ComposerHint.tsx";
+import { HintList } from "./HintList.tsx";
 import { MicButton, VoiceBar } from "./Dictation.tsx";
-import { ActionView } from "./ActionView.tsx";
 import { useDictationField } from "./useDictationField.ts";
 
 export interface ComposerMessage {
   text: string;
   attachments: string[];
+  /** Номер отправки: повтор того же сообщения несёт прежний, и ядро не выполнит его дважды. */
+  sendId?: string;
 }
 
 export interface ComposerHandle {
@@ -59,10 +66,16 @@ interface Props {
   ref?: Ref<ComposerHandle>;
   /** Ключ черновика в localStorage и адрес для passTo. Без ключа черновик не хранится. */
   draftKey?: string;
+  /** Лента разговора: реплика, которую программа не приняла, возвращается отсюда в поле. */
+  history?: readonly RunItem[];
+  /** Вместе с такой репликой вернулся выбор на её ход: «Подумать глубже», «Быстро», снятый Ultra Code. */
+  onReturned?: (pick: TurnPicked) => void;
+  /** Откуда пишут («project=…&model=…», «session=…&model=…», «run=…»): по нему ядро называет файлы для «@» и команды для «/». Нет — подсказок нет. */
+  suggest?: string;
   placeholder: string;
   /** true — сообщение принято. false — текст и вложения возвращаются в поле. */
   onSubmit: (m: ComposerMessage) => Promise<boolean>;
-  /** Идёт ход: вместо отправки показывается «Прервать», отправка с клавиатуры остаётся. */
+  /** Идёт ход: с пустым полем кнопка — «Прервать», с набранным — «Отправить», а «Прервать» стоит рядом. Esc дважды прерывает. */
   working?: boolean;
   onStop?: () => void;
   /** Можно ли прикладывать файлы. */
@@ -89,18 +102,22 @@ interface Props {
 }
 
 let seq = 0;
-const draftName = (key: string) => `jarvis:draft:${key}`;
+/** Сколько первое нажатие Esc ждёт второго. */
+const ESC_MS = 2500;
+/** После отправки «Прервать» встаёт на место «Отправить»: второй щелчок двойного нажатия не должен оборвать ход. */
+const AFTER_SEND_MS = 600;
 const PASTE_NAME = "Вставленный текст.txt";
+/** По чему видно, что сообщение то же самое: поле, текст и вложения. */
+const messageKey = (field: string | undefined, text: string, ids: readonly string[]) => JSON.stringify([field, text, ids]);
 
 export function Composer({
-  ref, draftKey, placeholder, onSubmit, working, onStop, attachments = true, voice: wantsVoice = true, submitOn = "enter", clearOn = "send", hideSend, canSubmit = true,
+  ref, draftKey, history, onReturned, suggest, placeholder, onSubmit, working, onStop, attachments = true, voice: wantsVoice = true, submitOn = "enter", clearOn = "send", hideSend, canSubmit = true,
   rows = 1, maxHeight = 200, className = "", hint, initialText = "", autoFocus, dropZone, onState,
 }: Props) {
   const [text, setText] = useState(initialText);
   const [items, setItems] = useState<Item[]>([]);
   const [sending, setSending] = useState(false);
   const [said, setSaid] = useState("");
-  const [view, setView] = useState<AttachmentMeta | null>(null);
   const root = useRef<HTMLDivElement>(null);
   const area = useRef<HTMLTextAreaElement>(null);
   const picker = useRef<HTMLInputElement>(null);
@@ -108,7 +125,28 @@ export function Composer({
   const [loaded, setLoaded] = useState(!draftKey);
   const dragging = useFileDrag() && attachments;
   const inbox = useInbox();
+  const back = useSentBack();
+  /** Чьё поле сейчас на экране; null — его уже нет. */
+  const hereKey = useRef<string | null>(null);
+  useEffect(() => {
+    hereKey.current = draftKey ?? null;
+    return () => void (hereKey.current = null);
+  }, [draftKey]);
   const conn = useStore((s) => s.conn);
+  const stoppable = !!working && !!onStop;
+  /** Esc нажат один раз: ждём второго, подпись под полем говорит, что он сделает. */
+  const [escArmed, setEscArmed] = useState(false);
+  const sentAt = useRef(0);
+  /** Не принятое ядром: ответ мог и потеряться, поэтому то же самое сообщение уйдёт с тем же номером. */
+  const failed = useRef<{ id: string; what: string } | null>(null);
+  useEffect(() => {
+    if (!escArmed) return;
+    const t = setTimeout(() => setEscArmed(false), ESC_MS);
+    return () => clearTimeout(t);
+  }, [escArmed]);
+  useEffect(() => {
+    if (!stoppable) setEscArmed(false);
+  }, [stoppable]);
 
   const patch = (key: string, p: Partial<Item>) => setItems((cur) => cur.map((x) => (x.key === key ? { ...x, ...p } : x)));
 
@@ -169,6 +207,47 @@ export function Composer({
   const dictation = useDictationField({ enabled: wantsVoice, area, text, setText, say: setSaid });
   const { voice } = dictation;
 
+  // Подсказки «@» и «/»: открыты, пока набирается слово со знаком; Esc прячет их до следующего такого слова
+  const hintsId = useId();
+  const [focused, setFocused] = useState(false);
+  const [caret, setCaret] = useState<number | null>(null);
+  const [sel, setSel] = useState(0);
+  const typed = suggest && focused && !dictation.open && caret !== null ? tokenAt(text, caret) : null;
+  const typedKey = typed ? typed.kind + typed.at : "";
+  const [hiddenKey, setHiddenKey] = useState("");
+  const token = typedKey === hiddenKey ? null : typed;
+  const { hints, state: hintsState, cut, note } = useHints(suggest, token);
+  const hintsNote = !token || hintsState === "off" ? undefined : hintsState === "busy" ? "Читаю список…" : hintsState === "error" ? "Список не пришёл: ядро не ответило" : token.kind === "@" && !hints.length ? "Такого файла в проекте нет" : cut ? "Проект большой: ищу не по всем файлам" : undefined;
+  const hintsOpen = !!token && (hints.length > 0 || !!hintsNote || !!note);
+  useEffect(() => {
+    if (!typedKey) setHiddenKey("");
+  }, [typedKey]);
+  useEffect(() => setSel(0), [typedKey, token?.q]);
+  const pickHint = (h: Hint) => {
+    if (h.blocked) return;
+    const r = putHint(text, caret!, token!, h.put);
+    setText(r.value);
+    setCaret(r.caret);
+    requestAnimationFrame(() => {
+      area.current?.focus();
+      area.current?.setSelectionRange(r.caret, r.caret);
+    });
+  };
+  /** Клавиша открытому списку: true — забрал. Esc закрывает только его и первым из двух для «Прервать» не считается. */
+  const hintKey = (e: KeyboardEvent<HTMLTextAreaElement>): boolean => {
+    if (!hintsOpen || e.nativeEvent.isComposing || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return false;
+    const step = e.key === "ArrowDown" ? 1 : e.key === "ArrowUp" ? -1 : 0;
+    if (e.key === "Escape") setHiddenKey(typedKey);
+    else if (!hints.length) return false;
+    else if (step) setSel((sel + step + hints.length) % hints.length);
+    else if (e.key === "Enter" || e.key === "Tab") pickHint(hints[sel] ?? hints[0]!);
+    else return false;
+    setEscArmed(false);
+    e.preventDefault();
+    e.stopPropagation();
+    return true;
+  };
+
   const uploading = items.some((x) => x.state === "prep" || x.state === "up");
   const broken = items.some((x) => x.state === "error");
   const trimmed = text.trim();
@@ -178,12 +257,24 @@ export function Composer({
     if (!ready) return;
     const sent = { text: trimmed, items };
     const instant = clearOn === "send";
+    sentAt.current = Date.now();
+    const attachments = items.map((x) => x.meta!.id);
+    const what = messageKey(draftKey, sent.text, attachments), id = failed.current?.what === what ? failed.current.id : sendId();
+    failed.current = null;
+    // Отказ бывает поздним: до ответа отправленное лежит под ключом поля и переживает его уход с экрана
+    const kept = instant ? draftKey : undefined;
+    if (kept) sentKeep(kept, { text: sent.text, ids: attachments }, id);
     if (instant) {
       setText("");
       setItems([]);
     } else setSending(true);
-    const ok = await onSubmit({ text: sent.text, attachments: items.map((x) => x.meta!.id) });
+    const ok = await onSubmit({ text: sent.text, attachments, sendId: id }).catch(() => false);
     if (!instant) setSending(false);
+    if (kept) {
+      if (!ok && hereKey.current !== kept) return sentBack(id);
+      sentDone(kept, id);
+    }
+    if (!ok) failed.current = { id, what };
     if (ok) {
       if (!instant) {
         setText("");
@@ -224,11 +315,20 @@ export function Composer({
   }));
 
   // Автовысота: по содержимому до потолка; после отправки и подстановки текста пересчитывается сама.
+  // Ширина тоже меняет число строк: список помощников свернули, окно сузили.
   useLayoutEffect(() => {
     const el = area.current;
     if (!el) return;
-    el.style.height = "auto";
-    el.style.height = `${Math.min(maxHeight, el.scrollHeight)}px`;
+    let width = 0;
+    const fit = () => {
+      width = el.clientWidth;
+      el.style.height = "auto";
+      el.style.height = `${Math.min(maxHeight, el.scrollHeight)}px`;
+    };
+    fit();
+    const watch = new ResizeObserver(() => el.clientWidth !== width && fit());
+    watch.observe(el);
+    return () => watch.disconnect();
   }, [text, maxHeight, dictation.open]);
 
   useEffect(() => {
@@ -239,22 +339,36 @@ export function Composer({
     onState?.({ empty: !text && !items.length, text: trimmed, ready });
   }, [text, items.length, ready]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  /** Вложения по id — обратно в лоток; целы ли они, скажет ядро. */
+  const putBack = (ids: string[]) => {
+    const kept = ids.slice(0, LIMITS.perMessage).map((id): Item => ({ key: `draft-${id}`, name: "Файл из черновика", size: 0, state: "prep", pct: 0, draftId: id }));
+    if (!kept.length) return;
+    setItems((cur) => [...kept.filter((k) => !cur.some((x) => x.key === k.key)), ...cur]);
+    for (const it of kept) void verify(it);
+  };
+
   // Черновик: текст и уже загруженные вложения переживают перезагрузку страницы. Вложения встают в лоток сразу, до ответа
   // ядра: черновик перезаписывается с первой же правки текста, и непроверенный файл иначе выпал бы из него навсегда.
   useEffect(() => {
     if (!draftKey) return;
-    try {
-      const d = JSON.parse(localStorage.getItem(draftName(draftKey)) ?? "null") as { text?: unknown; ids?: unknown } | null;
-      if (d && typeof d.text === "string" && d.text) setText((cur) => cur || (d.text as string));
-      const ids = Array.isArray(d?.ids) ? d.ids.filter((x): x is string => typeof x === "string").slice(0, LIMITS.perMessage) : [];
-      const kept = ids.map((id): Item => ({ key: `draft-${id}`, name: "Файл из черновика", size: 0, state: "prep", pct: 0, draftId: id }));
-      setItems((cur) => [...kept.filter((k) => !cur.some((x) => x.key === k.key)), ...cur]);
-      for (const it of kept) void verify(it);
-    } catch {
-      // битый черновик — начинаем с пустого поля
-    }
+    const d = readDraft(draftKey);
+    if (d.text) setText((cur) => cur || d.text);
+    putBack(d.ids);
     setLoaded(true);
   }, [draftKey]); // eslint-disable-line react-hooks/exhaustive-deps
+  // Программа отказалась начать ход уже после ответа ядра: реплика лежит в ленте с отметкой и идёт тем же путём, что отказ ядра
+  useEffect(() => {
+    if (draftKey && history) sentReturned(draftKey, history);
+  }, [draftKey, history]);
+  // Непринятое возвращается в своё поле, где бы владелец ни был в момент отказа; набранное с тех пор остаётся ниже
+  useEffect(() => {
+    const d = draftKey ? sentTake(draftKey) : null;
+    if (!d) return;
+    if (d.text) setText((cur) => (cur.trim() ? `${d.text}\n${cur}` : d.text));
+    putBack(d.ids);
+    if (d.pick) onReturned?.(d.pick);
+    if (d.id) failed.current = { id: d.id, what: messageKey(draftKey, d.text, d.ids) };
+  }, [back, draftKey]); // eslint-disable-line react-hooks/exhaustive-deps
   // Ядро вернулось — непроверенные файлы черновика проверяются сами
   useEffect(() => {
     if (conn === "open") for (const it of items) if (it.state === "error" && it.draftId) retry(it);
@@ -267,13 +381,7 @@ export function Composer({
     if (!draftKey || !loaded) return;
     const save = () => {
       pendingDraft.current = null;
-      const ids = items.map((x) => x.meta?.id ?? x.draftId).filter((x) => !!x);
-      try {
-        if (!text && !ids.length) localStorage.removeItem(draftName(draftKey));
-        else localStorage.setItem(draftName(draftKey), JSON.stringify({ text, ids }));
-      } catch {
-        // хранилище браузера переполнено или выключено — черновик просто не сохранится
-      }
+      writeDraft(draftKey, text, items.map((x) => x.meta?.id ?? x.draftId).filter((x) => !!x) as string[]);
     };
     pendingDraft.current = save;
     const t = setTimeout(save, 300);
@@ -313,11 +421,31 @@ export function Composer({
 
   const status = dragging
     ? "Отпусти, чтобы прикрепить"
-    : uploading
-      ? "Дождись загрузки — потом можно отправить"
-      : broken
-        ? "Убери файл с ошибкой или нажми «Повторить»"
-        : null;
+    : escArmed
+      ? "Esc ещё раз — прервать ход"
+      : uploading
+        ? "Дождись загрузки — потом можно отправить"
+        : broken
+          ? "Убери файл с ошибкой или нажми «Повторить»"
+          : null;
+
+  /**
+   * Esc в поле при идущем ходе: первое нажатие предупреждает, второе подряд прерывает — случайное ничего не стоит. Удержание
+   * клавиши вторым нажатием не считается, любая другая клавиша снимает ожидание. Меню, окну и боковой панели Esc нужнее.
+   */
+  const onEscape = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.key !== "Escape") return setEscArmed(false);
+    if (!stoppable || e.repeat || e.nativeEvent.isComposing || dictation.open || escTaken()) return;
+    if (escArmed) {
+      setEscArmed(false);
+      setSaid("Прерываю ход");
+      onStop();
+    } else {
+      setEscArmed(true);
+      setSaid("Нажми Esc ещё раз, чтобы прервать ход");
+    }
+  };
+  const filled = !!trimmed || items.length > 0;
 
   return (
     <div className="cmp" ref={root} onKeyDown={dictation.onKeyDown}>
@@ -338,9 +466,9 @@ export function Composer({
                   state={it.state}
                   pct={it.pct}
                   error={it.error}
-                  thumb={m?.kind === "image" ? rawUrl(m.id) : undefined}
+                  {...(m ? attachmentThumb(m) : {})}
                   warn={warn}
-                  onOpen={m?.kind === "image" ? () => setView(m) : undefined}
+                  onOpen={m ? () => openAttachment(m) : undefined}
                   onRetry={it.state === "error" && (it.file || it.draftId) ? () => retry(it) : undefined}
                   onRestore={it.pasted ? () => restore(it) : undefined}
                   onRemove={() => remove(it)}
@@ -374,8 +502,14 @@ export function Composer({
             value={text}
             placeholder={placeholder}
             readOnly={dictation.open}
+            aria-autocomplete={suggest ? "list" : undefined}
+            aria-controls={hintsOpen && hints.length ? hintsId : undefined}
+            aria-activedescendant={hintsOpen && hints.length ? `${hintsId}-${sel}` : undefined}
+            onFocus={() => setFocused(true)}
+            onSelect={(e) => setCaret(e.currentTarget.selectionStart === e.currentTarget.selectionEnd ? e.currentTarget.selectionStart : null)}
             onChange={(e) => {
               setText(e.target.value);
+              setCaret(e.target.selectionStart);
               // владелец пошёл дальше руками: заметка диктовки (и отменённая запись при ней) больше не нужна
               if (voice.note) voice.dismiss();
             }}
@@ -392,9 +526,18 @@ export function Composer({
                 addFiles([new File([pasted], PASTE_NAME, { type: "text/plain" })], pasted);
               }
             }}
+            // Ушёл из поля (открыл файл, окно) — следующий Esc здесь снова первый
+            onBlur={() => {
+              setEscArmed(false);
+              setFocused(false);
+            }}
             onKeyDown={(e) => {
+              if (hintKey(e)) return;
+              onEscape(e);
               // Enter во время набора через IME подтверждает слово, а не отправляет сообщение
               if (e.key !== "Enter" || e.nativeEvent.isComposing || dictation.open) return;
+              // На экранной клавиатуре Shift+Enter нет: Enter там — новая строка, отправляет кнопка
+              if (submitOn === "enter" && touch()) return;
               const go = submitOn === "enter" ? !e.shiftKey && !e.ctrlKey && !e.metaKey : e.ctrlKey || e.metaKey;
               if (!go) return;
               e.preventDefault();
@@ -403,29 +546,36 @@ export function Composer({
             }}
           />
           {dictation.available && <MicButton voice={voice} onStart={dictation.start} />}
-          {!hideSend &&
-            (working && onStop ? (
-              <button type="button" className="composer-btn is-stop" onClick={onStop} aria-label="Прервать ход" data-tip-end data-tip="Прервать ход">
-                <CircleStop size={16} />
-              </button>
-            ) : (
-              <button type="button" className="composer-btn" onClick={() => void submit()} disabled={!ready} aria-label="Отправить" data-tip-end data-tip={status ?? undefined}>
-                <ArrowUp size={16} />
-              </button>
-            ))}
+          {!hideSend && stoppable && (
+            <button
+              type="button"
+              className="composer-btn is-stop"
+              onClick={() => Date.now() - sentAt.current > AFTER_SEND_MS && onStop()}
+              aria-label="Прервать ход"
+              data-tip-end
+              data-tip={root.current?.closest(".drawer") ? "Прервать ход" : "Прервать ход · Esc дважды"}
+            >
+              <CircleStop size={16} />
+            </button>
+          )}
+          {!hideSend && (!stoppable || filled) && (
+            <button type="button" className="composer-btn" onClick={() => void submit()} disabled={!ready} aria-label="Отправить" data-tip-end data-tip={status ?? (stoppable ? "Отправить — уйдёт следующим" : undefined)}>
+              <ArrowUp size={16} />
+            </button>
+          )}
         </div>
         <AnimatePresence initial={false} mode={dictation.tall ? "sync" : "popLayout"} custom={dictation.tall}>
           {dictation.open && <VoiceBar key="voice" voice={voice} tall={dictation.tall} />}
         </AnimatePresence>
       </div>
+      {hintsOpen && <HintList id={hintsId} kind={token.kind} hints={hints} sel={sel} note={hintsNote ?? note} anchor={root} onSelect={setSel} onPick={pickHint} />}
       <ComposerHint voice={voice} dragging={dragging} status={status} hint={hint} />
       <span className="sr-only" aria-live="polite">
         {said}
       </span>
-      <ActionView detail={view ? { kind: "image", file: view } : null} onClose={() => setView(null)} />
     </div>
   );
 }
 
 /** Подпись под полем по умолчанию: как приложить файл. */
-export const ATTACH_HINT = "Ctrl+V — скриншот · перетащи файл";
+export const ATTACH_HINT = atDesk("Ctrl+V — скриншот · перетащи файл", "Скрепка — фото или файл");

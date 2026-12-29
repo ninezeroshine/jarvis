@@ -12,7 +12,8 @@ import { ok, projDir } from "./kit.ts";
 export async function commands() {
   // ---------- Автоодобрение команд воркеров: белый список, составные команды, папка проекта ----------
   {
-    const SAFE: [string, "bash" | "powershell"][] = [
+    type Sh = "bash" | "powershell";
+    const SAFE: [string, Sh][] = [
       ["git status", "bash"],
       ["git log --oneline -5", "bash"],
       ["git diff HEAD~1 -- src/a.ts", "bash"],
@@ -27,8 +28,27 @@ export async function commands() {
       ["git status 2>&1; git ls-files | head", "bash"],
       ["sed -n '10,40p' core/main.ts", "bash"],
       ["Get-ChildItem -Recurse | Select-Object -First 5", "powershell"],
+      ["git commit --amend --no-edit", "bash"],
+      ["git fetch origin", "bash"],
+      ["git fetch . stage-5:main", "bash"],
+      ["git merge --ff-only stage-5", "bash"],
+      ["git branch -d merged", "bash"],
+      ["git commit -q -F - <<'EOF'\nLong subject\n\nBody line with $dollar and `ticks`\nEOF", "bash"],
+      ["git add -A && git commit -m \"$(cat <<'EOF'\nSubject\n\nBody with \"quotes\"\nEOF\n)\" && git log --oneline -1", "bash"],
+      ["npm --prefix app run check", "bash"],
+      ["npm run test -- --run core", "bash"],
+      ["pnpm lint", "bash"],
+      ["npm run dev:web", "bash"],
+      ["npx tsc --noEmit -p tsconfig.core.json", "bash"],
+      ["npx vitest run", "bash"],
+      ['mkdir -p "$TEMP/jarvis-stand" && cp package.json "$TEMP/jarvis-stand/"', "bash"],
+      ['cd "$TEMP/jarvis-stand" && ls -la', "bash"],
+      ['rm -rf "$TEMP/jarvis-stand"', "bash"],
+      ['Remove-Item "$env:TEMP\\jarvis-stand" -Recurse -Force -Confirm:$false -ErrorAction SilentlyContinue', "powershell"],
+      ['LOCALAPPDATA="$TEMP/jarvis-stand" JARVIS_MEMORY="$TEMP/jarvis-stand/memory" JARVIS_PORT=4795 npm start', "bash"],
+      ['"/c/Program Files/Google/Chrome/Application/chrome.exe" --headless=new --user-data-dir="$TEMP/jarvis-chrome-1" --remote-debugging-port=9334 http://127.0.0.1:4795/', "bash"],
     ];
-    const DANGER: [string, "bash" | "powershell"][] = [
+    const DANGER: [string, Sh][] = [
       ["git push", "bash"],
       ["git reset --hard HEAD", "bash"],
       ["git clean -fd", "bash"],
@@ -54,12 +74,37 @@ export async function commands() {
       ["uniq a.txt b.txt", "bash"],
       ["git grep -O foo", "bash"],
       ["ls; Remove-Item x", "powershell"],
+      ["git fetch origin +main:main", "bash"],
+      ["git fetch --force . a:b", "bash"],
+      ["git merge -X theirs stage", "bash"],
+      ["git branch -D old", "bash"],
+      ["git commit --amend --no-verify", "bash"],
+      ["git commit -F - <<EOF\n$(whoami)\nEOF", "bash"],
+      ["npx some-unknown-tool", "bash"],
+      ["node scripts/anything.mjs", "bash"],
+      ["rm notes.txt", "bash"],
+      ['rm -rf "$TEMP/../x"', "bash"],
+      ["cp .env /tmp/jarvis-x", "bash"],
+      ["mv notes.txt ../../outside.txt", "bash"],
+      ["JARVIS_PORT=4795 npm start", "bash"],
+      ['LOCALAPPDATA="$TEMP/jarvis-stand" JARVIS_MEMORY="$TEMP/jarvis-stand/memory" JARVIS_PORT=4780 npm start', "bash"],
+      ['LOCALAPPDATA="$TEMP/jarvis-stand" JARVIS_PORT=4795 npm start', "bash"],
+      ['LOCALAPPDATA="$TEMP/jarvis-stand" npm start', "bash"],
+      ['LOCALAPPDATA="$TEMP/jarvis-stand" JARVIS_MEMORY="$HOME/jarvis-memory" JARVIS_PORT=4795 npm start', "bash"],
+      ['JARVIS_MEMORY="$TEMP/jarvis-stand/memory" npm start', "bash"],
+      ["FOO=bar npm run build", "bash"],
+      ['chrome --headless --user-data-dir="$TEMP/jarvis-chrome" https://example.com', "bash"],
+      ['chrome --user-data-dir="$TEMP/jarvis-chrome" http://127.0.0.1:4795/', "bash"],
+      ['chrome --headless --user-data-dir="$TEMP/jarvis-chrome" http://127.0.0.1:4780/', "bash"],
+      ["chrome --headless --user-data-dir=profile http://127.0.0.1:4795/", "bash"],
     ];
-    ok(`классификатор: ${SAFE.length} безопасных команд, включая составные, идут без клика`, () => {
-      for (const [cmd, sh] of SAFE) assert.equal(classifyCommand(cmd, projDir, sh).safe, true, cmd);
-    });
-    ok(`классификатор: ${DANGER.length} опасных команд, включая составные с одной опасной частью, ждут владельца`, () => {
-      for (const [cmd, sh] of DANGER) assert.equal(classifyCommand(cmd, projDir, sh).safe, false, cmd);
+    ok("классификатор: разрешённые и опасные команды, в том числе составные", () => {
+      for (const [safe, cases] of [[true, SAFE], [false, DANGER]] as const) {
+        for (const [cmd, sh] of cases) {
+          const result = classifyCommand(cmd, projDir, sh);
+          assert.equal(result.safe, safe, `${sh}: ${cmd} — ${result.reason}`);
+        }
+      }
     });
     ok("классификатор: подпись безопасной команды перечисляет её части", () =>
       assert.equal(classifyCommand("git status && npm run check", projDir).reason, "git status, npm run check"));
@@ -162,7 +207,6 @@ export async function commands() {
 
     // Упоминание — не действие. Примеры — команды исполнителей 21.11.2026, на которых владелец получал карточку:
     // сообщение коммита, поиск и правка текста в файле, удаление своих временных папок, стенд на своём порту.
-    type Sh = "bash" | "powershell";
     const tmpDir = os.tmpdir().replace(/\\/g, "/");
     const MENTION: [string, Sh][] = [
       ['git commit -m "Block git push and rm -rf; core is 127.0.0.1:4780, vault.json"', "bash"],
@@ -275,6 +319,12 @@ export async function commands() {
     });
     ok(`жёсткий список: ${STILL.length} похожих команд, где текст выполняется или цель не временная, по-прежнему ждут владельца`, () => {
       for (const [cmd, sh] of STILL) assert.ok(ownerOnly(cmd, sh), cmd);
+    });
+    ok("жёсткий список: обратные косые в коде запуска процесса не скрывают удаление", () => {
+      const body = "require('child\\_process')['exec\\Sync']('rm -rf C:/live')";
+      for (const cmd of ['node -e "' + body + '"', "node -e '" + body.replaceAll("'", '"') + "'", "node <<'EOF'\n" + body + "\nEOF"])
+        assert.equal(ownerOnly(cmd, "bash"), DELETE_RULE, cmd);
+      assert.equal(ownerOnly("node -e \"console.log('rm -rf C:/live')\"", "bash"), null);
     });
     ok("жёсткий список: причина на карточке называет правило", () => {
       assert.equal(ownerOnly('git commit -m "x" && git push'), "публикация наружу (git push)");
@@ -396,7 +446,7 @@ export async function commands() {
     const SSH_READ: string[] = [
       // группа «а» аудита 12.12: состояние машины, сокеты, бан-лист, awk без записи и запуска, цикл по буквальным хостам
       "ssh srv 'df -h; free -m; uptime'", "ssh srv 'ss -tlnp'", "ssh srv 'fail2ban-client status sshd'", `ssh srv 'awk "{print}" /etc/x'`,
-      "for h in fi nl lv; do ssh $h 'uptime'; done",
+      "for h in web db cache; do ssh $h 'uptime'; done",
       "ssh srv 'cat /srv/app/compose.yaml; cat /etc/cron.d/app-backup'",
       'ssh srv "cat /srv/app/backup.sh"',
       'ssh srv "cat /etc/cron.d/app-backup; ls -la /srv/app/shared/backups | tail -4; df -h /srv | tail -1"',
@@ -473,58 +523,6 @@ export async function commands() {
         assert.equal(readOnlySql(sql), false, sql);
     });
 
-    const SAFE2: [string, Sh][] = [
-      ["git commit --amend --no-edit", "bash"],
-      ["git fetch origin", "bash"],
-      ["git fetch . stage-5:main", "bash"],
-      ["git merge --ff-only stage-5", "bash"],
-      ["git branch -d merged", "bash"],
-      ["git commit -q -F - <<'EOF'\nLong subject\n\nBody line with $dollar and `ticks`\nEOF", "bash"],
-      ["git add -A && git commit -m \"$(cat <<'EOF'\nSubject\n\nBody with \"quotes\"\nEOF\n)\" && git log --oneline -1", "bash"],
-      ["npm --prefix app run check", "bash"],
-      ["npm run test -- --run core", "bash"],
-      ["pnpm lint", "bash"],
-      ["npm run dev:web", "bash"],
-      ["npx tsc --noEmit -p tsconfig.core.json", "bash"],
-      ["npx vitest run", "bash"],
-      ['mkdir -p "$TEMP/jarvis-stand" && cp package.json "$TEMP/jarvis-stand/"', "bash"],
-      ['cd "$TEMP/jarvis-stand" && ls -la', "bash"],
-      ['rm -rf "$TEMP/jarvis-stand"', "bash"],
-      ['Remove-Item "$env:TEMP\\jarvis-stand" -Recurse -Force -Confirm:$false -ErrorAction SilentlyContinue', "powershell"],
-      ['LOCALAPPDATA="$TEMP/jarvis-stand" JARVIS_MEMORY="$TEMP/jarvis-stand/memory" JARVIS_PORT=4795 npm start', "bash"],
-      ['"/c/Program Files/Google/Chrome/Application/chrome.exe" --headless=new --user-data-dir="$TEMP/jarvis-chrome-1" --remote-debugging-port=9334 http://127.0.0.1:4795/', "bash"],
-    ];
-    const DANGER2: [string, Sh][] = [
-      ["git fetch origin +main:main", "bash"],
-      ["git fetch --force . a:b", "bash"],
-      ["git merge -X theirs stage", "bash"],
-      ["git branch -D old", "bash"],
-      ["git commit --amend --no-verify", "bash"],
-      ["git commit -F - <<EOF\n$(whoami)\nEOF", "bash"],
-      ["npx some-unknown-tool", "bash"],
-      ["node scripts/anything.mjs", "bash"],
-      ["rm notes.txt", "bash"],
-      ['rm -rf "$TEMP/../x"', "bash"],
-      ["cp .env /tmp/jarvis-x", "bash"],
-      ["mv notes.txt ../../outside.txt", "bash"],
-      ["JARVIS_PORT=4795 npm start", "bash"],
-      ['LOCALAPPDATA="$TEMP/jarvis-stand" JARVIS_MEMORY="$TEMP/jarvis-stand/memory" JARVIS_PORT=4780 npm start', "bash"],
-      ['LOCALAPPDATA="$TEMP/jarvis-stand" JARVIS_PORT=4795 npm start', "bash"],
-      ['LOCALAPPDATA="$TEMP/jarvis-stand" npm start', "bash"],
-      ['LOCALAPPDATA="$TEMP/jarvis-stand" JARVIS_MEMORY="$HOME/jarvis-memory" JARVIS_PORT=4795 npm start', "bash"],
-      ['JARVIS_MEMORY="$TEMP/jarvis-stand/memory" npm start', "bash"],
-      ["FOO=bar npm run build", "bash"],
-      ['chrome --headless --user-data-dir="$TEMP/jarvis-chrome" https://example.com', "bash"],
-      ['chrome --user-data-dir="$TEMP/jarvis-chrome" http://127.0.0.1:4795/', "bash"],
-      ['chrome --headless --user-data-dir="$TEMP/jarvis-chrome" http://127.0.0.1:4780/', "bash"],
-      ["chrome --headless --user-data-dir=profile http://127.0.0.1:4795/", "bash"],
-    ];
-    ok(`классификатор: ${SAFE2.length} команд git, сборки, стенда и временной папки идут без клика`, () => {
-      for (const [cmd, sh] of SAFE2) assert.equal(classifyCommand(cmd, projDir, sh).safe, true, `${cmd} — ${classifyCommand(cmd, projDir, sh).reason}`);
-    });
-    ok(`классификатор: ${DANGER2.length} похожих команд с потерей данных, чужим кодом или выходом из временной папки ждут владельца`, () => {
-      for (const [cmd, sh] of DANGER2) assert.equal(classifyCommand(cmd, projDir, sh).safe, false, cmd);
-    });
     ok("файлы без клика: чтение в проекте, временной папке и папке планов, запись — только во временную", () => {
       const proj = path.join(paths.documents, "Demo");
       const tmpFile = path.join(os.tmpdir(), "jarvis-shots", "1.png");

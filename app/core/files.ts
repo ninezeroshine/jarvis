@@ -7,7 +7,7 @@ import path from "node:path";
 const BUSY_TRIES = 4;
 const BUSY_PAUSE_MS = 25;
 
-function whenFree<T>(fn: () => T): T {
+export function whenFree<T>(fn: () => T): T {
   for (let i = 1; ; i++) {
     try {
       return fn();

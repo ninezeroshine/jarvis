@@ -14,6 +14,8 @@ export const HEAVY_BYTES = 3 * GB;
 export const LIGHT_BYTES = 0.5 * GB;
 /** Потолок ожидания по истории: один выброс не должен держать машину. */
 export const EXPECT_MAX = 8 * GB;
+/** Кругов «снимок — снятие» у команды проекта; последний только проверяет. */
+const CUT_ROUNDS = 4;
 /** Бронь живёт, пока запуск молод: дальше его память видна сама — в свободной памяти машины. */
 export const RESERVE_MS = 10 * 60_000;
 /**
@@ -43,13 +45,15 @@ const BORN_TOLERANCE_MS = 2000;
 /** Корень, которого ещё не видели в снимке, рождён в этом окне вокруг сообщения Run о нём (spawn → spawned синхронно). */
 const ROOT_WINDOW_MS = 5000;
 
-export type ResClass = "work" | "read";
+export type ResClass = "work" | "read" | "command";
 /** Что ядро знает о запуске до старта: по этому — ожидаемая память. */
 export interface StartInfo {
   /** Папка проекта: ключ истории. */
   cwd: string;
   role: "inspect" | "plan" | "work" | null;
   browser: boolean;
+  /** Команда проекта, которую запустил владелец (core/actions/): своя история пиков, тормоз её не касается. */
+  command?: true;
 }
 /** Память дерева запуска по последнему снимку. */
 export interface RunUsage {
@@ -66,9 +70,13 @@ export interface RunUsage {
 interface Member {
   pid: number;
   born: number;
+  /** Имя программы; у дерева прошлой жизни ядра его нет. */
+  name?: string;
   /** Отпущен самим исполнителем: родитель ушёл, пока корень был жив (start, Start-Process, служба владельца). */
   detached?: true;
 }
+/** Кто запустил процесс: команда агента Workflow, команда исполнителя, сама программа (сервер MCP) или неизвестно. */
+type Origin = "flow" | "main" | "own" | "unknown";
 interface Tree {
   root: { pid: number; born: number | null; at: number };
   live: boolean;
@@ -79,6 +87,10 @@ interface Tree {
   gone: Map<number, Gone>;
   /** Дерево прошлой жизни ядра: снимаются только точные pid и рождение, без поиска сирот. */
   exact?: true;
+  /** Запуск команды проекта, чьё это дерево: в следующей жизни ядра по нему отвечают, снята ли команда. */
+  command?: string;
+  /** Корень такого дерева виден живым: с этого снимка его сироты доказаны, как у своего. */
+  seen?: true;
   usage: RunUsage | null;
   peak: number;
   sampled: boolean;
@@ -86,6 +98,12 @@ interface Tree {
   worker: boolean;
   /** Остановлен владельцем или ведущим: снимается всё дерево, вместе с отпущенным. */
   stopped?: true;
+  /** Процесс снят ради Workflow: уходит запущенное его агентами, остальное остаётся и называется. */
+  cut?: (main: string[], unknown: string[]) => void;
+  /** Команды оболочки, известные до запуска: по ним узнаётся, чья оболочка. */
+  cmds: { key: string; by: "flow" | "main" | "unknown" }[];
+  /** Происхождение виденных процессов; умершие нужны их сиротам. */
+  by: Map<number, { born: number; by: Origin }>;
   /** Процессорное время процессов дерева в прошлом снимке: по разнице — загрузка. */
   cpuPrev?: { at: number; by: Map<number, number> };
 }
@@ -107,14 +125,14 @@ export function placeOf(p: string): string {
   return process.platform === "win32" ? k.toLowerCase() : k;
 }
 
-export const clsOf = (role: StartInfo["role"]): ResClass => (role === "inspect" || role === "plan" ? "read" : "work");
+export const clsOf = (role: StartInfo["role"], command = false): ResClass => (command ? "command" : role === "inspect" || role === "plan" ? "read" : "work");
 
 /**
  * Ожидаемая память запуска: разведка и план — лёгкие; работа — по факту, наибольший пик последних запусков этого
  * проекта (от лёгкого до EXPECT_MAX), без истории — тяжёлый; браузер — не меньше тяжёлого (Chromium сам по себе гигабайты).
  */
 export function expectBytes(info: StartInfo, history: Record<string, number[]>): { bytes: number; from: "history" | "class" } {
-  const cls = clsOf(info.role);
+  const cls = clsOf(info.role, info.command);
   if (cls === "read" && !info.browser) return { bytes: LIGHT_BYTES, from: "class" };
   const peaks = history[`${placeOf(info.cwd)}|${cls}`] ?? [];
   const base = peaks.length ? Math.min(EXPECT_MAX, Math.max(LIGHT_BYTES, ...peaks)) : HEAVY_BYTES;
@@ -216,6 +234,9 @@ export function brakeSet(usage: readonly { runId: string; bytes: number }[], def
   return out;
 }
 
+/** Программы дерева именами, без повторов; окно консоли (conhost) — не программа. */
+const namesOf = (list: readonly RawProc[]) => [...new Set(list.map((p) => p.name).filter((n) => !/^conhost/i.test(n)))];
+
 /** Самая тяжёлая программа дерева словами: «whisper.exe ×15» — копии суммой, одна — просто имя. */
 function topWord(list: readonly RawProc[]): string {
   const g = copyGroups(list, 1, 0)[0];
@@ -311,6 +332,38 @@ function segFree(seg: string): boolean {
 
 export function brakeFree(command: string): boolean {
   return shellParts(command).every((pipe) => pipe.every(segFree));
+}
+
+/** Оболочки, в которых Claude Code выполняет команды. cmd.exe среди них нет: им поднимают серверы MCP. */
+const TOOL_SHELL = /^(bash|sh|zsh|powershell|pwsh)(\.exe)?$/i;
+/** Процессы, которые есть смысл назвать владельцу: оболочки-обёртки — только когда самой программы под ними нет. */
+function programs<T extends { name?: string }>(all: T[]): T[] {
+  const real = all.filter((p) => p.name && !TOOL_SHELL.test(p.name) && !/^conhost/i.test(p.name));
+  return real.length ? real : all;
+}
+/** Сколько команд запуска помнить и сколько знаков каждой. */
+const CMDS_MAX = 2000;
+const CMD_KEY = 4000;
+
+/** Команда без кавычек, пробелов и знаков: в строке процесса она экранирована по-своему. */
+const cmdKey = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, "").slice(0, CMD_KEY);
+
+/**
+ * Чья это оболочка — по самой длинной известной команде в её строке. Claude Code пишет bash -c "… eval '<команда>' …", а
+ * PowerShell получает -EncodedCommand (проба 2026-12-26, 2.1.358). Ту же команду давали и агент, и исполнитель — неизвестно.
+ */
+export function shellOrigin(cmd: string, cmds: Tree["cmds"]): Origin {
+  const code = cmd.match(/-EncodedCommand\s+"?([A-Za-z0-9+/=]+)/i)?.[1];
+  const at = cmd.indexOf("eval '");
+  const text = cmdKey(code ? Buffer.from(code, "base64").toString("utf16le") : at >= 0 ? cmd.slice(at + 6) : cmd);
+  let best = 2;
+  let by: Origin = "unknown";
+  for (const c of cmds) {
+    if (c.key.length < best || !(at >= 0 && !code ? text.startsWith(c.key) : text.includes(c.key))) continue;
+    by = c.key.length === best && by !== c.by && best > 2 ? "unknown" : c.by;
+    best = c.key.length;
+  }
+  return by;
 }
 
 export class Resources {
@@ -414,7 +467,7 @@ export class Resources {
     if (prev) this.leftovers.push(prev);
     clearTimeout(this.sweeps.get(runId));
     this.sweeps.delete(runId);
-    this.trees.set(runId, { root: { pid, born: null, at: this.d.now() }, live: true, cls: clsOf(info.role), key: placeOf(info.cwd), members: new Map(), gone: new Map(), usage: null, peak: 0, sampled: false, worker: info.worker });
+    this.trees.set(runId, { root: { pid, born: null, at: this.d.now() }, live: true, cls: clsOf(info.role, info.command), key: placeOf(info.cwd), members: new Map(), gone: new Map(), usage: null, peak: 0, sampled: false, worker: info.worker, cmds: [], by: new Map(), ...(info.command ? { command: runId } : {}) });
     this.dirty = true;
   }
 
@@ -432,6 +485,43 @@ export class Resources {
     if (t.live) void this.refresh(0);
   }
 
+  /** Перехват пропускает команду оболочки: её процессы узнаются по ней. */
+  command(runId: string, command: string, by: "flow" | "main" | "unknown") {
+    const t = this.trees.get(runId);
+    const key = cmdKey(command);
+    if (!t || !key) return;
+    t.cmds.push({ key, by });
+    if (t.cmds.length > CMDS_MAX) t.cmds.shift();
+  }
+
+  /**
+   * Процесс снимают ради Workflow. Сервер исполнителя мог стоять рядом, поэтому уходит только доказанно запущенное агентами
+   * сценария и то, что держала сама программа; остальное живёт, и left говорит, что именно.
+   */
+  cutFlow(runId: string, left: (main: string[], unknown: string[]) => void) {
+    const t = this.trees.get(runId);
+    if (!t) return;
+    t.cut = left;
+    if (t.live) void this.refresh(0);
+  }
+
+  /** Происхождение процессов дерева: оболочка под корнем — по команде, остальные — от родителя. */
+  private mark(t: Tree, list: readonly RawProc[]) {
+    const here = new Map(list.map((p) => [p.pid, p]));
+    const of = (p: RawProc): Origin => {
+      const was = t.by.get(p.pid);
+      if (was && Math.abs(was.born - (p.born ?? was.born)) < BORN_TOLERANCE_MS) return was.by;
+      const up = p.ppid === undefined ? undefined : here.get(p.ppid);
+      const by: Origin = p.pid === t.root.pid ? "own"
+        : p.ppid === t.root.pid ? (TOOL_SHELL.test(p.name) ? shellOrigin(p.cmd, t.cmds) : "own")
+        : up && up.pid !== p.pid && (up.born ?? 0) <= (p.born ?? 0) + 1000 ? of(up)
+        : ((p.ppid === undefined ? undefined : t.by.get(p.ppid)?.by) ?? "unknown");
+      t.by.set(p.pid, { born: p.born ?? t.root.at, by });
+      return by;
+    };
+    for (const p of list) of(p);
+  }
+
   /** Процесс запуска завершился (остановка, сон по простою, сбой): через SWEEP_GRACE_MS ядро снимает его хвосты. */
   exited(runId: string, root?: number) {
     const t = this.trees.get(runId);
@@ -442,6 +532,17 @@ export class Resources {
     const timer = setTimeout(() => void this.sweep(runId), SWEEP_GRACE_MS);
     timer.unref?.();
     this.sweeps.set(runId, timer);
+  }
+
+  /**
+   * Что запуск отпустил работать отдельно и что останется после его остановки, — именами. Список не полный: процесс, чей
+   * родитель вышел между двумя снимками, в дереве не виден. У остановленного запуска перечислять нечего: отпущенное уйдёт тоже.
+   */
+  async loose(runId: string): Promise<string[]> {
+    await this.refresh(0);
+    const t = this.trees.get(runId);
+    const all = !t || t.stopped ? [] : [...t.members.values()].filter((m) => m.detached);
+    return programs(all).map((m) => `${m.name ?? "процесс"} (PID ${m.pid})`);
   }
 
   /** Память дерева запуска по последнему снимку; null — дерева нет или его ещё не замерили. */
@@ -464,7 +565,8 @@ export class Resources {
   private needSnapshot(): boolean {
     if (this.leftovers.length > 0 || this.active) return true;
     const live = [...this.trees.values()].filter((t) => t.live);
-    if (live.some((t) => t.worker)) return true;
+    // Команда проекта — каждый тик: по её членам следующая жизнь ядра добьёт оставшееся
+    if (live.some((t) => t.worker || t.cls === "command")) return true;
     return live.length > 0 && this.d.now() - this.snapAt >= IDLE_SNAPSHOT_MS;
   }
 
@@ -515,18 +617,23 @@ export class Resources {
     if (!procs) return;
     const at = snap.at;
     this.snapAt = Math.max(this.snapAt, at);
-    for (const t of this.leftovers.splice(0)) this.killTree(t, procs, at);
+    // Команды прошлой жизни ведёт recover: ему ещё отвечать владельцу, сняты ли они
+    const old = this.leftovers;
+    this.leftovers = old.filter((t) => t.exact && t.command);
+    for (const t of old) if (!this.leftovers.includes(t)) this.killTree(t, procs, at);
     for (const t of this.trees.values()) {
       const { list, rootAlive, gone } = treeOf(procs, t.root, t.members, this.d.self, { at, gone: t.gone, orphans: !t.exact });
       t.gone = gone;
+      this.mark(t, list);
       if (rootAlive && t.root.born === null) t.root.born = list.find((p) => p.pid === t.root.pid)?.born ?? t.root.at;
       // Отпущенные самим исполнителем: родителя нет в дереве, а корень жив — служба, которую он оставил владельцу
       const attached = rootAlive ? new Set(treeOf(procs, t.root, new Map(), this.d.self, { at, orphans: false }).list.map((p) => p.pid)) : null;
       const next = new Map<number, Member>();
       for (const p of list.slice(0, MEMBERS_MAX)) {
         const was = t.members.get(p.pid);
-        const detached = was?.detached || (attached !== null && !attached.has(p.pid));
-        next.set(p.pid, { pid: p.pid, born: p.born ?? t.root.at, ...(detached ? { detached: true as const } : {}) });
+        // У команды проекта отпущенного нет: перезапуск ядра снимает её целиком
+        const detached = t.cls !== "command" && (was?.detached || (attached !== null && !attached.has(p.pid)));
+        next.set(p.pid, { pid: p.pid, born: p.born ?? t.root.at, name: p.name, ...(detached ? { detached: true as const } : {}) });
       }
       t.members = next;
       const bytes = list.reduce((s, p) => s + p.bytes, 0);
@@ -610,10 +717,7 @@ export class Resources {
     this.reserves.delete(runId);
     this.paused.delete(runId);
     this.braked.delete(runId);
-    if (t.sampled && this.d.now() - t.root.at >= PEAK_MIN_MS && t.peak > 0) {
-      const k = `${t.key}|${t.cls}`;
-      this.history[k] = [...(this.history[k] ?? []), t.peak].slice(-HISTORY_N);
-    }
+    this.notePeak(t);
     this.dirty = true;
     // Снимок не удался — чаще всего при нехватке памяти, когда хвосты и надо снять: дерево добьёт следующий удачный
     if (!snap.list) this.leftovers.push(t);
@@ -622,10 +726,100 @@ export class Resources {
     return out;
   }
 
+  // ---------- команда проекта (core/actions/) ----------
+
+  /** Дерево команды по свежему снимку; null — снимок не получен. Живых нет — дерево снято с учёта. */
+  private async commandTree(runId: string, t: Tree): Promise<RawProc[] | null> {
+    const snap = await this.d.machine.fresh();
+    if (!snap.list) return null;
+    const { list, rootAlive, gone } = treeOf(snap.list, t.root, t.members, this.d.self, { at: snap.at, gone: t.gone, orphans: !t.exact || t.seen === true });
+    t.gone = t.exact && !t.seen ? new Map() : gone;
+    if (rootAlive && t.exact) t.seen = true;
+    if (rootAlive && t.root.born === null) t.root.born = list.find((p) => p.pid === t.root.pid)?.born ?? t.root.at;
+    t.members = new Map(list.map((p) => [p.pid, { pid: p.pid, born: p.born ?? t.root.at }]));
+    this.dirty = true;
+    if (!list.length && this.trees.get(runId) === t) {
+      this.trees.delete(runId);
+      this.notePeak(t);
+    }
+    this.save();
+    return list;
+  }
+
+  /**
+   * Команда кончилась сама: что она оставила работать, именами; null — снимок не получен. Оставленное не снимается —
+   * «Play.cmd» открывает игру и выходит, — но остаётся под учётом, и снять его можно (cut).
+   */
+  async remains(runId: string): Promise<string[] | null> {
+    this.reserves.delete(runId);
+    const t = this.trees.get(runId);
+    if (!t) return [];
+    const list = await this.commandTree(runId, t);
+    const names = list && namesOf(list);
+    // Осталось одно окно консоли без программы: держать его незачем
+    if (list?.length && !names?.length) {
+      await this.d.kill(list.map((p) => p.pid));
+      this.trees.delete(runId);
+    }
+    return names;
+  }
+
+  /**
+   * Снять дерево команды вместе с корнем и убедиться, что его нет: процесс, рождённый между снимком и снятием, уходит
+   * следующим кругом. [] — снято всё; имена — что пережило; null — снимок не получен, и проверить нечем.
+   */
+  async cut(runId: string): Promise<string[] | null> {
+    this.reserves.delete(runId);
+    const t = this.trees.get(runId);
+    if (!t) return [];
+    let left: string[] | null = null;
+    for (let i = 0; i < CUT_ROUNDS; i++) {
+      const list = await this.commandTree(runId, t);
+      left = list && list.map((p) => p.name);
+      if (left && !left.length) return [];
+      if (list && i < CUT_ROUNDS - 1) await this.d.kill(list.map((p) => p.pid));
+    }
+    return left;
+  }
+
+  /**
+   * Снять команды, которые остались от упавшего ядра, и сказать о каждой: [] — снята и проверена, имена — что ещё живо
+   * (снимается и дальше), "unknown" — корня уже нет, а его дерева ядро не видело ни разу: программы могли остаться, но
+   * искать их по одному номеру родителя нельзя — номер мог достаться чужому. Снимок не получен — команды в ответе нет.
+   */
+  async recover(): Promise<Map<string, string[] | "unknown">> {
+    const out = new Map<string, string[] | "unknown">();
+    for (const t of this.leftovers.filter((x) => x.exact && x.command)) {
+      const id = t.command!, known = t.root.born !== null || t.members.size > 0;
+      this.leftovers = this.leftovers.filter((x) => x !== t);
+      this.trees.set(id, t);
+      const left = await this.cut(id);
+      if (left?.length !== 0) {
+        this.trees.delete(id);
+        this.leftovers.push(t);
+      }
+      if (left) out.set(id, left.length || known || t.seen ? left : "unknown");
+    }
+    return out;
+  }
+
+  /** Пик памяти — в историю папки: по ней бронируется память следующего такого запуска. */
+  private notePeak(t: Tree) {
+    if (!t.sampled || this.d.now() - t.root.at < PEAK_MIN_MS || t.peak <= 0) return;
+    const k = `${t.key}|${t.cls}`;
+    this.history[k] = [...(this.history[k] ?? []), t.peak].slice(-HISTORY_N);
+  }
+
   private killTree(t: Tree, procs: readonly RawProc[], at: number): { killed: number; kept: string[] } {
     const { list } = treeOf(procs, t.root, t.members, this.d.self, { at, gone: t.gone, orphans: !t.exact });
-    const detached = new Set(t.stopped ? [] : [...t.members.values()].filter((m) => m.detached).map((m) => m.pid));
-    // Отпущенный процесс и всё под ним остаются: это то, что исполнитель оставил работать владельцу
+    this.mark(t, list);
+    const by = (pid: number) => t.by.get(pid)?.by ?? "unknown";
+    const loose = new Set([...t.members.values()].filter((m) => m.detached).map((m) => m.pid));
+    // Отпущенный процесс и всё под ним остаются: это то, что исполнитель оставил работать владельцу. Снят Workflow — остаётся
+    // всё, кроме запущенного его агентами и того, что программа держала сама
+    const detached = new Set(
+      t.stopped ? [] : t.cut ? list.filter((p) => by(p.pid) === "main" || by(p.pid) === "unknown" || (by(p.pid) === "own" && loose.has(p.pid))).map((p) => p.pid) : loose,
+    );
     const keep = new Set<number>();
     for (let grew = true; grew; ) {
       grew = false;
@@ -635,6 +829,12 @@ export class Resources {
     // жизни ядра (exact) мог пережить падение ядра — его снимаем
     const kill = list.filter((p) => !keep.has(p.pid) && (t.exact || p.pid !== t.root.pid)).map((p) => p.pid);
     if (kill.length) void this.d.kill(kill).catch(() => undefined);
+    if (t.cut && !t.stopped) {
+      const words = (mine: boolean) => programs(list.filter((p) => keep.has(p.pid) && (by(p.pid) === "main") === mine)).map((p) => `${p.name} (PID ${p.pid})`);
+      const [main, unknown] = [words(true), words(false)];
+      if (main.length || unknown.length) t.cut(main, unknown);
+      t.cut = undefined;
+    }
     return { killed: kill.length, kept: list.filter((p) => keep.has(p.pid)).map((p) => `${p.name} (PID ${p.pid}, ${gb(p.bytes)} ГБ)`) };
   }
 
@@ -643,7 +843,7 @@ export class Resources {
   private load() {
     if (!this.d.file) return;
     try {
-      const j = JSON.parse(fs.readFileSync(this.d.file, "utf8")) as { history?: Record<string, unknown>; trees?: { root?: { pid?: unknown; born?: unknown; at?: unknown }; members?: unknown }[] };
+      const j = JSON.parse(fs.readFileSync(this.d.file, "utf8")) as { history?: Record<string, unknown>; trees?: { root?: { pid?: unknown; born?: unknown; at?: unknown }; members?: unknown; command?: unknown }[] };
       for (const [k, v] of Object.entries(j.history ?? {})) if (Array.isArray(v)) this.history[k] = v.filter((x): x is number => typeof x === "number" && x > 0).slice(-HISTORY_N);
       for (const s of j.trees ?? []) {
         const pid = Number(s.root?.pid);
@@ -653,7 +853,7 @@ export class Resources {
           const [p, b, det] = m as [unknown, unknown, unknown];
           if (Number.isInteger(p) && typeof b === "number") members.set(p as number, { pid: p as number, born: b, ...(det ? { detached: true as const } : {}) });
         }
-        this.leftovers.push({ root: { pid, born: typeof s.root?.born === "number" ? s.root.born : null, at: Number(s.root?.at) || 0 }, live: false, cls: "work", key: "", members, gone: new Map(), exact: true, usage: null, peak: 0, sampled: false, worker: true });
+        this.leftovers.push({ root: { pid, born: typeof s.root?.born === "number" ? s.root.born : null, at: Number(s.root?.at) || 0 }, live: false, cls: "work", key: "", members, gone: new Map(), exact: true, usage: null, peak: 0, sampled: false, worker: true, cmds: [], by: new Map(), ...(typeof s.command === "string" ? { command: s.command } : {}) });
       }
     } catch {
       // файла ещё нет или он битый: начинаем с пустого учёта
@@ -664,7 +864,7 @@ export class Resources {
   save() {
     if (!this.d.file || !this.dirty) return;
     this.dirty = false;
-    const trees = [...this.trees.values(), ...this.leftovers].map((t) => ({ root: t.root, members: [...t.members.values()].map((m) => [m.pid, m.born, ...(m.detached ? [1] : [])]) }));
+    const trees = [...this.trees.values(), ...this.leftovers].map((t) => ({ root: t.root, ...(t.command ? { command: t.command } : {}), members: [...t.members.values()].map((m) => [m.pid, m.born, ...(m.detached ? [1] : [])]) }));
     try {
       writeAtomic(this.d.file, JSON.stringify({ history: this.history, trees }));
     } catch {

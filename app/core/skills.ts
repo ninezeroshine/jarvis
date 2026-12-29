@@ -49,7 +49,7 @@ export interface Skill extends Omit<SkillCopy, "real"> {
 }
 
 /** Копию видит сам Claude Code: общие папки агентов (<папка>/skills/<скилл>/SKILL.md) — домашние и проекта — он не читает. */
-const claudeSees = (c: SkillCopy) => !AGENTS_NAMES.includes(path.basename(path.resolve(c.path, "../../..")));
+export const claudeSees = (c: SkillCopy) => !AGENTS_NAMES.includes(path.basename(path.resolve(c.path, "../../..")));
 
 /** У имени есть личная копия, которую Claude Code возьмёт вместо копии проекта: при совпадении имён личная у него сильнее. */
 export const claudeTakesPersonal = (s: Skill) => s.copies.some((c) => c.scope !== "project" && claudeSees(c));

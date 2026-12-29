@@ -226,9 +226,11 @@ main {
   font-size: var(--t-12);
 }
 .drawer-body {
+  --feed-x: 18px;
+  --feed-b: 8px;
   flex: 1;
   overflow-y: auto;
-  padding: 18px 18px 8px;
+  padding: 18px var(--feed-x) var(--feed-b);
   overscroll-behavior: contain;
 }
 .drawer-foot {
@@ -374,6 +376,37 @@ main {
   flex-direction: column;
   gap: 14px;
 }
+/* Договор ленты: шире неё не бывает ничего. Текст переносится в любом месте — это наследуют все записи и карточки, своего
+   правила переноса им не нужно. Одной строкой стоит только то, что умеет сжаться до многоточия: .clip и метка без значка.
+   Вбок внутри себя прокручиваются код и таблица (.prose pre, .md-table) */
+.thread,
+.dcard {
+  overflow-wrap: anywhere;
+}
+:is(.thread, .dcard) .chip {
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+}
+:is(.thread, .dcard) .chip:not(:has(*)) {
+  display: block;
+  line-height: 22px;
+  text-overflow: ellipsis;
+}
+/* Место уступает текст, а не значок */
+:is(.thread, .dcard) svg {
+  flex: none;
+}
+/* Кнопка с длинным именем растёт вниз */
+:is(.thread, .dcard) .btn:not(.btn-icon) {
+  max-width: 100%;
+  height: auto;
+  min-height: 32px;
+  padding-block: 4px;
+}
+:is(.thread, .dcard) .btn-sm:not(.btn-icon) {
+  min-height: 28px;
+}
 .th-user {
   display: flex;
   flex-direction: column;
@@ -386,7 +419,6 @@ main {
   border-radius: 18px 18px 6px 18px;
   padding: 10px 14px;
   white-space: pre-wrap;
-  word-break: break-word;
   line-height: 1.5;
 }
 .th-time {
@@ -439,19 +471,23 @@ button.th-step:not([aria-disabled="true"]):hover {
 .th-step[aria-disabled="true"] {
   cursor: default;
 }
-/* «⋯» шага — справа поверх строки, на фоне ленты: длинная команда уходит под неё */
+/* «⋯» шага — своим столбцом справа: ни команду, ни счёт строк, ни крестик упавшего шага она не закрывает */
 .th-step-wrap {
-  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
 }
-.th-step-wrap > .more-btn {
-  position: absolute;
-  top: 3px;
-  right: 2px;
-  background: var(--bg-1);
+.th-step-wrap > :not(.th-step, .more-btn) {
+  grid-column: 1 / -1;
 }
-.th-step-wrap > .more-btn:hover,
-.th-step-wrap > .more-btn.is-open {
-  background: var(--bg-3);
+/* Вызов прошёл без вопроса (уровень допуска Авто или Турбо): тихая подпись под шагом, адрес и команда — в подсказке и в самом шаге */
+.th-pass {
+  padding: 0 8px 5px 30px;
+  font-size: var(--t-12);
+  line-height: 1.4;
+}
+.th-step-more > span {
+  font-size: var(--t-12);
 }
 .th-step-icon {
   display: grid;
@@ -462,16 +498,63 @@ button.th-step:not([aria-disabled="true"]):hover {
 .th-step.is-run .th-step-icon {
   color: var(--lime);
 }
+/* Шаги тише ответа: он — главное в ленте. Имя короткое и стоит целиком; у чужого инструмента оно бывает в сорок букв — тогда
+   строку делят имя и то, с чем шаг работал */
 .th-step-name {
-  color: var(--fg-1);
-  font-weight: 500;
+  color: var(--fg-2);
   flex: none;
+  max-width: 60%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.th-text .prose :is(p, li) {
+  color: var(--fg-1);
 }
 .th-step .mono {
   font-size: var(--t-12);
 }
 .th-step-more:hover {
   color: var(--fg-1);
+}
+/* Шаг с файлом (ui/StepRow.tsx): подложка кнопки раскрытия — вся строка, имя файла — своя кнопка поверх */
+.has-file {
+  position: relative;
+  isolation: isolate;
+}
+.step-toggle {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  flex: none;
+  font: inherit;
+  color: inherit;
+}
+.step-toggle::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+}
+.step-toggle[aria-disabled="true"] {
+  cursor: default;
+}
+.has-file:has(> .step-toggle:not([aria-disabled="true"])):hover {
+  background: var(--bg-2);
+}
+.step-file {
+  position: relative;
+  z-index: 1;
+  min-width: 0;
+  color: var(--fg-2);
+  text-align: left;
+  text-decoration: underline;
+  text-decoration-color: var(--edge-2);
+  text-underline-offset: 3px;
+}
+.step-file:hover {
+  color: var(--fg-1);
+  text-decoration-color: currentColor;
 }
 .th-preview {
   margin: 2px 0 6px 30px;
@@ -485,27 +568,38 @@ button.th-step:not([aria-disabled="true"]):hover {
   max-height: 260px;
   overflow: auto;
 }
+/* Заметка ядра — строка с точкой: в несколько строк плашка превращалась в пятно громче ответа. Цвет несёт точка, а беда — и слова */
 .th-note {
-  align-self: center;
+  position: relative;
+  padding-left: 18px;
   font-size: var(--t-12);
+  line-height: 1.5;
   color: var(--fg-3);
-  padding: 2px 10px;
-  border-radius: var(--r-pill);
-  background: var(--bg-2);
-  text-align: center;
-  max-width: 90%;
+}
+.th-note::before {
+  content: "";
+  position: absolute;
+  top: 6px;
+  left: 3px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--fg-4);
 }
 .th-note.tone-coral {
   color: var(--coral);
-  background: var(--coral-dim);
+}
+.th-note.tone-coral::before {
+  background: var(--coral);
 }
 .th-note.tone-amber {
   color: var(--amber);
-  background: var(--amber-dim);
 }
-.th-note.tone-lime {
-  color: var(--lime);
-  background: var(--lime-dim);
+.th-note.tone-amber::before {
+  background: var(--amber);
+}
+.th-note.tone-lime::before {
+  background: var(--lime);
 }
 .th-result {
   display: flex;
@@ -588,9 +682,21 @@ button.th-step:not([aria-disabled="true"]):hover {
   white-space: nowrap;
 }
 .dcard-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
   font-size: var(--t-12);
   color: var(--fg-3);
-  white-space: nowrap;
+}
+/* В узком разговоре метки уходят под название: иначе они забирают всю строку, и названия не видно */
+.dcard-head:has(> .dcard-meta) {
+  flex-wrap: wrap;
+}
+.dcard-head:has(> .dcard-meta) .dcard-title {
+  flex: 1 1 170px;
 }
 .dcard-detail {
   margin: 0;
@@ -662,16 +768,18 @@ button.th-step:not([aria-disabled="true"]):hover {
 }
 .draft-stat {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 2px 10px;
   font-size: var(--t-13);
   color: var(--fg-2);
 }
 .draft-file {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  gap: 2px 8px;
   width: 100%;
   padding: 6px 8px;
   border: 0;
@@ -689,12 +797,10 @@ button.th-step:not([aria-disabled="true"]):hover {
   transition-duration: var(--hover-in);
 }
 .draft-file > .mono.clip {
-  flex: 1;
-  min-width: 0;
+  flex: 1 1 140px;
 }
 .draft-file svg,
 .draft-stat svg {
-  flex: none;
   transition: transform var(--d-2) var(--ease);
 }
 .draft-file svg.is-flipped,
@@ -717,7 +823,6 @@ button.th-step:not([aria-disabled="true"]):hover {
   gap: 4px;
   font-size: var(--t-12);
   color: var(--amber);
-  white-space: nowrap;
 }
 .draft-diff {
   margin: 2px 0 6px;
@@ -736,6 +841,23 @@ button.th-step:not([aria-disabled="true"]):hover {
   white-space: pre-wrap;
   word-break: break-word;
 }
+.draft-diff .dl-open {
+  display: block;
+  width: 100%;
+  padding: 0 12px;
+  font: inherit;
+  text-align: left;
+}
+.draft-diff .dl-open .dl-go {
+  display: inline;
+  padding: 0 0 0 6px;
+  color: inherit;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.draft-diff .dl-open:hover {
+  color: var(--fg-1);
+}
 .draft-diff .dl-add {
   background: var(--lime-dim);
   color: var(--fg-1);
@@ -751,15 +873,14 @@ button.th-step:not([aria-disabled="true"]):hover {
 .draft-problem {
   display: flex;
   align-items: baseline;
-  flex-wrap: wrap;
   gap: 6px;
   font-size: var(--t-13);
   line-height: 1.5;
   color: var(--amber);
 }
-.draft-problem svg {
-  flex: none;
-  align-self: center;
+.draft-problem > svg {
+  align-self: flex-start;
+  margin-top: 3px;
 }
 .dcard-pickers {
   display: flex;
@@ -816,6 +937,7 @@ button.th-step:not([aria-disabled="true"]):hover {
 }
 .ask-opt-label {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
   font-weight: 550;
@@ -856,6 +978,7 @@ button.th-step:not([aria-disabled="true"]):hover {
   align-items: flex-start;
   padding: 9vh 16px 16px;
   overflow-y: auto;
+  scroll-padding: 16px 0 90px; /* поле под курсором не прячется за липкий подвал */
 }
 .modal {
   width: min(640px, 100%);
@@ -888,6 +1011,10 @@ button.th-step:not([aria-disabled="true"]):hover {
   display: flex;
   flex-direction: column;
   gap: 8px;
+}
+.field .smenu-label {
+  flex: 1;
+  text-align: left;
 }
 .field > label {
   font-size: var(--t-12);
@@ -966,8 +1093,18 @@ button.th-step:not([aria-disabled="true"]):hover {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding-top: 4px;
   font-size: var(--t-12);
+  /* окно выше экрана — кнопка остаётся под рукой, а поля уходят под неё с плавным краем */
+  position: sticky;
+  bottom: -16px; /* нижнее поле .modal-back */
+  z-index: 1;
+  margin: -14px -24px -20px;
+  padding: 18px 24px 20px;
+  border-radius: 0 0 26px 26px;
+  background: linear-gradient(transparent, var(--bg-1) 14px);
+}
+.modal [role="alert"] {
+  scroll-margin: 24px 0 96px;
 }
 
 /* ---------- Страница запуска ---------- */
@@ -993,11 +1130,14 @@ button.th-step:not([aria-disabled="true"]):hover {
   min-width: 0;
 }
 .run-thread {
+  --feed-x: 22px;
+  --feed-b: 22px;
   max-height: calc(100vh - 330px - var(--island-row));
   min-height: 320px;
+  padding: 20px var(--feed-x) var(--feed-b);
   overflow-y: auto;
 }
-.run-thread .thread {
+.run-thread .thread > :not(.th-jump) {
   max-width: 820px;
 }
 .run-composer {
@@ -1005,6 +1145,21 @@ button.th-step:not([aria-disabled="true"]):hover {
   flex-direction: column;
   gap: 8px;
 }
+.run-side > .card { padding: 16px; }
+.run-mode summary { cursor: pointer; font-size: var(--t-13); font-weight: 550; }
+.run-mode[open] summary { margin-bottom: 10px; }
+.review-result, .review-off {
+  display: grid;
+  gap: 8px;
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--edge);
+  overflow-wrap: anywhere;
+  font-size: var(--t-13);
+}
+.review-off { display: flex; align-items: center; justify-content: space-between; color: var(--fg-2); font-size: var(--t-12); }
+.review-off button { flex: none; }
+.review-result .btn { white-space: normal; }
 .run-side {
   display: flex;
   flex-direction: column;
@@ -1436,8 +1591,15 @@ button.th-step:not([aria-disabled="true"]):hover {
   min-width: 0;
 }
 .pcard-flags .chip {
+  flex: none;
   max-width: 100%;
+}
+/* Многоточие у текста внутри flex не работает: длинная метка — строчный блок и сжимается одна, соседняя видна целиком */
+.pcard-flags .chip.clip {
+  display: block;
+  flex: 0 1 auto;
   min-width: 0;
+  line-height: 22px;
 }
 
 /* ---------- Итог сессии ---------- */
@@ -1503,6 +1665,12 @@ button.th-step:not([aria-disabled="true"]):hover {
 .dcard-pickers {
   flex-wrap: wrap;
 }
+/* Ultra Code в карточке запуска: переключатель и его цена (ui/UltraCode.tsx) */
+.dcard-switch {
+  display: grid;
+  justify-items: start;
+  gap: 4px;
+}
 .site-chip {
   cursor: pointer;
   transition: box-shadow var(--d-1) var(--ease);
@@ -1535,7 +1703,12 @@ button.th-step:not([aria-disabled="true"]):hover {
   font-size: 12px;
   line-height: 1.5;
 }
+.work-summary .card-title { display: flex; align-items: baseline; gap: 8px; }
 .work-summary .mini-stats { margin-top: 14px; }
+.work-more { margin-top: 12px; font-size: 12px; line-height: 1.5; }
+.work-more summary { width: fit-content; min-height: 24px; color: var(--fg-2); cursor: pointer; }
+.work-more summary:hover { color: var(--fg-1); }
+.work-more > p { margin: 10px 0 0; }
 .work-summary .mini-stats dt, .work-summary .faint, .del-verdict.faint { color: var(--fg-2); }
 .work-summary .link { text-decoration: underline; text-underline-offset: 3px; }
 .work-summary .mini-stats dd { font-variant-numeric: tabular-nums; }
@@ -1551,19 +1724,16 @@ button.th-step:not([aria-disabled="true"]):hover {
 }
 .del-open {
   margin-left: auto;
+  flex: none;
   display: inline-flex;
   align-items: center;
   gap: 3px;
   font-size: var(--t-12);
 }
-.del-row > .clip {
-  min-width: 0;
-}
-/* Модель и уровень мышления исполнителя («модель · high»): справа, перед ссылкой на ленту, не переносится */
+/* Модель и уровень мышления исполнителя («модель · high»): справа, перед ссылкой на ленту */
 .run-model-tag {
   margin-left: auto;
-  flex-shrink: 0;
-  white-space: nowrap;
+  text-align: right;
 }
 .run-model-tag + .del-open {
   margin-left: 0;
@@ -1657,16 +1827,27 @@ main.is-home {
 .page.jhome {
   padding: calc(84px + var(--island-row)) var(--gutter) 20px;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 348px;
+  /* высота разговора и столбца помощников: одна на обоих */
+  --jh: max(520px, calc(100vh - 104px - var(--island-row)));
+  --side: 348px;
+  grid-template-columns: minmax(0, 1fr) var(--side);
   gap: 16px;
   align-items: start;
+}
+/* Слева список помощников (ui/LeadList.tsx): широкий или свёрнутый. Страница шире на его ширину — разговор её не отдаёт */
+.page.jhome.has-leads {
+  max-width: calc(var(--max) + 256px);
+  grid-template-columns: 240px minmax(0, 1fr) var(--side);
+}
+.page.jhome.has-rail {
+  max-width: calc(var(--max) + 76px);
+  grid-template-columns: 60px minmax(0, 1fr) var(--side);
 }
 .jhome-chat {
   display: flex;
   flex-direction: column;
   padding: 0;
-  height: calc(100vh - 104px - var(--island-row));
-  min-height: 520px;
+  height: var(--jh);
   /* без overflow: hidden, чтобы подсказки в шапке и поповеры не обрезались кромкой карточки */
 }
 .jhome-head {
@@ -1683,6 +1864,28 @@ main.is-home {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  min-width: 0;
+}
+/* Имя — одной строкой: в шапке уступает место список проектов, а не имя */
+.jhome-head .drawer-title {
+  flex: 1 0 min(190px, 40%);
+}
+@media (min-width: 761px) and (max-width: 1040px) {
+  .has-leads .jhome-head .drawer-title {
+    flex: 1 1 120px;
+  }
+}
+.jhome-head .drawer-title > span:first-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.jhome-head-actions > * {
+  flex: none;
+}
+.jhome-head-actions > .smenu-btn {
+  flex: 0 1 auto;
+  min-width: 56px;
 }
 .ctx-pill {
   display: inline-flex;
@@ -1732,9 +1935,11 @@ main.is-home {
   background: var(--amber);
 }
 .jhome-body {
+  --feed-x: 26px;
+  --feed-b: 18px;
   flex: 1;
   overflow-y: auto;
-  padding: 24px 26px 18px;
+  padding: 24px var(--feed-x) var(--feed-b);
   overscroll-behavior: contain;
   position: relative;
 }
@@ -1939,16 +2144,7 @@ main.is-home {
     flex-basis: 140px;
   }
   .jhome-head-actions {
-    flex-wrap: wrap;
-  }
-  /* Кнопки после переноса стоят слева, и подсказка от их правого края уходила за экран: держим её по шапке */
-  .jhome-head-actions [data-tip] {
-    position: static;
-  }
-  .jhome-head-actions [data-tip]:hover::after {
-    left: 14px;
-    right: auto;
-    transform: none;
+    width: 100%;
   }
   .alarm-line {
     flex-wrap: wrap;
@@ -2015,7 +2211,7 @@ main.is-home {
 .th-copy.is-copied {
   opacity: 1;
 }
-/* Кнопки ответа: «⋯» и «скопировать» одним рядом в правом верхнем углу */
+/* Кнопки ответа: «скопировать» и «⋯». Под тем, которым кончился ход, стоят строкой; у остальных — под курсором, в углу */
 .th-text-tools {
   position: absolute;
   top: 0;
@@ -2031,6 +2227,25 @@ main.is-home {
   height: 26px;
   background: var(--bg-2);
   box-shadow: inset 0 0 0 1px var(--edge-2);
+}
+.th-text-tools.is-final {
+  position: static;
+  margin: 6px 0 0 -6px;
+}
+.th-text-tools.is-final > :is(.th-copy, .more-btn) {
+  width: 28px;
+  height: 28px;
+  background: none;
+  box-shadow: none;
+  opacity: 1;
+}
+.th-text-tools.is-final > :is(.th-copy, .more-btn):hover {
+  background: var(--bg-3);
+}
+@media (hover: none) {
+  .th-text-tools:not(.is-final) {
+    display: none;
+  }
 }
 .th-copy:hover {
   background: var(--bg-3);
@@ -2083,31 +2298,32 @@ main.is-home {
     opacity: 0.7;
   }
 }
+/* Плашка во всю ширину у самого поля ввода: лента уходит под неё, как под край окна, и ни одна строка не закрыта наполовину.
+   Места в ленте не занимает: иначе та дёргалась бы, когда плашка появляется. Поля окна ленты — в его --feed-x и --feed-b */
 .th-jump {
   position: sticky;
-  bottom: 6px;
-  left: 50%;
-  transform: translateX(-50%);
-  align-self: center;
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  height: 28px;
-  padding: 0 12px;
-  border-radius: var(--r-pill);
-  background: var(--bg-3);
-  box-shadow:
-    var(--edge-top),
-    0 0 0 1px var(--edge-2),
-    0 10px 24px rgba(0, 0, 0, 0.55);
-  color: var(--fg-1);
-  font-size: var(--t-12);
-  font-weight: 500;
   z-index: 10;
-  transition: background-color var(--d-1) var(--ease);
+  bottom: calc(-1 * var(--feed-b));
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 36px;
+  margin: -50px calc(-1 * var(--feed-x)) 0;
+  border-top: 1px solid var(--edge);
+  background: var(--feed-bg, var(--bg-1));
+  font-size: var(--t-12);
+  color: var(--fg-2);
+  transition: color var(--hover-out) var(--ease);
 }
 .th-jump:hover {
-  background: var(--bg-4);
+  color: var(--fg-1);
+  transition-duration: var(--hover-in);
+}
+/* Кнопка с клавиатуры не встаёт под плашку */
+[data-scroll]:has(.th-jump) {
+  scroll-padding-bottom: 44px;
 }
 
 /* Интерактивные кнопки-предложения от Джарвиса под ответом (suggest_actions) */
@@ -2240,6 +2456,12 @@ main.is-home {
 .jhome-new-sess {
   margin-left: auto;
 }
+/* Разговор узок: кнопка остаётся значком, иначе ради неё меню вставали в два ряда */
+@media (min-width: 761px) and (max-width: 1600px) {
+  .jhome-new-sess span {
+    display: none;
+  }
+}
 
 /* Правая колонка «Фокус» */
 .jhome-side {
@@ -2266,6 +2488,13 @@ main.is-home {
   display: inline-flex;
   align-items: center;
   gap: 7px;
+}
+.jside-sub {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: var(--t-12);
+  color: var(--fg-2);
 }
 .jside-hint {
   font-size: var(--t-12);
@@ -2336,6 +2565,10 @@ main.is-home {
   border-radius: 12px;
   background: var(--bg-2);
   transition: background-color var(--d-1) var(--ease);
+}
+/* значок опроса шире точки: тексты строк стоят на одной линии */
+.jside-agent > svg.amber {
+  margin: 0 -3px;
 }
 .jside-agent:hover {
   background: var(--bg-3);
@@ -2491,37 +2724,40 @@ main.is-home {
   flex-wrap: wrap;
 }
 
-@media (max-width: 1040px) {
-  .page.jhome {
-    grid-template-columns: minmax(0, 1fr);
-    padding-bottom: 32px;
+@media (max-width: 1500px) {
+  .page.jhome.has-leads {
+    --side: 308px;
   }
-  .jhome-chat {
-    height: min(74vh, 720px);
+}
+/* Три колонки разговору тесны: колонка фокуса уходит под него, список помощников остаётся слева */
+@media (max-width: 1240px) {
+  .page.jhome.has-rail {
+    --side: 308px;
   }
-  .jhome-side {
+  .page.jhome.has-leads {
+    grid-template-columns: 240px minmax(0, 1fr);
+  }
+  .page.jhome.has-leads .jhome-side {
+    grid-column: 2;
     max-height: none;
     overflow: visible;
   }
 }
-@media (max-width: 640px) {
-  /* Поле ввода с кнопками здесь в полэкрана: при общей высоте карточки разговору не оставалось места */
-  .jhome-chat {
-    height: auto;
-  }
-  .jhome-body {
-    min-height: 260px;
-    max-height: 60vh;
-  }
-  .jhome-starters {
+@media (max-width: 1040px) {
+  .page.jhome {
+    --jh: min(74vh, 720px);
     grid-template-columns: minmax(0, 1fr);
+    padding-bottom: 32px;
   }
-  .fp-row {
-    flex-direction: column;
-    align-items: stretch;
+  .page.jhome.has-rail {
+    grid-template-columns: 60px minmax(0, 1fr);
   }
-  .fp-pills {
-    justify-content: flex-end;
+  .page.jhome.has-rail .jhome-side {
+    grid-column: 2;
+  }
+  .jhome-side {
+    max-height: none;
+    overflow: visible;
   }
 }
 
@@ -2764,9 +3000,10 @@ main.is-home {
   position: sticky;
   bottom: -18px;
   z-index: 2;
-  margin: 2px -16px -16px;
-  padding: 10px 16px 14px;
-  border-radius: 0 0 18px 18px;
+  /* не до самого края: рамка карточки и янтарная черта слева видны и рядом с липкой строкой */
+  margin: 2px -15px -15px -13px;
+  padding: 10px 15px 13px 13px;
+  border-radius: 0 0 17px 15px;
   background: var(--bg-2);
   box-shadow: 0 -1px 0 var(--edge);
   display: flex;
@@ -2787,7 +3024,8 @@ main.is-home {
   font-weight: 600;
 }
 .sq-actions {
-  flex: 1;
+  /* кнопки не помещаются рядом со счётом — встают строкой ниже целиком, а не по одной */
+  flex: 1 1 auto;
   min-width: 0;
   display: flex;
   justify-content: flex-end;
@@ -2918,6 +3156,15 @@ main.is-home {
 .rv-how b {
   color: var(--fg-1);
   font-weight: 550;
+}
+.rv-how summary {
+  width: fit-content;
+  color: var(--fg-1);
+  font-weight: 550;
+  cursor: pointer;
+}
+.rv-how details > p {
+  margin-top: 6px;
 }
 .rv-keys kbd {
   font-size: 11px;
@@ -3510,107 +3757,6 @@ main.is-home {
   font-size: var(--t-13);
 }
 
-/* ---------- Вкладки ведущих: Джарвис и помощники (ui/LeadTabs.tsx) ---------- */
-/* Капсула сегментов, как переключатели панели: индикатор открытой вкладки едет пружиной snap, точка — состояние ведущего. */
-.lead-tabs {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 10px 12px 0 14px;
-  min-width: 0;
-}
-.lead-tabs.is-compact {
-  padding: 8px 12px;
-  border-bottom: 1px solid var(--edge);
-}
-.lead-tabs-list {
-  display: inline-flex;
-  gap: 2px;
-  padding: 3px;
-  border-radius: var(--r-pill);
-  background: var(--bg-2);
-  min-width: 0;
-  overflow-x: auto;
-  scrollbar-width: none;
-}
-.lead-tabs-list::-webkit-scrollbar {
-  display: none;
-}
-/* За гаснущим краем есть ещё вкладки: полоса прокрутки скрыта, подсказку даёт маска (useOverflowEdges в LeadTabs.tsx). */
-.lead-tabs-list[data-more="right"] {
-  mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
-}
-.lead-tabs-list[data-more="left"] {
-  mask-image: linear-gradient(to left, #000 calc(100% - 28px), transparent);
-}
-.lead-tabs-list[data-more="both"] {
-  mask-image: linear-gradient(to right, transparent, #000 28px, #000 calc(100% - 28px), transparent);
-}
-.lead-tab {
-  position: relative;
-  flex: none;
-  height: 28px;
-  padding: 0 12px 0 10px;
-  border-radius: var(--r-pill);
-  font-size: var(--t-13);
-  font-weight: 500;
-  color: var(--fg-2);
-  transition:
-    color var(--hover-out) var(--ease),
-    transform var(--d-1) var(--ease);
-}
-.lead-tab:hover {
-  color: var(--fg-1);
-  transition-duration: var(--hover-in), var(--d-1);
-}
-.lead-tab:active {
-  transform: scale(0.97);
-}
-.lead-tab.is-on {
-  color: var(--fg-1);
-  cursor: default;
-}
-.lead-tab-pill {
-  position: absolute;
-  inset: 0;
-  border-radius: var(--r-pill);
-  background: var(--bg-4);
-}
-.lead-tab-in {
-  position: relative;
-  z-index: 1;
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-}
-.lead-tab-in .dot {
-  width: 6px;
-  height: 6px;
-}
-.lead-tab-name {
-  max-width: 14ch;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.lead-tab-mail {
-  flex: none;
-  color: var(--amber);
-}
-.lead-tab-access {
-  flex: none;
-  color: var(--fg-3);
-}
-.lead-tab-access.is-turbo {
-  color: var(--amber);
-}
-.lead-tab-access.is-stuck {
-  color: var(--coral);
-}
-.lead-tabs .lead-add {
-  flex: none;
-}
-
 /* Письмо между ведущими в ленте: от кого, кому, текст; у непрочитанного входящего — янтарная кромка и «Разобрать сейчас» */
 .th-letter {
   display: flex;
@@ -3690,18 +3836,23 @@ main.is-home {
   cursor: pointer;
 }
 .th-report-toggle span {
+  display: -webkit-box;
   overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow-wrap: anywhere;
 }
 .th-report-meta {
   margin-left: auto;
   flex: none;
 }
-/* Отчёт ждёт остальных исполнителей (пачка отчётов): пометка ядра со сроком */
+/* Что с отчётом: разобран или ждёт остальных. Янтарь — только когда приём должен сверить владелец */
 .th-report-wait {
   padding-left: 19px;
   font-size: var(--t-12);
+  color: var(--fg-3);
+}
+.th-report-wait.is-ask {
   color: var(--amber);
 }
 /* Пересменка ведущего: что перенесено, свёрнутый пакет и «Вернуть прошлый разговор» */
@@ -3747,6 +3898,24 @@ main.is-home {
   gap: 10px;
   font-size: var(--t-12);
   color: var(--fg-3);
+}
+.th-return-note {
+  flex: 1 1 220px;
+  min-width: 0;
+}
+.th-handoff-foot .btn:not(:disabled) {
+  color: var(--fg-1);
+}
+.th-past {
+  background: var(--bg-2);
+}
+.th-past .th-handoff-head {
+  color: var(--fg-1);
+  overflow-wrap: anywhere;
+}
+/* Прошлый разговор ведущего на своей странице: возврат на вкладку */
+.run-return {
+  margin: 0 0 10px;
 }
 .th-handoff-chev {
   transition: transform var(--d-2) var(--ease);
@@ -3875,8 +4044,284 @@ main.is-home {
   font-size: var(--t-12);
   line-height: 1.4;
 }
-@media (prefers-reduced-motion: reduce) {
-  .lead-tab:active {
-    transform: none;
+
+/* ---------- ход работы агента: мысли, правки, план, субагенты ---------- */
+/* Над лентой: план и подробность ленты. С планом липнут к верху окна прокрутки (минус — его внутренний отступ). Одна
+   кнопка подробности уезжает вместе с лентой: прилипшая, она ложилась на поля опроса и правый край текста (Ctrl+O есть всегда) */
+.th-top:has(.plan-pin) {
+  position: sticky;
+  top: -12px;
+  z-index: 3;
+}
+.th-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: flex-end;
+  gap: 8px;
+  pointer-events: none;
+}
+.th-top > * {
+  pointer-events: auto;
+}
+.feed-level {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: var(--r-pill);
+  background: var(--bg-2);
+  box-shadow: 0 0 0 1px var(--edge-2);
+  color: var(--fg-2);
+  font-size: var(--t-12);
+  transition: color var(--hover-in) var(--ease), background-color var(--hover-in) var(--ease);
+}
+.feed-level:hover {
+  color: var(--fg-1);
+  background: var(--bg-3);
+}
+.plan-pin {
+  flex: 1;
+  min-width: 0;
+  border-radius: 12px;
+  background: var(--bg-2);
+  box-shadow:
+    var(--edge-top),
+    0 0 0 1px var(--edge-2),
+    0 10px 24px rgba(0, 0, 0, 0.4);
+  font-size: var(--t-13);
+}
+.plan-pin-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+  min-height: 28px;
+  padding: 4px 12px;
+  color: var(--fg-1);
+  text-align: left;
+}
+.plan-pin-head > svg,
+.plan-pin-head > b,
+.plan-pin-head > .num {
+  flex: none;
+}
+.plan-pin-head b {
+  font-weight: 600;
+}
+.plan-pin-now {
+  min-width: 0;
+  color: var(--fg-2);
+}
+/* Стрелка раскрытия у строк ленты: справа, поворачивается вместе с состоянием */
+.th-turn {
+  flex: none;
+  margin-left: auto;
+  color: var(--fg-3);
+  transition: transform var(--d-1) var(--ease);
+}
+[aria-expanded="true"] > .th-turn {
+  transform: rotate(180deg);
+}
+.plan-pin-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  max-height: min(30vh, 260px);
+  margin: 0;
+  padding: 2px 12px 10px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  list-style: none;
+}
+.plan-pin-list li {
+  display: flex;
+  gap: 8px;
+  color: var(--fg-2);
+  line-height: 1.4;
+}
+.plan-pin-list svg {
+  flex: none;
+  margin-top: 2px;
+  color: var(--fg-3);
+}
+.plan-pin-list .is-doing {
+  color: var(--fg-1);
+}
+.plan-pin-list .is-doing svg {
+  color: var(--lime);
+}
+.plan-pin-list .is-done {
+  color: var(--fg-3);
+}
+.th-step.is-think .th-step-name,
+.tr-step.is-think .th-step-name {
+  color: var(--fg-2);
+  font-weight: 400;
+}
+.th-thought-text {
+  margin: 2px 0 8px 30px;
+  color: var(--fg-2);
+  font-size: var(--t-13);
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.th-thought.is-live {
+  padding-left: 10px;
+  border-left: 1px solid var(--edge-2);
+}
+/* Живая мысль занимает не больше шести строк: лента под ней не прыгает на каждый кусок */
+.th-thought-text.is-tail {
+  max-height: calc(1.55em * 6);
+  overflow: hidden;
+}
+.diff-count {
+  flex: none;
+  display: inline-flex;
+  gap: 6px;
+  font-size: var(--t-12);
+}
+.th-diff {
+  margin-left: 30px;
+}
+.th-diff .th-preview-more {
+  margin-left: 0;
+}
+.th-diff-cut {
+  display: block;
+  margin: 0 0 8px;
+  font-size: var(--t-12);
+}
+.dcard-diff .th-diff {
+  margin-left: 0;
+}
+.dcard-diff .draft-diff {
+  max-height: 260px;
+}
+.dcard-file {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  min-width: 0;
+  font-size: var(--t-12);
+  color: var(--fg-1);
+}
+.th-bg {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 28px;
+  margin-left: 30px;
+  color: var(--fg-2);
+  font-size: var(--t-12);
+}
+.th-bg .dot {
+  width: 6px;
+  height: 6px;
+}
+.agent-block {
+  border-radius: 12px;
+  background: var(--bg-2);
+  box-shadow: 0 0 0 1px var(--edge-2);
+  padding: 5px;
+}
+.agent-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.agent-toggle {
+  flex: 1;
+}
+button.agent-toggle:not([aria-disabled="true"]):hover {
+  background: var(--bg-3);
+}
+.agent-block.is-run > .agent-head .th-step-icon {
+  color: var(--lime);
+}
+.agent-what {
+  color: var(--fg-1);
+}
+.task-stop {
+  flex: none;
+}
+.agent-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px 12px;
+  min-width: 0;
+  padding: 0 8px 5px 31px;
+  font-size: var(--t-12);
+}
+.agent-meta > :not(.agent-now) {
+  flex: none;
+}
+.agent-now {
+  min-width: 0;
+  color: var(--fg-2);
+}
+.agent-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 6px 8px 8px 31px;
+}
+.agent-body .more-btn {
+  background: var(--bg-2);
+}
+.agent-caption {
+  display: block;
+  margin-bottom: 3px;
+  color: var(--fg-3);
+  font-size: var(--t-12);
+}
+.flow-agents {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.flow-agent {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 26px;
+  min-width: 0;
+  color: var(--fg-1);
+  font-size: var(--t-13);
+}
+.flow-agent > :not(.flow-now) {
+  flex: none;
+}
+.flow-agent .dot {
+  width: 6px;
+  height: 6px;
+}
+.flow-name {
+  max-width: 45%;
+}
+.flow-now {
+  flex: 1;
+  min-width: 0;
+  font-size: var(--t-12);
+}
+.agent-block > .flow-why {
+  padding: 0 8px 6px 31px;
+}
+.agent-prompt {
+  margin: 0;
+  color: var(--fg-2);
+  font-size: var(--t-13);
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+@media (max-width: 760px) {
+  .agent-meta {
+    flex-wrap: wrap;
   }
 }

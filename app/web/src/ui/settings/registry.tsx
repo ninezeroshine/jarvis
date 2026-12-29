@@ -16,6 +16,7 @@ import type { MenuOption } from "../primitives.tsx";
 import { AttachmentsRow } from "../AttachmentsPrefs.tsx";
 import { ConsultantsRow } from "../Consultants.tsx";
 import { NotifyRow } from "../NotifyPrefs.tsx";
+import { RemoteSection } from "./Remote.tsx";
 import { FolderList, MemoryFolder } from "./Folders.tsx";
 import { AUTONOMY_MENU } from "./jarvis.tsx";
 import { LeadRoleBrief, RoleRow, RolesTable } from "./Roles.tsx";
@@ -109,6 +110,7 @@ export const SECTIONS = [
   { id: "projects", title: "Проекты и память", about: "Где лежат твои проекты, память Джарвиса и вложения." },
   { id: "tools", title: "Инструменты", about: "Браузер, сайты и внешние советчики." },
   { id: "updates", title: "Обновления", about: "Версии программ, на которых всё работает. Сам Jarvis ничего не ставит." },
+  { id: "remote", title: "Доступ издалека", about: "Jarvis с телефона и других устройств, когда ты не дома.", words: "телефон удалённый пароль отпечаток", body: () => <RemoteSection /> },
   { id: "notify", title: "Уведомления", about: "Когда панель не перед глазами." },
 ] as const satisfies readonly Section[];
 export type SectionId = (typeof SECTIONS)[number]["id"];
@@ -349,6 +351,16 @@ export const SETTINGS: SettingDef[] = [
   // ---------- Проекты и память ----------
   { id: "projectRoots", section: "projects", label: "Папки с проектами", about: "Каждая папка внутри них — отдельный проект.", words: "путь каталог документы добавить", body: (c) => <FolderList kind="roots" onSaved={c.onSaved} /> },
   { id: "projectDirs", section: "projects", label: "Отдельные проекты", about: "Проекты, которые лежат в других местах: каждая папка — один проект.", words: "путь каталог добавить", body: (c) => <FolderList kind="dirs" onSaved={c.onSaved} /> },
+  {
+    id: "autoCleanup", section: "projects", label: "Автоуборка",
+    about: "Во временной папке законченного запуска через сутки удаляются кэши и зависимости, через неделю — картинки, видео, 3D-модели, G-code и сборки. Код, тексты и PDF остаются. Влитая рабочая копия без своих правок удаляется через двое суток, ветка остаётся.",
+    words: "место диск Temp файлы копии git", keys: ["autoCleanup"], base: "включено",
+    available: (c) => c.s.autoCleanup !== undefined,
+    controls: [
+      { kind: "switch", aria: "Автоуборка", on: (c) => !!c.s.autoCleanup, set: (autoCleanup, c) => c.save({ autoCleanup }) },
+      { kind: "note", text: (c) => c.s.cleanupSummary ?? (c.s.autoCleanup ? "Ещё не запускалась" : null) },
+    ],
+  },
   { id: "memoryDir", section: "projects", label: "Папка памяти", about: "Здесь Джарвис хранит заметки о проектах и задачах. Новая папка начинает работать после перезапуска ядра.", words: "путь заметки каталог", body: (c) => <MemoryFolder s={c.s} onSaved={c.onSaved} /> },
   { id: "attachments", section: "projects", label: "Вложения", about: "Копии файлов и картинок из твоих сообщений.", words: "место диск очистить файлы", body: () => <AttachmentsRow /> },
 
@@ -384,7 +396,7 @@ export const SETTINGS: SettingDef[] = [
   { id: "arsenal", section: "tools", label: "Навыки и подключения", about: "Что умеют агенты: навыки, подключённые сервисы и плагины.", words: "арсенал скиллы mcp плагины", controls: [{ kind: "link", text: "Открыть «Арсенал»", href: href.arsenal() }] },
 
   // ---------- Обновления ----------
-  { id: "updates", section: "updates", label: "Версии программ", words: "обновить новая версия проверить", render: () => <UpdatesTable /> },
+  { id: "updates", section: "updates", label: "Версии программ", words: "обновить новая версия проверить изменения возможности модели уровни скорости поручить", render: () => <UpdatesTable /> },
   {
     id: "updateCheck",
     section: "updates",
@@ -397,13 +409,17 @@ export const SETTINGS: SettingDef[] = [
     controls: [{ kind: "switch", aria: "Проверять обновления раз в день", on: (c) => c.s.updateCheck !== false, set: (updateCheck, c) => c.save({ updateCheck }) }],
   },
 
+  // ---------- Доступ издалека ----------
+  // Раздел рисует себя сам (Remote.tsx), строка нужна поиску
+  { id: "remote", section: "remote", label: "Доступ издалека", about: "Открыть панель с телефона, подключить или отключить устройство, пароль и коды, журнал входов.", words: "телефон удалённый устройство пароль qr код отпечаток face id выйти везде журнал адрес сервер", controls: [{ kind: "link", text: "Открыть раздел", href: href.settings("remote") }] },
+
   // ---------- Уведомления ----------
   {
     id: "notify",
     section: "notify",
-    label: "Уведомления Windows",
-    about: "Агент ждёт твоего ответа, исполнители закончили, Джарвис ответил. В тексте — проект и суть, без команд и отчётов. Настройка действует в этом браузере.",
-    words: "браузер звук вкладка",
+    label: "Уведомления на этом устройстве",
+    about: "В тексте — что случилось и у какого проекта, без содержания разговора. На других устройствах настройка своя; звук и тишину задаёт сама система. О входе нового устройства говорим всегда.",
+    words: "windows телефон push звук браузер вкладка галочки",
     body: () => <NotifyRow />,
   },
 ];

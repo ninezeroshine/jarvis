@@ -6,6 +6,7 @@
 // Сверено 2026-11-28 на agy 1.5.18: `agy models` печатает строку «Fetching available models...» и по строке
 // «<id модели>\t<название>» на модель. Уровень мышления — суффикс id и скобка в названии: «gemini-4-neon-high» —
 // «Gemini 4 Neon (High)». Модель без уровня (Orchestrator) идёт без суффикса и скобки. Флага вывода в JSON у команды нет.
+import { validEffort } from "../effort.ts";
 import { TIERS, type Tier } from "../engines/tiers.ts";
 import { PROGRAM, service, type ProgramDeps } from "./program.ts";
 
@@ -101,18 +102,33 @@ export function parseModels(stdout: string): ProgramModel[] {
   return out;
 }
 
-/** Семьи по списку программы, в её порядке. */
+/** Слово в скобке названия, которым кончается и id: «Gemini 4 Neon (High)» и «gemini-4-neon-high» → «high». */
+function suffixOf(m: ProgramModel): string | null {
+  const word = /\(([\w-]+)\)\s*$/.exec(m.title)?.[1]?.toLowerCase();
+  return word && m.id.endsWith(`-${word}`) ? word : null;
+}
+
+/**
+ * Семьи по списку программы, в её порядке. Незнакомое слово — новый уровень, только когда у той же семьи есть и знакомый:
+ * иначе уровнем стала бы любая пометка в скобках («Preview»).
+ */
 export function families(list: readonly ProgramModel[]): Family[] {
   const out: Family[] = [];
+  const known = (l: string) => (CATALOG.levels as readonly string[]).includes(l);
+  const base = (m: ProgramModel, l: string) => m.id.slice(0, -l.length - 1);
+  const leveled = new Set(list.flatMap((m) => { const l = suffixOf(m); return l && known(l) ? [base(m, l)] : []; }));
   for (const m of list) {
-    const level = CATALOG.levels.find((l) => m.id.endsWith(`-${l}`) && new RegExp(`\\(${l}\\)\\s*$`, "i").test(m.title));
+    const word = suffixOf(m);
+    const level = word && (known(word) || (validEffort(word) && leveled.has(base(m, word)))) ? word : null;
     const id = level ? m.id.slice(0, -level.length - 1) : m.id;
     const title = level ? m.title.replace(/\s*\([^()]*\)\s*$/, "") : m.title;
     const have = out.find((f) => f.id === id);
     if (!have) out.push({ id, title, levels: level ? [level] : [] });
     else if (level && !have.levels.includes(level)) have.levels.push(level);
   }
-  for (const f of out) f.levels.sort((a, b) => CATALOG.levels.indexOf(a as never) - CATALOG.levels.indexOf(b as never));
+  // Новые уровни — после знакомых, в порядке программы
+  const rank = (l: string) => (known(l) ? CATALOG.levels.indexOf(l as never) : CATALOG.levels.length);
+  for (const f of out) f.levels.sort((a, b) => rank(a) - rank(b));
   return out;
 }
 

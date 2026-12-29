@@ -13,6 +13,6 @@ import type { Engine } from "./types.ts";
  * записи — решает Engine.defaultOn (Claude Code включён, остальные выключены); выключенного для ядра нет.
  * geminiModels — файл, где список моделей Gemini переживает перезапуск ядра; нет — список только в памяти.
  */
-export function engineList(d: { claude?: ClaudeDeps; tiers?: (id: string) => Partial<Record<Tier, string | null>> | undefined; geminiModels?: string } = {}): Engine[] {
-  return [claude(d.claude), antigravity({ modelsFile: d.geminiModels }), codex({ tiers: () => d.tiers?.("codex") })];
+export function engineList(d: { claude?: ClaudeDeps; minEffort?: (id: string) => string | undefined; tiers?: (id: string) => Partial<Record<Tier, string | null>> | undefined; geminiModels?: string } = {}): Engine[] {
+  return [claude(d.claude), antigravity({ modelsFile: d.geminiModels }), codex({ tiers: () => d.tiers?.("codex"), minEffort: () => d.minEffort?.("codex") })];
 }

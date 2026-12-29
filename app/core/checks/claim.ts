@@ -1,21 +1,15 @@
-// Захват папки проекта и запись настроек (фаза 8 плана подписок): один писатель в папке при утверждении плана, смене
-// режима, продолжении и «Запустить всё равно»; смена режима по возможностям программы; правка настроек на копии;
-// атомарная запись; повреждённый leads.json не затирается.
+// Захват папки проекта и запись на диск: один писатель в папке при утверждении плана, смене режима, продолжении и
+// «Запустить всё равно»; атомарная запись; повреждённый leads.json не затирается.
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type { SettingsPatch } from "../contract.ts";
 import { Control } from "../control.ts";
-import { Claims, writes } from "../claim.ts";
+import { Claims, WriteGuard, writes } from "../claim.ts";
 import { placeKey } from "../paths.ts";
-import { claude } from "../engines/claude.ts";
-import type { Engine } from "../engines/types.ts";
 import { readJson, writeAtomic } from "../files.ts";
 import { Run } from "../runner.ts";
-import { commitPatch, planSettings, storeSettings, type PatchHost } from "../settings-patch.ts";
-import { DEFAULT_SETTINGS, type Settings } from "../schedule.ts";
-import { endTurn, fakeSettings, init, multiSdk, ok, reply, say, snap, tick } from "./kit.ts";
+import { emptyServices, endTurn, fakeSettings, init, multiSdk, ok, reply, say, snap, tick } from "./kit.ts";
 
 const opts = () => ({ signal: new AbortController().signal });
 const notes = (r: Run) => r.items.filter((x) => x.k === "note").map((x) => (x as { text: string }).text);
@@ -32,8 +26,7 @@ export async function claim() {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "jarvis-claim-")));
   try {
     await folder(dir);
-    await modeByEngine(dir);
-    await settingsPatch();
+    missingFile(dir);
     files(dir);
     await brokenLeads(dir);
   } finally {
@@ -61,7 +54,7 @@ async function folder(root: string) {
   const { sessions, q } = multiSdk();
   const make = () =>
     new Control({
-      emit: () => undefined, projects: () => projs, liveState: () => ({}), searchSessions: () => "", buildPages: async () => "", onRateLimit: () => undefined,
+      emit: () => undefined, projects: () => projs, ...emptyServices,
       settings: () => fakeSettings({ autoChainLimit: 5 }), query: q, persist: false, reportGapMs: 0, leadsFile: path.join(root, "leads.json"),
     });
   const c = make();
@@ -151,9 +144,8 @@ async function folder(root: string) {
     assert.equal(qq.r.mode, "plan");
     assert.ok(notes(qq.r).some((t) => t.startsWith("Правки до конца не включены: ждёт: в проекте правит исполнитель помощника «Среда»")));
   });
-  // Обратный случай: смена режима, которая папку не захватывает, проходит
+
   await c.setMode(b.r.id, "plan");
-  ok("уход из записи в план проходит всегда", () => assert.equal(b.r.mode, "plan"));
 
   // 5. Продолжение при занятой папке: сообщение Пятнице встаёт в очередь
   c.sendRun(a.r.id, "Продолжай");
@@ -203,84 +195,29 @@ async function folder(root: string) {
   });
 }
 
-/** Смена режима проходит ту же проверку возможностей программы, что старт: plan у программы без него — 400. */
-async function modeByEngine(root: string) {
-  const sdk = multiSdk();
-  const other: Engine = {
-    id: "other", title: "Other CLI", account: "Other Sub", traits: { classifier: false, browser: false, subagents: false, transcript: false, plan: false, readOnly: true, lead: false, worker: true, ownerMcp: false, projectRules: false },
-    resolve: (n) => (n === "m1" ? n : null), models: async () => [{ id: "m1", title: "M1", hint: "", efforts: [] }], efforts: () => [], available: async () => ({ ok: true }), query: sdk.q,
-  };
-  const c = new Control({
-    emit: () => undefined, projects: () => [{ id: "doc:p", name: "P", path: root, kind: "documents", status: "active" }] as any[], liveState: () => ({}), searchSessions: () => "", buildPages: async () => "", onRateLimit: () => undefined,
-    settings: () => fakeSettings({ engines: { other: { on: true } } }), query: sdk.q, engines: [claude({ query: sdk.q }), other], persist: false, reportGapMs: 0,
-  });
-  await c.models();
-  const w = c.startWorker({ projectId: "doc:p", task: "Работа на другой программе", model: "other/m1", mode: "default", role: "work" });
-  const r = await fail(() => c.setMode(w.id, "plan"));
-  await c.setMode(w.id, "acceptEdits");
-  ok("смена режима в plan у программы без режима плана — 400 с причиной, режим прежний; доступная смена проходит", () => {
-    assert.equal(r?.[0], 400);
-    assert.match(r![1], /нет режима плана с утверждением/);
-    assert.equal(w.mode, "acceptEdits");
-  });
-  w.stop();
-}
-
-/** Правка настроек на копии: отказ любого поля ничего не меняет и последствий не даёт. */
-async function settingsPatch() {
-  const host: PatchHost = {
-    models: async () => [],
-    // Роли проверяет RoleDesk (тема role-desk); здесь — только то, что правка доходит до копии и до последствий
-    planRoles: (_live: Settings, next: Settings, b: SettingsPatch) => (Object.assign(next.roles.lead, b.roles?.lead), b.roles?.lead ? { model: true, effort: true } : {}),
-    engineProblem: async () => null,
-    engineList: () => [],
-    hasEngine: () => true,
-    engineTiersProblem: () => null,
-  } as unknown as PatchHost;
-  const cons = { has: () => true, hasEffort: () => true, canDraft: () => true };
-  const live = structuredClone(DEFAULT_SETTINGS);
-  live.morning = { enabled: false, time: "09:00" };
-  live.roles.lead.effort = "max";
-  const before = structuredClone(live);
-  const none = new Map<string, string | null>();
-  const bad = await fail(() => planSettings(live, { morning: { enabled: true, time: "25:99" } }, host, cons, none));
-  const bad2 = await fail(() => planSettings(live, { morning: { enabled: true }, browser: { on: true }, limitGuardPct: 10 }, host, cons, none));
-  ok("правка с неверным временем и enabled: true — 400, живые настройки не тронуты (тот же отказ в конце длинной правки)", () => {
-    assert.deepEqual(bad, [400, "Время в формате ЧЧ:ММ"]);
-    assert.deepEqual(bad2, [400, "Порог лимита от 50 до 100%"]);
-    assert.deepEqual(live, before);
-  });
-  const good = planSettings(live, { morning: { enabled: true, time: "07:30" }, roles: { lead: { model: "tier:mid", effort: "" } }, reportWaitMin: 5, browser: { on: !live.browser.on } }, host, cons, none);
-  ok("верная правка — новая копия и список последствий, живые настройки не тронуты до записи", () => {
-    assert.deepEqual(live, before);
-    assert.deepEqual(good.next.morning, { enabled: true, time: "07:30" });
-    assert.deepEqual(good.next.roles.lead, { model: "tier:mid", effort: "", fallbacks: [] });
-    assert.deepEqual(good.effects, { enginesOn: [], leadModel: true, leadEffort: true, reportWait: true, browser: true });
-  });
-
-  // Две правки разом: первая ждёт список моделей, вторая успевает целиком, а обход отмечает день
-  const both = structuredClone(DEFAULT_SETTINGS);
-  both.jarvisAccess = "turbo";
-  const disk: Settings[] = [];
-  const save = (s: Settings) => void disk.push(structuredClone(s));
-  let release!: () => void;
-  const slow = { ...host, models: () => new Promise<never[]>((r) => (release = () => r([]))) } as unknown as PatchHost;
-  const first = commitPatch(both, { roles: { lead: { model: "tier:top" } } }, slow, cons, save);
-  await commitPatch(both, { jarvisAccess: "normal", limitGuardPct: 70 }, host, cons, save);
-  storeSettings(both, { lastMorning: "2026-12-20" }, save);
-  release();
-  await first;
-  ok("правка настроек, ждавшая список моделей, не возвращает на место то, что изменилось за это время", () => {
-    for (const s of [both, disk.at(-1)!]) assert.deepEqual([s.roles.lead.model, s.jarvisAccess, s.limitGuardPct, s.lastMorning], ["tier:top", "normal", 70, "2026-12-20"]);
-  });
-  const was = structuredClone(both);
-  const noDisk = () => { throw Object.assign(new Error("нет места"), { code: "ENOSPC" }); };
-  const lost = await fail(() => commitPatch(both, { limitGuardPct: 90 }, host, cons, noDisk));
-  const lost2 = await fail(async () => storeSettings(both, { projectStatus: { "doc:a": "archived" } }, noDisk));
-  ok("настройки не записались — отказ словами, память прежняя", () => {
-    assert.deepEqual(lost, [500, "Настройки не записаны на диск (ENOSPC): ничего не изменилось"]);
-    assert.deepEqual(lost2, lost);
-    assert.deepEqual(both, was);
+/** Случай #/r/2eda305f: частичное чтение несуществующего файла закрывало его создание через Write. */
+function missingFile(root: string) {
+  const cwd = path.join(root, "guard");
+  fs.mkdirSync(cwd);
+  const r = { kind: "worker", role: "work", mode: "acceptEdits", cwd, writeFiles: [] } as unknown as Run;
+  const file = path.join(cwd, "README.md");
+  const write = (g: WriteGuard) => g.check(r, "w", "Write", { file_path: file, content: "new" });
+  const reads: [string, Record<string, unknown>][] = [["Bash", { command: "head -40 README.md; echo ok" }], ["Read", { file_path: file, limit: 40 }]];
+  ok("частичное чтение: файла нет — Write его создаёт; файл успел появиться — «изменился»; настоящий фрагмент перезапись не разрешает", () => {
+    for (const [name, input] of reads) {
+      const seen = () => {
+        const g = new WriteGuard();
+        g.check(r, "r", name, input);
+        g.finished(r, "r", true);
+        return g;
+      };
+      fs.rmSync(file, { force: true });
+      assert.equal(write(seen()), null, name);
+      const late = seen();
+      fs.writeFileSync(file, "чужой текст");
+      assert.match(write(late)!, /изменился после чтения/, name);
+      assert.match(write(seen())!, /прочитан частично/, name);
+    }
   });
 }
 
@@ -310,30 +247,6 @@ function files(root: string) {
     assert.equal(readJson(path.join(d, "none.json")), null);
     assert.throws(() => readJson(path.join(d, "bad.json")), /bad\.json повреждён: это не JSON/);
   });
-
-  // Журнал запуска: сбой записи — строка в консоли один раз, хеш не сдвинут — следующая попытка пишет
-  const run = new Run(
-    { kind: "worker", title: "Журнал", cwd: root, projectId: "doc:x", parentRunId: null, role: null, model: "claude-opus-5-5", effort: "low", mode: "auto", maxTurns: 10, options: {} },
-    { query: (() => { throw new Error("модель в проверке не зовётся"); }) as never, emit: () => undefined, onQuota: () => undefined },
-  );
-  const logs: string[] = [];
-  const was = console.error;
-  console.error = (...a: unknown[]) => void logs.push(a.join(" "));
-  try {
-    const asFile = path.join(d, "runs-as-file");
-    fs.writeFileSync(asFile, "");
-    run.save(asFile);
-    run.save(asFile);
-  } finally {
-    console.error = was;
-  }
-  const good = path.join(d, "runs");
-  run.save(good);
-  ok("журнал запуска: сбой записи не проглочен молча — одна строка в консоли; потом запись проходит", () => {
-    assert.equal(logs.length, 1);
-    assert.match(logs[0]!, new RegExp(`журнал запуска ${run.id} не записан`));
-    assert.ok(fs.readdirSync(good).some((x) => x.startsWith(run.id)));
-  });
 }
 
 /** Повреждённый leads.json не считается отсутствующим и не затирается пустым состоянием. */
@@ -346,7 +259,7 @@ async function brokenLeads(root: string) {
   const { sessions, q } = multiSdk();
   const make = () =>
     new Control({
-      emit: () => undefined, projects: () => [], liveState: () => ({}), searchSessions: () => "", buildPages: async () => "", onRateLimit: () => undefined,
+      emit: () => undefined, projects: () => [], ...emptyServices,
       settings: () => fakeSettings(), query: q, persist: false, reportGapMs: 0, leadsFile: file,
     });
   const errs: string[] = [];

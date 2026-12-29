@@ -1,9 +1,10 @@
 // Проекты: все папки в папке проектов и места вне её, где были сессии.
 import { Brain, FileText, GitBranch, ScrollText, Search, SlidersHorizontal, Star } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useMemo } from "react";
 import type { ProjectSummary } from "../lib/types.ts";
 import { openFocusPicker } from "../lib/control.ts";
 import { ago, plural } from "../lib/format.ts";
+import { useKept } from "../lib/place.ts";
 import { href } from "../lib/router.ts";
 import { useStore } from "../lib/store.ts";
 import { Weeks } from "../ui/meters.tsx";
@@ -17,8 +18,8 @@ const WEEK = 7 * 86400e3;
 export function Projects() {
   const projects = useStore((s) => s.snap?.projects);
   const now = useNow(60e3);
-  const [filter, setFilter] = useState<Filter>("all");
-  const [q, setQ] = useState("");
+  const [filter, setFilter] = useKept<Filter>("projects:filter", "all");
+  const [q, setQ] = useKept("projects:q", "");
 
   const counts = useMemo(() => {
     const p = projects ?? [];

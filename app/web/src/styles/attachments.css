@@ -248,6 +248,15 @@ button.att-main:hover {
   align-items: center;
   gap: 4px;
 }
+/* Дошла ли реплика до модели и прерванный шаг: словами рядом со временем и именем, без своей плашки */
+.th-miss,
+.th-step-cut {
+  flex: none;
+  font-size: 11px;
+}
+.th-miss {
+  margin-inline: 4px;
+}
 .th-user-btn {
   width: 24px;
   height: 24px;
@@ -274,7 +283,7 @@ button.att-main:hover {
   color: var(--fg-1);
 }
 
-/* ---------- просмотр изображения: нативный dialog в верхнем слое браузера ---------- */
+/* ---------- окно просмотра: нативный dialog в верхнем слое браузера; содержимое просмотрщика — viewer.css ---------- */
 .lightbox {
   border: 0;
   padding: 0;
@@ -298,53 +307,6 @@ button.att-main:hover {
   gap: 10px;
   align-items: center;
 }
-/* Размер картинки — только её собственный, вписанный в экран: ширина и высота auto, чтобы max-width и max-height
-   уменьшали обе стороны вместе. Длинная картинка (is-tall) идёт по ширине и прокручивается внутри рамки. */
-.lightbox-img {
-  max-width: 94vw;
-  max-height: calc(94vh - 52px);
-  border-radius: 14px;
-  overflow: hidden;
-  background: var(--bg-2);
-  box-shadow: 0 0 0 1px var(--edge-2);
-}
-.lightbox-img img {
-  display: block;
-  width: auto;
-  height: auto;
-  max-width: 94vw;
-  max-height: calc(94vh - 52px);
-}
-.lightbox-img.is-tall {
-  overflow-y: auto;
-  overscroll-behavior: contain;
-}
-.lightbox-img.is-tall img {
-  max-width: min(94vw, 1100px);
-  max-height: none;
-}
-.lightbox-fig figcaption {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  max-width: 94vw;
-  font-size: var(--t-13);
-  color: var(--fg-2);
-}
-.lightbox-fig figcaption .clip {
-  margin-right: 8px;
-}
-/* Картинка в просмотре проявляется, когда загрузилась; до этого под ней стоит «Загружаю…» */
-.lightbox-fig img {
-  opacity: 0;
-  transition: opacity var(--d-2) var(--ease);
-}
-.lightbox-fig img.is-ready {
-  opacity: 1;
-}
-.lightbox-wait {
-  font-size: var(--t-13);
-}
 .lightbox-miss {
   display: grid;
   justify-items: center;
@@ -362,13 +324,6 @@ button.att-main:hover {
   color: var(--fg-1);
   font-size: var(--t-14);
   font-weight: 550;
-}
-.lightbox-cap {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  min-width: 0;
-  margin-right: 8px;
 }
 .seen-origin {
   display: flex;

@@ -9,13 +9,14 @@ import { projectTimeline, readProjectMd, type Project } from "../projects.ts";
 import { validProjectStatus, type ProjectStatus } from "../schedule.ts";
 import type { TaskLine } from "../tasks.ts";
 import { readPage } from "../transcript.ts";
-import { projectSessions, projectSummary, sessionDetail, sessionSummary } from "../views.ts";
+import { findSessions, projectSessions, projectSummary, sessionDetail, sessionSummary } from "../views.ts";
 
 export interface ProjectDeps {
   records: ReadonlyMap<string, SessionRecord>;
   /** Список пересобирается, поэтому спрашивается каждый раз. */
   projects: () => readonly Project[];
   openTasks: (p: Project) => TaskLine[];
+  setPin: (id: string, pinned: boolean) => void;
   setStatuses: (list: { id: string; status: ProjectStatus }[]) => Promise<void>;
   /** Показать папку проекта в Проводнике; id — из тела запроса, папку по нему находит ядро. */
   openFolder: (id: unknown) => Promise<{ name: string }>;
@@ -36,9 +37,21 @@ export function projectRoutes(d: ProjectDeps): Route[] {
     return p;
   };
   return [
-    { method: "GET", path: "/api/sessions/([\\w-]+)", need: "open", run: (c) => sessionDetail(session(c)) },
+    // Поиск по промптам: в снимке их нет, панель спрашивает id подходящих сессий
+    { method: "GET", away: "open", path: "/api/sessions", need: "open", run: (c) => ({ ids: findSessions(d.records, d.projects(), (c.url.searchParams.get("q") ?? "").slice(0, 200)) }) },
+    { method: "GET", away: "open", path: "/api/sessions/([\\w-]+)", need: "open", run: (c) => sessionDetail(session(c)) },
     {
-      method: "GET", path: "/api/sessions/([\\w-]+)/items", need: "open",
+      method: "POST", away: "open", path: "/api/sessions/([\\w-]+)/pin",
+      run: (c) => {
+        const { id } = session(c);
+        const { pinned } = c.b;
+        if (typeof pinned !== "boolean") throw fail("Укажи, закрепить сессию или открепить");
+        d.setPin(id, pinned);
+        return { id, pinned };
+      },
+    },
+    {
+      method: "GET", away: "open", path: "/api/sessions/([\\w-]+)/items", need: "open",
       run: (c) => {
         const q = c.url.searchParams;
         const num = (k: string) => (q.has(k) ? Number(q.get(k)) : undefined);
@@ -46,7 +59,7 @@ export function projectRoutes(d: ProjectDeps): Route[] {
       },
     },
     {
-      method: "GET", path: "/api/projects/([^/]+)", need: "open",
+      method: "GET", away: "open", path: "/api/projects/([^/]+)", need: "open",
       run: async (c) => {
         const p = project(c);
         const recs = projectSessions(p, d.records);
@@ -61,7 +74,7 @@ export function projectRoutes(d: ProjectDeps): Route[] {
       },
     },
     {
-      method: "POST", path: "/api/projects/statuses",
+      method: "POST", away: "open", path: "/api/projects/statuses",
       run: async ({ b }) => {
         const raw = b.updates;
         if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw fail("Ожидался словарь updates");
@@ -74,7 +87,7 @@ export function projectRoutes(d: ProjectDeps): Route[] {
       },
     },
     {
-      method: "POST", path: "/api/projects/([^/]+)/status",
+      method: "POST", away: "open", path: "/api/projects/([^/]+)/status",
       run: async (c) => {
         const { id } = project(c);
         const { status } = c.b;
@@ -84,7 +97,7 @@ export function projectRoutes(d: ProjectDeps): Route[] {
       },
     },
     {
-      method: "POST", path: "/api/projects/([^/]+)/brief",
+      method: "POST", away: "open", path: "/api/projects/([^/]+)/brief",
       run: (c) => {
         const { id } = project(c);
         // Программа роли «Сводки» выключена — кнопка отвечает словами, а не молча ставит в очередь
@@ -96,8 +109,9 @@ export function projectRoutes(d: ProjectDeps): Route[] {
       },
     },
     {
-      // «Открыть в Проводнике»: единственный запуск программы по клику владельца. Из тела берётся только id проекта,
+      // «Открыть в Проводнике» у проекта (у файла — routes/files.ts). Из тела берётся только id проекта,
       // папку находит ядро (core/folders.ts); у Джарвиса и исполнителей такого инструмента нет.
+      // Издалека закрыто: окно открылось бы на домашнем компьютере.
       method: "POST", path: "/api/open",
       run: async ({ b }) => {
         const { name } = await d.openFolder(b.project);

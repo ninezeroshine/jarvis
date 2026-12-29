@@ -1,20 +1,19 @@
 // Окно запуска рабочей сессии: проект, задача, модель, уровень мышления, режим, браузер.
 import { AnimatePresence, motion } from "motion/react";
-import { Cpu, FolderKanban, Loader2, Play, Search, Star, X } from "lucide-react";
+import { FolderKanban, Loader2, Play, Search, Star, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
-import type { Mode, ProjectSummary, RouteView } from "../lib/types.ts";
-import { BROWSER_NOTE, EFFORT_COST, effortMenu, modelBadge, routeRun, setUi, shortModelLabel, startRun, useModeOptions, useModels, useUi } from "../lib/control.ts";
-import { useRoleStart } from "../lib/rolestart.ts";
-import { listed, sessionPick, type OwnPick } from "../lib/tierpick.ts";
-import { FallbackMenu, RouteLine } from "../ui/Fallbacks.tsx";
-import { ModelsWait, StartNote, TierPick, hasTierRefs } from "../ui/ModelPick.tsx";
+import type { ProjectSummary } from "../lib/types.ts";
+import { BROWSER_NOTE, setUi, startRun, useModels, useUi } from "../lib/control.ts";
+import { LaunchFields, spendWords, useLaunchPick } from "../ui/LaunchPick.tsx";
 import { ago } from "../lib/format.ts";
 import { popOpen } from "../lib/layers.ts";
+import { atDesk, touch } from "../lib/phone.ts";
 import { go } from "../lib/router.ts";
 import { useStore } from "../lib/store.ts";
 import { ATTACH_HINT, Composer, type ComposerHandle, type ComposerMessage } from "../ui/Composer.tsx";
-import { Segmented, SelectMenu, ease } from "../ui/primitives.tsx";
+import { ease } from "../ui/primitives.tsx";
 import { SnapshotWait } from "../ui/SnapshotWait.tsx";
+import { WordChip } from "../ui/UltraCode.tsx";
 
 const NONE_P: ProjectSummary[] = [];
 
@@ -31,19 +30,8 @@ export function NewSession() {
   const [q, setQ] = useState("");
   // Что набрано в поле «Задача»: текст и готовность (загрузки закончились, ошибок в лотке нет) сообщает само поле
   const [task, setTask] = useState({ text: "", ready: false });
-  // Режим, модель, мышление и резервы — из ролей «План» и «Работа», пока владелец не выбрал здесь сам (sessionPick)
-  const [asked, setMode] = useState<Mode | null>(null);
-  const [own, setOwn] = useState<OwnPick>({});
-  const planned = useRoleStart("plan", models);
-  const working = useRoleStart("work", models);
-  const { mode, plan, start, model, effort, fallbacks } = sessionPick(models, { plan: planned, work: working }, own, asked);
-  // До списка ядра выбирать не из чего: ни модель, ни режим, ни запуск
-  const ready = listed(models);
-  const setModel = (v: string) => setOwn((o) => ({ ...o, model: v }));
-  const setEffort = (v: string) => setOwn((o) => ({ ...o, effort: v }));
-  const setFallbacks = (v: string[]) => setOwn((o) => ({ ...o, fallbacks: v }));
-  // Что будет с запуском: модель старта и причина резерва — по ответу ядра
-  const [route, setRoute] = useState<RouteView | null>(null);
+  const pick = useLaunchPick(models, { on: state.open, browser: browser && browserOn, text: task.text });
+  const { mode, model, effort, fallbacks, ready, picked, setOwn } = pick;
   const [busy, setBusy] = useState(false);
   const composer = useRef<ComposerHandle>(null);
   const close = () => setUi({ newSession: { open: false } });
@@ -67,32 +55,10 @@ export function NewSession() {
     setBusy(false);
     setBrowser(false);
     setOwn({});
+    pick.resetModes();
   }, [state.open]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Маршрут запуска спрашивается у ядра на каждую смену выбора: квоту и пригодность резерва роли и режиму знает только оно.
-  // Ответ на устаревший запрос не ставится; отказ ядра — строка маршрута пропадает, запуск ответит сам
-  const routeKey = `${model}\n${mode}\n${browser}\n${fallbacks.join(",")}`;
-  useEffect(() => {
-    if (!state.open || !model) return setRoute(null);
-    let live = true;
-    routeRun({ model, mode, browser: browser && browserOn, fallbacks }).then(
-      (r) => live && setRoute(r),
-      () => live && setRoute(null),
-    );
-    return () => void (live = false);
-  }, [state.open, routeKey]); // eslint-disable-line react-hooks/exhaustive-deps
-
-  const levels = effortMenu(model, models);
-  const levelHint = levels.find((l) => l.value === effort)?.hint ?? "";
-
   // Что выбранная модель умеет как исполнитель, говорит ядро: без браузера — не предлагаем его.
-  const picked = models.find((m) => m.value === model);
-  // Быстрые кнопки — по одной на уровень и, если уровень есть у нескольких программ, выбор программы рядом (ui/ModelPick.tsx);
-  // «По умолчанию» и отдельные модели — в меню рядом. Ядро без уровней — первые четыре модели, как раньше
-  const tiered = hasTierRefs(models);
-  const quick = tiered ? [] : models.slice(0, 4);
-  const allModes = useModeOptions(model);
-  const modes = plan ? allModes : allModes.filter((m) => m.value !== "plan");
   useEffect(() => {
     if (picked?.browser === false && browser) setBrowser(false);
   }, [picked?.browser]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -104,13 +70,21 @@ export function NewSession() {
       .slice(0, n ? 12 : 8);
   }, [projects, q]);
   const project = projects.find((p) => p.id === projectId) ?? null;
-  const canStart = !!project && task.text.length >= 3 && task.ready && ready && !busy;
+  // Чего не хватает для запуска: словами в подвале, а кнопка ставит курсор туда, где это заполнить
+  const search = useRef<HTMLInputElement>(null);
+  const need = !project ? "Выбери проект" : task.text.length < 3 ? "Напиши задачу" : !ready ? "Запуск откроется, когда придёт список моделей" : !task.ready && !busy ? "Задача ещё не готова: идёт загрузка, диктовка или файл с ошибкой" : null;
+  const start = () => {
+    if (busy) return;
+    if (!project) search.current?.focus();
+    else if (task.text.length < 3) composer.current?.focus();
+    else if (!need) composer.current?.submit();
+  };
 
   /** Запуск: текст задачи и вложения отдаёт поле. Ядро отказало — окно, текст и вложения остаются как были. */
   const launch = async (m: ComposerMessage): Promise<boolean> => {
     if (!project) return false;
     setBusy(true);
-    const r = await startRun({ projectId: project.id, task: m.text, model, effort, mode, attachments: m.attachments, ...(browser && browserOn ? { browser: true } : {}), fallbacks });
+    const r = await startRun({ projectId: project.id, task: m.text, codexBrief: state.codex, model, effort, long: pick.isLong ? pick.budget.budget : undefined, modes: pick.modes, turn: pick.turn, mode, attachments: m.attachments, ...(browser && browserOn ? { browser: true } : {}), fallbacks });
     setBusy(false);
     if (!r?.runId) return false;
     close();
@@ -131,14 +105,18 @@ export function NewSession() {
             exit={{ opacity: 0, y: 8, scale: 0.99, filter: "blur(4px)" }}
             transition={{ duration: 0.28, ease }}
             onMouseDown={(e) => e.stopPropagation()}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) composer.current?.submit();
+            // До поля «Задача»: само оно на Ctrl+Enter без проекта промолчало бы
+            onKeyDownCapture={(e) => {
+              if (e.key !== "Enter" || !(e.ctrlKey || e.metaKey)) return;
+              e.preventDefault();
+              e.stopPropagation();
+              start();
             }}
           >
             <header className="modal-head">
               <div>
-                <h2>Новая сессия</h2>
-                <p className="faint">Агент работает в папке проекта. Лента — вживую, решения — карточками.</p>
+                <h2>{state.codex ? "Продолжить в новой сессии" : "Новая сессия"}</h2>
+                <p className="faint">{state.codex ? "Проверь папку и поправь выжимку. Исходная сессия Codex останется без изменений." : "Агент работает в папке проекта. Лента — вживую, решения — карточками."}</p>
               </div>
               <button className="btn btn-ghost btn-icon" onClick={dismiss} aria-label="Закрыть">
                 <X />
@@ -160,7 +138,7 @@ export function NewSession() {
                 <div className="picker">
                   <label className="search">
                     <Search />
-                    <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Найти папку проекта" autoFocus={!state.task} />
+                    <input ref={search} value={q} onChange={(e) => setQ(e.target.value)} placeholder="Найти папку проекта" autoFocus={!touch()} />
                   </label>
                   <div className="picker-list">
                     {candidates.map((p) => (
@@ -189,17 +167,18 @@ export function NewSession() {
             </section>
 
             <section className="field">
-              <label>Задача</label>
+              <label>{state.codex ? "Выжимка из Codex и задача" : "Задача"}</label>
               <Composer
                 ref={composer}
-                draftKey="new-session"
-                rows={4}
+                draftKey={state.task || state.codex ? undefined : "new-session"}
+                suggest={project ? `project=${encodeURIComponent(project.id)}&model=${encodeURIComponent(model)}` : undefined}
+                rows={state.codex ? 9 : 4}
                 maxHeight={320}
                 dropZone=".modal"
                 placeholder="Например: «Обнови тексты на сайте магазина». Напиши и то, как понять, что готово: это первый промпт агента."
                 hint={`${ATTACH_HINT} · картинку, PDF и небольшой текст агент увидит сразу, остальное ляжет в папку проекта`}
                 initialText={state.task ?? ""}
-                autoFocus
+                autoFocus={!!project}
                 submitOn="ctrl-enter"
                 clearOn="success"
                 hideSend
@@ -207,70 +186,10 @@ export function NewSession() {
                 onSubmit={launch}
                 onState={(s) => setTask({ text: s.text, ready: s.ready })}
               />
+              <WordChip word={pick.word} onToggle={pick.toggleWord} />
             </section>
 
-            {ready ? (
-              <>
-                <section className="field">
-                  <label>Модель</label>
-                  <div className="model-pick-row">
-                    {tiered ? <TierPick models={models} value={model} onChange={setModel} /> : <Segmented value={model} onChange={setModel} items={quick.map((m) => ({ value: m.value, label: shortModelLabel(m) }))} ariaLabel="Модель" />}
-                    {(tiered || models.length > quick.length) && (
-                      <SelectMenu
-                        value={model}
-                        onChange={setModel}
-                        icon={<Cpu size={13} />}
-                        ariaLabel="Все модели"
-                        align="right"
-                        width={296}
-                        options={models.map((m) => ({
-                          value: m.value,
-                          label: m.label,
-                          hint: m.hint,
-                          // модель, которая годится только исполнителю, подписана своей программой: у неё свой лимит и свои ограничения
-                          badge: m.leadWhy ? m.group : modelBadge(m),
-                        }))}
-                      />
-                    )}
-                  </div>
-                  <p className="field-hint faint">{models.find((m) => m.value === model)?.hint}</p>
-                  <StartNote from={start.from} changed={own.model !== undefined || own.effort !== undefined || own.fallbacks !== undefined} onReset={() => setOwn({})} />
-                  <div className="ns-fallbacks">
-                    <FallbackMenu models={models} chosen={model} value={fallbacks} forLead={false} ariaLabel="Резервы запуска" live onSave={setFallbacks} />
-                    <span className="faint">{fallbacks.length ? "кончится квота выбранной — запуск стартует на первом подходящем" : "кончится квота выбранной — запуск не стартует до сброса"}</span>
-                  </div>
-                  <RouteLine route={route} waitWords="Не стартует до сброса" />
-                </section>
-
-                <section className="field">
-                  <label>Мышление</label>
-                  {levels.length > 1 ? (
-                    <Segmented value={effort} onChange={setEffort} items={levels.map((l) => ({ value: l.value, label: l.label }))} ariaLabel="Уровень мышления" />
-                  ) : (
-                    <p className="field-hint faint">У этой модели уровней мышления нет.</p>
-                  )}
-                  <p className="field-hint faint">
-                    {levelHint.charAt(0).toUpperCase() + levelHint.slice(1)}. {EFFORT_COST}
-                  </p>
-                </section>
-
-                <section className="field">
-                  <label>Режим</label>
-                  <Segmented value={mode} onChange={setMode} items={modes.map((m) => ({ value: m.value, label: m.label }))} ariaLabel="Режим запуска" />
-                  <p className="field-hint faint">{allModes.find((m) => m.value === mode)?.hint}</p>
-                  {!plan && (
-                    <p className="field-hint faint" role="status">
-                      Режима «Сначала план» здесь нет: {picked?.group ?? "эта программа"} не умеет ждать утверждения плана и продолжать в той же сессии.
-                    </p>
-                  )}
-                </section>
-              </>
-            ) : (
-              <section className="field">
-                <label>Модель</label>
-                <ModelsWait />
-              </section>
-            )}
+            <LaunchFields models={models} pick={pick} />
 
             {browserOn && picked?.browser !== false && (
               <section className="field">
@@ -284,10 +203,10 @@ export function NewSession() {
             )}
 
             <footer className="modal-foot">
-              <span className="faint">
-                {ready ? `Тратит ${picked?.spend ?? (picked?.ownLimit ? `свой лимит ${picked.ownLimit}` : "общий недельный лимит")} · Ctrl+Enter — запустить` : "Запуск откроется, когда придёт список моделей"}
+              <span className={need ? "amber" : "faint"} role="status">
+                {need ?? `Тратит ${spendWords(picked)}${atDesk(" · Ctrl+Enter — запустить")}`}
               </span>
-              <button className="btn btn-primary" disabled={!canStart} onClick={() => composer.current?.submit()}>
+              <button className="btn btn-primary" aria-disabled={!!need || busy} onClick={start}>
                 {busy ? <Loader2 className="spin" /> : <Play />} Запустить
               </button>
             </footer>

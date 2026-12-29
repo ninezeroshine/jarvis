@@ -61,7 +61,7 @@ export function restoreTaskState(raw: unknown, view: { id: string; taskId?: stri
 // Старые журналы не отличают реплику ведущего от реплики владельца. За владельца их не выдаём.
 export function taskOf(r: Run): TaskState {
   if (r.taskState) return r.taskState;
-  const prompts = r.items.filter((x) => x.k === "user");
+  const prompts = r.items.filter((x) => x.k === "user").filter(x => !x.longService);
   return {
     id: r.id, version: Math.max(1, prompts.length),
     requirements: prompts.map((p, i) => ({ version: i + 1, source: "legacy", text: maskVault(p.text) })),

@@ -81,6 +81,21 @@ export function Segmented<T extends string>({ value, onChange, items, ariaLabel 
   );
 }
 
+/** Подходит ли окно под медиазапрос: для раскладок, где меняется сама разметка, а не только стиль. */
+export function useMedia(query: string): boolean {
+  return useSyncExternalStore(
+    useCallback(
+      (f) => {
+        const m = matchMedia(query);
+        m.addEventListener("change", f);
+        return () => m.removeEventListener("change", f);
+      },
+      [query],
+    ),
+    () => matchMedia(query).matches,
+  );
+}
+
 // Общие часы: один таймер на интервал, сколько бы компонентов ни подписалось.
 const clocks = new Map<number, { now: number; subs: Set<() => void>; timer: number | null }>();
 export function useNow(ms = 1000): number {
@@ -116,7 +131,7 @@ export function useNow(ms = 1000): number {
  * ошибку рядом с ними. reload — «Повторить»; после обрыва связи с ядром неудачный запрос повторяется сам.
  * Адрес без запроса (?v=…) за время жизни экрана не меняется: страницы пересоздаются по id.
  */
-export function useJson<T>(url: string | null): { data: T | null; error: string | null; loading: boolean; reload: () => void } {
+export function useJson<T>(url: string | null, protectedRead = false): { data: T | null; error: string | null; loading: boolean; reload: () => void } {
   const [s, setS] = useState<{ data: T | null; error: string | null; loading: boolean }>({ data: null, error: null, loading: !!url });
   const [attempt, setAttempt] = useState(0);
   const reload = useCallback(() => setAttempt((n) => n + 1), []);
@@ -128,7 +143,7 @@ export function useJson<T>(url: string | null): { data: T | null; error: string 
     if (!url) return;
     let alive = true;
     setS((p) => ({ ...p, loading: true, error: null }));
-    fetch(url)
+    fetch(url, protectedRead ? { headers: { "x-jarvis": "1" } } : undefined)
       .then(async (r) => {
         const j = await r.json();
         if (!r.ok) throw new Error(j.error ?? `ошибка ${r.status}`);
@@ -139,7 +154,7 @@ export function useJson<T>(url: string | null): { data: T | null; error: string 
     return () => {
       alive = false;
     };
-  }, [url, attempt]);
+  }, [url, attempt, protectedRead]);
   return { ...s, reload };
 }
 
@@ -179,10 +194,16 @@ export interface MenuOption<T extends string = string> {
   tone?: "lime" | "amber" | "coral" | "plain";
   /** Заголовок группы: пункты одной группы идут подряд, название стоит над первым. */
   group?: string;
+  /** Почему пункт сейчас не выбрать: он остаётся в списке с этой причиной, а клик и Enter ничего не меняют. */
+  off?: string;
+  /** Включён сам по себе, рядом с выбранным значением: своя галочка. */
+  on?: boolean;
+  /** Клик и Enter меню не закрывают: пункт раскрывает остальные. */
+  stay?: boolean;
 }
 
-/** Один выбор: клик и Enter выбирают пункт и закрывают меню. */
-type SingleSelect<T extends string> = { value: T; onChange: (v: T) => void; values?: undefined; onValues?: undefined; label?: undefined; onClose?: () => void };
+/** Один выбор: клик и Enter выбирают пункт и закрывают меню. label — своя подпись кнопки вместо подписи выбранного пункта. */
+type SingleSelect<T extends string> = { value: T; onChange: (v: T) => void; values?: undefined; onValues?: undefined; label?: string; onClose?: () => void };
 /**
  * Несколько значений: клик, Enter и пробел переключают пункт и не закрывают меню; галочка у каждого выбранного. Подпись
  * кнопки задаёт label (меню не знает, как назвать набор). onClose — меню закрылось: сохранять набор удобно здесь, одним
@@ -203,9 +224,13 @@ export function SelectMenu<T extends string>(
     className?: string;
     /** Подсказка на кнопке (data-tip). */
     tip?: string;
+    /** Пункт в одну строку, а пояснение — одно на меню, внизу: у пункта под курсором, при открытии — у выбранного. Длинный список виден без прокрутки. */
+    brief?: boolean;
+    /** Список во всю доступную высоту: в нём ищут глазами, и прокрутка мешает (Джарвис и помощники). */
+    tall?: boolean;
   },
 ) {
-  const { options, icon, ariaLabel, align = "left", side = "auto", size = "sm", width = 276, footer, className, tip } = props;
+  const { options, icon, ariaLabel, align = "left", side = "auto", size = "sm", width = 276, footer, className, tip, brief, tall } = props;
   const multi = props.values !== undefined;
   const value = props.value;
   const isOn = (v: T) => (multi ? props.values.includes(v) : v === value);
@@ -307,13 +332,16 @@ export function SelectMenu<T extends string>(
 
   // Один выбор — выбрать и закрыть; несколько — переключить пункт, порядок выбора сохраняется, меню остаётся открытым
   const pick = (v: T) => {
+    const opt = options.find((o) => o.value === v);
+    if (opt?.off) return;
     if (props.values !== undefined) {
       props.onValues(props.values.includes(v) ? props.values.filter((x) => x !== v) : [...props.values, v]);
       return;
     }
     props.onChange(v);
-    setOpen(false);
+    if (!opt?.stay) setOpen(false);
   };
+  const said = brief ? options[focusIdx] : undefined;
 
   return (
     <>
@@ -333,7 +361,7 @@ export function SelectMenu<T extends string>(
         onClick={() => setOpen((v) => !v)}
       >
         {(cur?.icon ?? icon) && <span className="smenu-lead">{cur?.icon ?? icon}</span>}
-        <span className="smenu-label clip">{multi ? props.label : (cur?.label ?? value)}</span>
+        <span className="smenu-label clip">{props.label ?? cur?.label ?? value}</span>
         <ChevronDown size={13} className={`smenu-chev ${open ? "is-open" : ""}`} />
       </button>
       {createPortal(
@@ -352,9 +380,9 @@ export function SelectMenu<T extends string>(
               exit={{ opacity: 0, y: pos.up ? 4 : -4, scale: 0.985, filter: "blur(3px)" }}
               transition={{ duration: 0.18, ease }}
             >
-              <div className="smenu-list">
+              <div className={`smenu-list ${brief ? "is-brief" : ""} ${tall ? "is-tall" : ""}`}>
                 {options.map((o, i) => {
-                  const selected = isOn(o.value);
+                  const selected = o.on ?? isOn(o.value);
                   return (
                     <Fragment key={o.value}>
                     {o.group && o.group !== options[i - 1]?.group && <div className="smenu-group" role="presentation">{o.group}</div>}
@@ -363,7 +391,9 @@ export function SelectMenu<T extends string>(
                       type="button"
                       role="option"
                       aria-selected={selected}
-                      className={`smenu-item ${selected ? "is-selected" : ""} ${i === focusIdx ? "is-focused" : ""}`}
+                      aria-disabled={o.off ? true : undefined}
+                      aria-describedby={brief && i === focusIdx ? `${listId}-said` : undefined}
+                      className={`smenu-item ${selected ? "is-selected" : ""} ${i === focusIdx ? "is-focused" : ""} ${o.off ? "is-off" : ""}`}
                       // прокрутка с клавиатуры подвозит под неподвижный курсор чужой пункт: выбор меняет только движение мыши
                       onMouseMove={(e) => (e.movementX || e.movementY) && setFocusIdx(i)}
                       onClick={() => pick(o.value)}
@@ -377,7 +407,8 @@ export function SelectMenu<T extends string>(
                           </span>
                           {o.badge && <span className="smenu-badge">{o.badge}</span>}
                         </span>
-                        {o.hint && <span className="smenu-item-hint">{o.hint}</span>}
+                        {!brief && o.hint && <span className="smenu-item-hint">{o.hint}</span>}
+                        {o.off && <span className="smenu-item-hint smenu-item-why">{brief ? o.off : `Сейчас нельзя: ${o.off}`}</span>}
                       </span>
                       <span className="smenu-check">{selected && <Check size={14} />}</span>
                     </button>
@@ -385,7 +416,17 @@ export function SelectMenu<T extends string>(
                   );
                 })}
               </div>
-              {footer && <div className="smenu-foot">{footer}</div>}
+              {brief && (
+                <div id={`${listId}-said`} className="smenu-said">
+                  {said?.hint}
+                </div>
+              )}
+              {/* Кнопка подвала с data-close уводит из меню: оно не остаётся поверх того, что она открыла */}
+              {footer && (
+                <div className="smenu-foot" onClick={(e) => (e.target as Element).closest("[data-close]") && setOpen(false)}>
+                  {footer}
+                </div>
+              )}
             </motion.div>
           )}
         </AnimatePresence>,

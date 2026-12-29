@@ -6,8 +6,10 @@ import { StringDecoder } from "node:string_decoder";
 
 export interface AcpHandlers {
   /** Запрос программы к клиенту. Что вернул обработчик, уходит ответом; бросил — уходит ошибка протокола. */
-  request(method: string, params: Record<string, unknown>): Promise<unknown>;
+  request(method: string, params: Record<string, unknown>, id: unknown): Promise<unknown>;
   notify(method: string, params: Record<string, unknown>): void;
+  /** Ответ на запрос программы записан ей в stdin: что отправят отсюда, она прочитает уже после ответа. */
+  answered?(): void;
   /** Процесс завершился или не создался. stderr — хвост его потока ошибок. */
   exit(code: number | null, stderr: string): void;
 }
@@ -21,6 +23,7 @@ export class Acp {
   private waiting = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: NodeJS.Timeout | null }>();
   private err = "";
   private gone = false;
+  private open = 0;
   private readonly child: ChildProcess;
 
   constructor(child: ChildProcess, on: AcpHandlers) {
@@ -59,6 +62,11 @@ export class Acp {
     return this.child.pid;
   }
 
+  /** Программа ждёт ответа: её запрос прочитан, а ответ ей ещё не записан. */
+  get awaited(): boolean {
+    return this.open > 0;
+  }
+
   /** Конец ввода: программа завершается сама, даже если снятие дерева процессов её не достало. */
   end() {
     this.child.stdin?.end();
@@ -80,9 +88,15 @@ export class Acp {
     const params = (m.params && typeof m.params === "object" ? m.params : {}) as Record<string, unknown>;
     if (typeof m.method === "string" && m.id !== undefined) {
       const id = m.id;
-      on.request(m.method, params).then(
-        (result) => this.write({ jsonrpc: "2.0", id, result }),
-        () => this.write({ jsonrpc: "2.0", id, error: { code: -32603, message: "client handler failed" } }),
+      const answer = (body: object) => {
+        this.write({ jsonrpc: "2.0", id, ...body });
+        this.open--;
+        on.answered?.();
+      };
+      this.open++;
+      on.request(m.method, params, id).then(
+        (result) => answer({ result }),
+        () => answer({ error: { code: -32603, message: "client handler failed" } }),
       );
     } else if (typeof m.method === "string") on.notify(m.method, params);
     else if (typeof m.id === "number") {

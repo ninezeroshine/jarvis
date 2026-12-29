@@ -39,6 +39,8 @@ function Steps({ s, onSaved }: { s: Settings; onSaved: (s: Settings) => void }) 
   const [chosen, setChosen] = useState<Record<string, boolean>>({});
   const [mainPick, setMain] = useState<string | null>(null);
   const [split, setSplit] = useState(false);
+  const [savedChoice, setSavedChoice] = useState<{ chosen: typeof chosen; mainPick: string | null } | null>(null);
+  const choiceIsSaved = savedChoice?.chosen === chosen && savedChoice.mainPick === mainPick;
   const onState = useCallback((id: string, said: SetupSaid) => setState((m) => ({ ...m, [id]: said })), []);
 
   const ready = list.filter((e) => state[e.id]?.ready);
@@ -51,7 +53,10 @@ function Steps({ s, onSaved }: { s: Settings; onSaved: (s: Settings) => void }) 
     const done = await act(
       async () => {
         // Сначала подписки: ядро ждёт их списки моделей, и только по ним можно разделить обязанности
-        if (Object.keys(patch).length) onSaved(await saveSettings(patch));
+        if (Object.keys(patch).length) {
+          onSaved(await saveSettings(patch));
+          setSavedChoice({ chosen, mainPick });
+        }
         return saveSettings({ ...(split && picked.length > 1 ? { rolesPreset: "split" as const } : {}), setupDone: true });
       },
       { wait: "Включаю подписки и спрашиваю их о моделях…", ok: "Готово", fail: "Не получилось начать" },
@@ -61,6 +66,7 @@ function Steps({ s, onSaved }: { s: Settings; onSaved: (s: Settings) => void }) 
     void refreshModels(false);
     go(href.jarvis());
   };
+  const closeLabel = again ? "Закрыть" : "Перейти в Jarvis";
   const skip = async () => {
     if (again) return go(href.settings("subscriptions"));
     const r = await act(() => saveSettings({ setupDone: true }), { wait: "Сохраняю…", ok: "Готово", fail: "Не сохранилось" });
@@ -135,9 +141,12 @@ function Steps({ s, onSaved }: { s: Settings; onSaved: (s: Settings) => void }) 
           Начать <ArrowRight size={14} />
         </button>
         <button type="button" className="btn btn-ghost" onClick={() => void skip()} disabled={busy}>
-          {again ? "Закрыть без изменений" : "Пропустить, настрою сам"}
+          {savedChoice ? closeLabel : again ? "Закрыть без изменений" : "Пропустить, настрою сам"}
         </button>
         <p id="setup-why" className="faint" aria-live="polite">
+          {choiceIsSaved && said?.tone === "bad" && (
+            <>Выбор подписок уже сохранён. {!why && "Чтобы завершить настройку, нажми «Начать» ещё раз."}</>
+          )}
           {why}
         </p>
         <RowStatus said={said} />

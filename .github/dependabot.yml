@@ -4,6 +4,10 @@ updates:
     directory: /app
     schedule:
       interval: weekly
+    # Типы идут за версией Node, на которой работает ядро (.nvmrc)
+    ignore:
+      - dependency-name: "@types/node"
+        update-types: ["version-update:semver-major"]
     groups:
       minor:
         update-types: [minor, patch]

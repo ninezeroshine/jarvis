@@ -7,12 +7,12 @@
 import { jsonObject } from "../answer.ts";
 import { SignInError } from "../signin.ts";
 import type { EngineAsk } from "../types.ts";
-import { killTree, NO_SHELL, startServer, type CodexDeps } from "./program.ts";
+import { killTree, NO_SHELL, startServer } from "./program.ts";
 import { CodexRpc } from "./rpc.ts";
-import { NO_SKILLS } from "./session.ts";
+import { NO_SKILLS, type SessionCtx } from "./session.ts";
 import { accountOf, failureOf, obj, stepOf } from "./translate.ts";
 
-export async function askCodex(o: EngineAsk, ctx: { d: CodexDeps; home: string; exe: string; signedIn(yes: boolean): void }): Promise<unknown> {
+export async function askCodex(o: EngineAsk, ctx: Pick<SessionCtx, "d" | "home" | "exe" | "signedIn" | "effectiveEffort">): Promise<unknown> {
   o.signal.throwIfAborted();
   const child = startServer(ctx.d, ctx.exe, ctx.home, NO_SHELL);
   const { pid } = child;
@@ -58,7 +58,9 @@ export async function askCodex(o: EngineAsk, ctx: { d: CodexDeps; home: string; 
     const threadId = String(obj(thread.thread)?.id ?? "");
     if (!threadId) throw new Error("Программа Codex не назвала id разговора.");
     o.signal.throwIfAborted();
-    await rpc.call("turn/start", { threadId, input: [{ type: "text", text: o.prompt, text_elements: [] }], outputSchema: o.schema, ...(o.effort ? { effort: o.effort } : {}) }, 60e3);
+    const effort = ctx.effectiveEffort(o.model, o.effort || null);
+    if (!effort) throw new Error("У модели нет обычного уровня мышления для служебного вызова.");
+    await rpc.call("turn/start", { threadId, serviceTierForTurn: "default", input: [{ type: "text", text: o.prompt, text_elements: [] }], outputSchema: o.schema, effort }, 60e3);
     return answer;
   };
   try {

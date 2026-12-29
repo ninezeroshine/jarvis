@@ -108,7 +108,7 @@ export class TaskMeter {
   }
 }
 
-export type HistoryStat = Pick<RunView, "taskId" | "requirementVersion" | "workStats">;
+export type HistoryStat = Pick<RunView, "taskId" | "requirementVersion" | "workStats"> & { runId: string };
 export function groupWork(rows: RunView[], history: HistoryStat[] = []) {
   const sums = new Map<string, WorkStats>();
   const newest = new Map<string, number>();

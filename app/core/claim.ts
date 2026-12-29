@@ -7,7 +7,7 @@ import path from "node:path";
 import type { Mode } from "./run-types.ts";
 import type { Run } from "./runner.ts";
 
-import { toNativePath } from "./commands.ts";
+import { readTargetsOf } from "./commands.ts";
 import { insideDir, placeKey } from "./paths.ts";
 import { rightsOf } from "./roles.ts";
 
@@ -58,14 +58,12 @@ export function versionOf(key: string, known?: string) {
 }
 
 const mutations = new Set(["Write", "Edit", "MultiEdit", "NotebookEdit", "CodexDeleteFile"]);
-/** Простое чтение одного файла командой оболочки: основание для сверки, как у Read. Составная команда сюда не входит. */
-const PLAIN_READ = /^\s*(?:Get-Content|cat|type)\s+(?:(?:-LiteralPath|-Path|-Raw)\s+)*(?:"([^"$]+)"|'([^']+)'|([^\s;&|<>$]+))(?:\s+-Raw)?\s*$/i;
-type Claim = { key: string; version: string; write: boolean };
+type Claim = { key: string; version: string; write: boolean; partial?: boolean };
 
 /**
  * Сверка обращений к файлам у исполнителей, которые работают рядом (docs/boundaries/workers.md, «Согласование записей»).
  * Запись держит свой файл, пока вызов идёт (в том числе пока ждёт карточки владельца), и сверяет его версию с основанием
- * запуска: чтением через Read, простым чтением оболочкой или своей прошлой записью. Путь берётся как есть: файл
+ * запуска: чтением через Read, явным чтением оболочкой или своей прошлой записью. Путь берётся как есть: файл
  * проекта, рабочей копии рядом или временной папки.
  *
  * Команда оболочки папку не держит и соседей не ждёт. Какие файлы она тронет, ядро не знает, а отказ ей ничего не
@@ -92,36 +90,47 @@ export class WriteGuard {
   // Предварительные наборы нужны планировщику. Перед реальным вызовом проверяем фактический путь заново.
   check(r: Run, id: string, name: string, input: Record<string, unknown>, policyOnly = false): string | null {
     if (r.kind !== "worker" || !r.role || rightsOf(r.role) === "inspect") return null;
-    let raw = input.file_path ?? input.notebook_path ?? input.path;
-    let read = name === "Read";
-    if (name === "Bash" || name === "PowerShell") {
-      const plain = typeof input.command === "string" ? PLAIN_READ.exec(input.command) : null;
-      if (!plain) return null;
-      const file = plain[1] ?? plain[2] ?? plain[3]!;
-      raw = name === "Bash" ? toNativePath(file) : file; // /c/Users/… и /tmp/… из Git Bash
-      read = true;
-    }
-    if (!read && (!mutations.has(name) || !writes(r))) return null;
-    if (typeof raw !== "string" || !raw) return null; // пути нет — сверять нечего
     id = id.replace(/#\d+$/, "");
-    const key = placeKey(path.resolve(r.cwd, raw));
+    const raw = input.file_path ?? input.notebook_path ?? input.path;
+    const shell = name === "Bash" || name === "PowerShell";
+    if (shell || name === "Read") {
+      // Первый перехват снимает версию. Решение карточки и сам вызов не должны её освежать.
+      if (policyOnly || !id || this.pending.get(r)?.has(id)) return null;
+      const partial = new Set<string>();
+      const files = shell
+        ? readTargetsOf(typeof input.command === "string" ? input.command : "", name === "Bash" ? "bash" : "powershell", r.cwd, partial)
+        : typeof raw === "string" && raw ? [raw] : [];
+      if (!files.length) return null;
+      const byId = this.pending.get(r) ?? new Map<string, Claim[]>();
+      byId.set(id, files.map(file => {
+        const key = fileKey(r, file);
+        const part = shell ? partial.has(file) : input.limit != null || input.offset != null || input.pages != null;
+        const version = versionOf(key);
+        // Файла нет — непрочитанной части тоже нет: Write его создаёт. Успел появиться — отказ даст сверка версии
+        return { key, version, write: false, partial: part && version !== "missing" };
+      }));
+      this.pending.set(r, byId);
+      return null;
+    }
+    if (!mutations.has(name) || !writes(r)) return null;
+    if (typeof raw !== "string" || !raw) return null; // пути нет — сверять нечего
+    const key = fileKey(r, raw);
     const own = this.holds.get(r) ?? new Map<string, Claim>();
     const before = own.get(key);
-    if (!read) {
-      for (const [other, claims] of this.holds) {
-        if (other === r || !inPlace(other)) continue;
-        if ([...claims.values()].some(x => x.write && intersects(x.key, key)))
-          return `Пересечение правок: ${path.basename(raw)} сейчас правит другой исполнитель. Займись остальным и вернись к файлу позже: перечитай его и объедини изменения. Файл так и занят — назови его в отчёте.`;
-      }
-      if (before && (before.version === "unknown" || before.version !== versionOf(key)))
-        return "Файл изменился после чтения. Сохрани предложенную правку, перечитай актуальный файл и объедини версии без перезаписи.";
+    for (const [other, claims] of this.holds) {
+      if (other === r || !inPlace(other)) continue;
+      if ([...claims.values()].some(x => x.write && intersects(x.key, key)))
+        return `Пересечение правок: ${path.basename(raw)} сейчас правит другой исполнитель. Займись остальным и вернись к файлу позже: перечитай его и объедини изменения. Файл так и занят — назови его в отчёте.`;
     }
+    if (before && (before.version === "unknown" || before.version !== versionOf(key)))
+      return "Файл изменился после чтения. Сохрани предложенную правку, перечитай актуальный файл (например, Get-Content -Encoding UTF8 -LiteralPath 'путь к файлу') и объедини версии без перезаписи.";
+    if (before?.partial && (name === "Write" || name === "CodexDeleteFile" || (name === "Edit" && input.old_string === "" && input.new_string === "")))
+      return "Файл прочитан частично. Для полной перезаписи перечитай его целиком (Get-Content -Raw -LiteralPath 'путь к файлу') или внеси точечную правку.";
     if (policyOnly) return null;
-    if (read && before?.write) return null;
-    const entry: Claim = { key, version: versionOf(key), write: !read };
+    const entry: Claim = { key, version: before?.version ?? versionOf(key), write: true, partial: !!before?.partial };
     own.set(key, entry);
     this.holds.set(r, own);
-    if (!read && id) {
+    if (id) {
       const byId = this.pending.get(r) ?? new Map<string, Claim[]>();
       byId.set(id, [...(byId.get(id) ?? []).filter(x => x.key !== key), entry]);
       this.pending.set(r, byId);
@@ -133,6 +142,16 @@ export class WriteGuard {
     id = id.replace(/#\d+$/, "");
     const calls = this.pending.get(r);
     for (const c of calls?.get(id) ?? []) {
+      if (!c.write) {
+        if (!success) continue;
+        const own = this.holds.get(r) ?? new Map<string, Claim>();
+        const before = own.get(c.key);
+        // У объявленного пути partial ещё не задан. Только полное чтение или своя запись дают false.
+        if (before?.write || (c.partial && before?.partial === false && before.version === c.version)) continue;
+        own.set(c.key, c);
+        this.holds.set(r, own);
+        continue;
+      }
       if (this.holds.get(r)?.get(c.key) !== c) continue;
       if (success) c.version = versionOf(c.key);
       c.write = false;

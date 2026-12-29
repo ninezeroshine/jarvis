@@ -13,7 +13,9 @@
 import path from "node:path";
 import type { McpConfig } from "./mcp.ts";
 import { coreOnly, CORE_PORTS } from "./commands.ts";
+import { isOutside, outsideHost } from "./remote/outside.ts";
 import { hostOf } from "./schedule.ts";
+import { tempEnv, tempRoot } from "./run-temp.ts";
 
 /** Имя сервера браузера агентов в MCP владельца. */
 export const AGENT_BROWSER = "chrome-devtools";
@@ -41,14 +43,17 @@ const CORE_HOSTS = ["127.0.0.1", "localhost", "*.localhost", "0.0.0.0"];
  * перехвате (browserVerdict); второй ловит то, что по входу не видно: перенаправление со страницы, переход из её скрипта.
  */
 export function blockedArgs(): string[] {
-  return CORE_HOSTS.flatMap((h) => [...CORE_PORTS].map((p) => `--blockedUrlPattern=*://${h}:${p}/*`));
+  const outer = outsideHost();
+  return [...CORE_HOSTS.flatMap((h) => [...CORE_PORTS].map((p) => `--blockedUrlPattern=*://${h}:${p}/*`)), ...(outer ? [`--blockedUrlPattern=*://${outer}/*`] : [])];
 }
 
 /** Конфигурация сервера браузера с блок-листом ядра. Сервер не stdio (http, sse) — без изменений: аргументов у него нет. */
 export function withBlocklist(cfg: McpConfig): McpConfig {
   if ((cfg.type !== undefined && cfg.type !== "stdio") || typeof cfg.command !== "string") return cfg;
   const args = Array.isArray(cfg.args) ? cfg.args.filter((x): x is string => typeof x === "string") : [];
-  return { ...cfg, args: [...args.filter((x) => !x.startsWith("--blockedUrlPattern")), ...blockedArgs()] };
+  // Chrome агентов один на все запуски и живёт дольше запуска, который его открыл: замок обёртки и временные файлы Chrome —
+  // в общей Temp, а не в папке этого запуска (core/run-temp.ts)
+  return { ...cfg, env: { ...tempEnv(tempRoot), ...(cfg.env as Record<string, string> | undefined) }, args: [...args.filter((x) => !x.startsWith("--blockedUrlPattern")), ...blockedArgs()] };
 }
 
 /** Дописывается к системному промпту запуска, которому браузер действительно подключён. */
@@ -112,10 +117,14 @@ export function pageUrl(raw: string): URL | { scheme: string } | null {
   return u.hostname ? u : null;
 }
 
-/** Адрес ведёт на ядро или панель Jarvis: локальный узел в любой записи и порт ядра или 4781. */
+/** Адрес ведёт на ядро или панель Jarvis: локальный узел в любой записи и порт ядра, 4781 или входа снаружи, либо имя панели в интернете. */
 export function isCoreUrl(u: URL): boolean {
+  if (isOutside(u.hostname)) return true;
   const port = u.port || (u.protocol === "https:" ? "443" : "80");
-  if (!CORE_PORTS.has(port)) return false;
+  return CORE_PORTS.has(port) && isLocalHost(u);
+}
+
+function isLocalHost(u: URL): boolean {
   const h = u.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
   return h === "localhost" || h.endsWith(".localhost") || /^127\./.test(h) || h === "0.0.0.0" || h === "::1" || h === "::" || /^::ffff:7f[0-9a-f]{0,2}:/.test(h);
 }
@@ -128,17 +137,42 @@ function strings(v: unknown, out: string[] = []): string[] {
 }
 
 /**
+ * Маршрут из признаков API ядра относительным путём: с начала строки в кавычках и не приклеенный к другой строке
+ * («base + "/api/keys"», «${"/api/keys"}»). На вкладке сайта такой путь ведёт на этот сайт.
+ */
+const SITE_ROUTE = /(?<!(?:\+=?|\$\{)\s*)(["'`])\/api\/(?:keys|remote|runs\/[^\s/'"`]+\/decide)\b/gi;
+/** Локальный узел в тексте скрипта, в том числе без порта и схемы: рядом с ним относительный путь не освобождается. */
+const LOCAL_TEXT = /localhost|\b127\.|\b0\.0\.0\.0\b|::1\b/i;
+
+/** Скрипт идёт на вкладке чужого сайта: pageId из входа, без него выбранная; адрес известен, http(s) и не ядро. */
+function onSite(input: Record<string, unknown>, p: Pages): boolean {
+  // Скрипт в service worker расширения идёт не на вкладке
+  if (input.serviceWorkerId !== undefined) return false;
+  const id = input.pageId === undefined ? p.selected : input.pageId;
+  const url = typeof id === "number" ? p.list.get(id) : undefined;
+  if (!url || !/^https?:\/\//i.test(url)) return false;
+  const u = pageUrl(url);
+  return u instanceof URL && !isCoreUrl(u);
+}
+
+/**
  * Строка входа обращается к ядру: каждый адрес внутри текста после приведения и правила ядра по тексту. Признаки API
  * ядра (x-jarvis, /api/keys, /api/runs/<id>/decide) ищутся без адресов чужих узлов: https://сайт/api/keys — маршрут
- * того сайта (15.12 так отказали шлюзу Imagegen). Тот же признак без адреса или рядом с ним — по-прежнему отказ.
+ * того сайта (15.12 так отказали шлюзу Imagegen). Тот же признак без адреса или рядом с ним — отказ.
+ * site — скрипт на вкладке чужого сайта: маршрут относительным путём (SITE_ROUTE) тоже его, пока в тексте нет ничего
+ * похожего на узел или порт ядра (28.12 так отказали скрипту с fetch("/api/keys")).
  */
-function touchesCore(s: string): boolean {
+function touchesCore(s: string, site = false): boolean {
   let api = s;
+  let own = site && !LOCAL_TEXT.test(s) && !(s.match(/\d+/g) ?? []).some((n) => CORE_PORTS.has(n));
   for (const m of s.matchAll(/\bhttps?:\/\/[^\s'"`<>)\\]+/gi)) {
     const u = pageUrl(m[0]);
     if (u instanceof URL && isCoreUrl(u)) return true;
     if (u instanceof URL) api = api.replace(m[0], " ");
+    // Адрес не разобрался («http://${host}/») или локальный в другой записи — узел может оказаться ядром
+    if (!(u instanceof URL) || u.hostname.includes("$") || isLocalHost(u)) own = false;
   }
+  if (own) api = api.replace(SITE_ROUTE, "$1");
   const whole = s.length < 300 ? pageUrl(s) : null;
   if (whole instanceof URL && isCoreUrl(whole)) return true;
   // Адрес без схемы («example.com/api/keys») — только с точкой в имени узла: «x-jarvis» и «/api/keys» URL тоже разбирает
@@ -185,8 +219,9 @@ const selectedUrl = (p: Pages) => (p.selected !== null ? p.list.get(p.selected) 
  */
 export function browserVerdict(name: string, input: Record<string, unknown>, ctx: BrowserCtx): BrowserVerdict {
   if (!ctx.on) return { kind: "deny", message: "Браузер агентов этому запуску не подключён или выключен владельцем в настройках панели." };
-  if (strings(input).some(touchesCore)) return CORE_DENY;
   const tool = short(name);
+  const site = tool === "evaluate_script" && onSite(input, ctx.pages);
+  if (strings(input).some((s) => touchesCore(s, site))) return CORE_DENY;
   const locked = corePage(ctx.pages);
   if (locked !== null && !UNLOCK.has(tool))
     return { kind: "deny", core: true, message: `Во вкладке ${locked} открыта панель Jarvis. Закрой её через close_page: до этого остальные действия в браузере закрыты.` };

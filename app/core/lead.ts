@@ -3,17 +3,18 @@
 // одобрения, инструментах, проектах, лимитах и HTTP он не знает: всё это даёт ядро через узкий LeadHost.
 import { randomBytes, randomUUID } from "node:crypto";
 import type { Access } from "./access.ts";
-import type { RunItem } from "./run-types.ts";
+import type { RunItem, ShownFile } from "./run-types.ts";
 import type { Run } from "./runner.ts";
+import type { TurnSettings } from "./engines/modes.ts";
 import type { DeliveryEvent } from "./engines/types.ts";
 import type { deliveryLabels } from "./work-types.ts";
 import type { ControlNotice } from "./contract.ts";
 import { fail } from "./errors.ts";
+import { SENIOR } from "./lead-names.ts";
 import { threadPath, tidyPrompt, type Tidy } from "./memory.ts";
-import { HANDOFF_PAUSE, autoDue, coldCache, heavyUntil, kTok, lastTurnAt, squeeze, turnsOf, type AutoHandoffPrefs, type Pack } from "./handoff.ts";
+import { HANDOFF_PAUSE, PACK_HEAD, autoDue, coldCache, heavyUntil, kTok, lastTurnAt, squeeze, turnsOf, type AutoHandoffPrefs, type Pack } from "./handoff.ts";
 
-/** id старшего ведущего — Джарвиса. Журнал запуска без поля lead — его. */
-export const SENIOR = "jarvis";
+export { SENIOR };
 
 /** Профиль ведущего. У старшего модель, уровень мышления и резервы — его роль в настройках (roles.lead), а не здесь. */
 export interface LeadProfile {
@@ -49,6 +50,8 @@ export interface LeadProfile {
  */
 export interface LeadHost {
   run(id: string): Run | undefined;
+  /** Прошлый разговор по id, если надо — с диска. Одну сессию вели несколько запусков — последний из них. */
+  past(id: string): Run | undefined;
   /** Исполнители этого ведущего — и только его. */
   workers(lead: string): Run[];
   /**
@@ -111,10 +114,11 @@ export interface LeadHost {
  * первым сообщением владельца или вместе со свежим отчётом. attempt — UUID одного входа ведущего.
  * kind: "alarm" — не отчёт, а ход по будильнику ведущего (core/alarms.ts): from — «alarm:<id>», глубина цепочки —
  * глубина хода, поставившего будильник. heldBy — отчёт исполнителя, которого мягко остановил будильник: хода не
- * начинает, ждёт сброса окна (release) или реплики владельца.
+ * начинает, ждёт сброса окна (release) или реплики владельца. files — что исполнитель приложил к этому ходу: карточки
+ * под заголовком отчёта.
  */
 export type Delivery = keyof typeof deliveryLabels;
-export type Report = { id: string; title: string; body: string; from: string; at: number; urgent?: boolean; shown?: { run: string; id: string }; restored?: true; kind?: "alarm"; heldBy?: string; delivery?: Delivery; attempt?: string };
+export type Report = { id: string; title: string; body: string; from: string; at: number; urgent?: boolean; shown?: { run: string; id: string }; restored?: true; kind?: "alarm"; heldBy?: string; delivery?: Delivery; attempt?: string; files?: ShownFile[] };
 
 /** Отчёт сам хода не начинает: вернулся из ящика после перезапуска или удержан будильником. */
 const quiet = (r: Report) => !!r.restored || !!r.heldBy;
@@ -125,6 +129,12 @@ export const LOST_REPORTS = "До перезапуска ядра закончи
 /** Письмо между ведущими в ленте разговора (tell, core/leads.ts). */
 export type Letter = Extract<RunItem, { k: "letter" }>;
 const unreadLetter = (it: RunItem): it is Letter => it.k === "letter" && it.dir === "in" && it.state === "unread";
+/** Ссылка на прошлый разговор в ленте нынешнего: новый разговор или пересменка. */
+const isLink = (it: RunItem | undefined): it is Extract<RunItem, { k: "past" | "handoff" }> => it?.k === "past" || it?.k === "handoff";
+/** Почему закрыт лист прошлого разговора. По этим словам возврат узнаёт лист, который снова откроет; они лежат и в старых журналах. */
+const NEW_TALK = "начат новый разговор";
+/** В разговоре нет ничего, кроме карточки о прошлом. */
+const blank = (run: Run) => run.items.every((x) => x.k === "past");
 /** Префикс каждой строки письма: из рамки текст не выйдет ни скобкой, ни пустой строкой, ни своим заголовком. */
 const LETTER_LINE = "┃ ";
 /** Любой перевод строки, включая разделители строк и абзацев Юникода (U+2028, U+2029): модель видит их как новую строку. */
@@ -222,6 +232,8 @@ export class Lead {
   private handing: Run | null = null;
   /** Сообщения владельца, написанные во время пересменки: старый разговор их не прочтёт, они уходят сразу после неё. */
   private late: { text: string; files: string[]; shown?: string; sheet: boolean }[] = [];
+  /** Разговор, в журнале которого лежит копия late: ядро может упасть раньше, чем они уйдут. */
+  private lateAt: Run | null = null;
   /** Ядро выключается (shutdown): ждущие отчёты остаются в ящике. */
   private down = false;
   /**
@@ -372,8 +384,13 @@ export class Lead {
     const cur = this.current();
     if (cur && cur.status !== "error") return cur;
     // Упавший разговор другой программы её сессией не поднимается: перенос пакетом (или чистый разговор)
-    if (cur && this.host.moved(this, cur)) return this.programMoved() ?? this.newRun();
-    return this.newRun(cur?.sessionId ?? undefined);
+    if (cur && this.host.moved(this, cur)) return this.programMoved() ?? this.startOver();
+    if (!cur?.sessionId) return this.startOver();
+    const run = this.newRun(cur.sessionId);
+    // Лента поднятого разговора начинается заново: ссылка на прошлый остаётся с ним
+    const link = cur.items.filter(isLink).findLast((x) => !x.restored);
+    if (link) run.addItem({ ...link });
+    return run;
   }
 
   /**
@@ -388,7 +405,7 @@ export class Lead {
     const why = this.host.moved(this, cur);
     if (!why || cur.isActive || cur.view().pending > 0 || cur.openSurvey()) return null;
     // Пустой разговор переносить нечем: просто новый на новой программе
-    if (!cur.items.length) return this.newRun();
+    if (blank(cur)) return this.startOver();
     return this.shift(cur, "manual", trigger, undefined, why);
   }
 
@@ -404,6 +421,14 @@ export class Lead {
     const ask = this.host.dailyTidy(this);
     if (ask) run.carry.push(ask);
     return run;
+  }
+
+  /**
+   * Разговор, в который уйдёт реплика владельца, — до её отправки: ему уже сейчас поднимают уровень на этот ход. Если
+   * пересменка пора, она проходит здесь; «Остаться в старом» остаётся самой отправке.
+   */
+  turnRun(): Run {
+    return this.programMoved() ?? (this.handoffNext ? this.handoffIfDue() : null) ?? this.conversation();
   }
 
   /**
@@ -440,6 +465,7 @@ export class Lead {
       cut: !!cur.turnCut,
       closed: this.closed,
       handoff: this.handingOff,
+      returned: (cur.returnedAt ?? 0) > (lastTurnAt(cur.items) ?? 0),
     };
   }
 
@@ -495,48 +521,117 @@ export class Lead {
     return next;
   }
 
+  /** Почему прошлый разговор сейчас не вернуть, словами для владельца. null — можно. */
+  returnProblem(from: string): string | null {
+    const cur = this.current();
+    const old = this.host.past(from);
+    if (!old || old.kind !== "jarvis" || old.lead !== this.id) return "Записи этого разговора у ядра нет, вернуть его нельзя. Сам текст мог остаться в «Сессиях».";
+    if (old === cur || (cur?.sessionId && cur.sessionId === old.sessionId)) return "Этот разговор и так открыт на вкладке.";
+    if (this.busy())
+      return this.say("Джарвис сейчас отвечает или ждёт твоего решения. Дождись конца хода или прерви его.", `Помощник «${this.name}» сейчас отвечает или ждёт твоего решения. Дождись конца хода или прерви его.`);
+    if (old.isActive || old.view().pending > 0) return "В прошлом разговоре ещё идёт ход: дождись его конца или прерви.";
+    if (!old.sessionId) return "Прошлый разговор прервали раньше, чем программа его сохранила: продолжать нечего. Прочитать его можно.";
+    const other = this.host.moved(this, old);
+    return other ? `Прошлый разговор вела другая модель (${other}), нынешняя его не продолжит. Верни вкладке прежнюю модель, тогда разговор можно будет вернуть.` : null;
+  }
+
   /**
-   * «Вернуть прошлый разговор» под заметкой пересменки: прошлая сессия поднимается resume новым запуском (так он и после
-   * перезапуска ядра останется текущим), следующий ход перечитает её целиком. Только из текущего разговора и только
-   * прошлый для его последней пересменки. Возвращается: лента прошлого разговора, мини-ТЗ и листы, появившиеся в новом,
-   * и строкой с ближайшим ходом — реплики владельца, вопросы с ответами, отчёты и ответы ведущего из нового разговора.
-   * Пакет пересменки в старую сессию не уходит: его убирают из carry до переноса.
+   * «Вернуть прошлый разговор»: с карточки нового разговора, с карточки пересменки и со страницы самого разговора.
+   * Прошлый запуск снова становится текущим, без копии: лента, карточки исполнителей, мини-ТЗ и вложения на месте, а сессию
+   * поднимет следующий ход и перечитает её целиком. Лист, закрытый новым разговором, снова ждёт ответов. Непрочитанные
+   * письма и строки ядра переезжают обратно. Что было в покинутом разговоре, уходит строкой с ближайшим ходом: реплики
+   * владельца, вопросы с ответами, запуски, отчёты и ответы ведущего. Пакет пересменки старой сессии не нужен.
    */
   restore(from: string): Run {
     if (this.closed) throw fail("Помощник не найден или закрыт", 404);
+    const problem = this.returnProblem(from);
+    if (problem) throw fail(problem, 409);
+    const old = this.host.past(from)!;
     const cur = this.current();
-    if (!cur) throw fail("Разговора нет", 409);
-    if (cur.isActive || cur.view().pending > 0) throw fail(this.say("Дождись завершения текущего хода Джарвиса", `Дождись завершения текущего хода помощника «${this.name}»`), 409);
-    const at = cur.items.findLastIndex((x) => x.k === "handoff");
-    const item = cur.items[at];
-    if (item?.k !== "handoff" || item.from !== from || item.restored) throw fail("Вернуть можно только прошлый разговор последней пересменки в текущем разговоре", 409);
-    const old = this.host.run(from);
-    if (!old?.sessionId) throw fail("У прошлого разговора нет сохранённой сессии: вернуть нечего", 409);
-    const other = this.host.moved(this, old);
-    if (other) throw fail(`Прошлый разговор вела другая программа (${other}): её сессию нынешняя модель вкладки не продолжит. Верни вкладке прежнюю модель, тогда разговор можно будет вернуть.`, 409);
-    const after = cur.items.slice(at + 1);
-    // Что было в новом разговоре — строкой для возвращённой сессии: реплики владельца, вопросы, отчёты, ответы ведущего
+    if (cur) {
+      const at = cur.items.findLastIndex((x) => isLink(x) && !x.restored && this.host.past(x.from) === old);
+      const link = cur.items[at];
+      // Ссылки нет (возврат со страницы разговора): прошлому неизвестно то, что новее его последней реплики. Уже
+      // возвращали — сказанное до того возврата он получил тогда
+      const since = Math.max(old.returnedAt ?? 0, link ? 0 : (old.items.findLast((x) => x.k === "result" || x.k === "user")?.t ?? 0));
+      const after = cur.items.slice(at + 1).filter((x) => x.t > since);
+      const lines = this.talkLines(after);
+      cur.carry = cur.carry.filter((c) => !c.startsWith(PACK_HEAD));
+      this.leave(cur, old, false, "возвращён прошлый разговор");
+      for (const key of cur.attachmentIds) old.attachmentIds.add(key);
+      for (const it of after) if ((it.k === "spec" || (it.k === "survey" && it.state !== "open")) && !it.carried) old.addItem({ ...it, carried: true });
+      // Письма, прочитанные в покинутом разговоре, эта сессия не видела: и пришедшие туда, и переехавшие отсюда (лежат до ссылки)
+      const gone = new Set(old.items.filter((x) => x.k === "letter" && x.state === "moved").map((x) => x.id));
+      for (const it of cur.items)
+        if (it.k === "letter" && it.dir === "in" && it.state === "read" && (gone.has(it.id) || after.includes(it))) {
+          old.addItem({ ...it });
+          old.carry.push(letterText(it));
+        }
+      if (lines.length) old.carry.push(`Владелец вернул этот разговор. Пока его не было, в разговоре #/r/${cur.id} было:\n${squeeze(lines.join("\n"), 8000)}`);
+      if (isLink(link)) cur.addItem({ ...link, restored: old.id });
+    }
+    const sheet = old.items.findLast((x) => x.k === "survey");
+    if (sheet?.k === "survey" && sheet.state === "closed" && sheet.closedWhy === NEW_TALK) {
+      const { closedWhy: _why, ...open } = sheet;
+      old.addItem({ ...open, state: "open" });
+    }
+    // Отсюда уже возвращались назад по ссылке, а теперь пришли обратно: ссылка снова действует
+    for (const it of old.items.filter(isLink)) if (it.restored) old.addItem({ ...it, restored: undefined });
+    old.note(`Разговор возвращён${old.ctx ? `: следующий ход перечитает его целиком, около ${kTok(old.ctx)} токенов` : ""}.`, "lime");
+    // Позже всех прочих: после перезапуска ядра текущим станет он
+    old.comeBack(Math.max(Date.now(), (cur?.createdAt ?? 0) + 1, (cur?.returnedAt ?? 0) + 1));
+    this.cur = old.id;
+    this.host.changed();
+    return old;
+  }
+
+  /** Лента покинутого разговора строками для возвращённой сессии. */
+  private talkLines(items: RunItem[]): string[] {
     const lines: string[] = [];
-    for (const t of turnsOf(after)) {
+    for (const it of items) if (it.k === "handoff" && it.points?.length) lines.push(`Началось с выжимки разговора #/r/${it.from}: ${squeeze(it.points.join("; "), 1500)}`);
+    for (const t of turnsOf(items)) {
       for (const o of t.owner) lines.push(`Владелец: ${squeeze(o.text, 1500)}${o.files.length ? ` (вложения: ${o.files.join("; ")})` : ""}`);
       lines.push(...t.asks.map((a) => squeeze(a, 800)));
       for (const r of t.reports) lines.push(`Пришёл отчёт исполнителя «${r.title}»`);
-      if (t.reply) lines.push(`Ты (в новом разговоре): ${squeeze(t.reply, 1500)}`);
+      if (t.reply) lines.push(`Ты (в том разговоре): ${squeeze(t.reply, 1500)}`);
     }
-    // Пакет пересменки ещё может лежать в carry (ручная пересменка и сразу «Вернуть»): старой сессии он не нужен
-    cur.carry = cur.carry.filter((c) => c !== item.pack);
-    const run = this.newRun(old.sessionId);
-    for (const id of [...old.attachmentIds, ...cur.attachmentIds]) run.attachmentIds.add(id);
-    // Лента прошлого разговора — в возвращённый запуск, перед письмами, которые newRun перевёз: владелец видит разговор,
-    // который продолжает модель, мини-ТЗ находятся по id, а следующая пересменка соберёт пакет по всей ленте
-    const moved = run.items.splice(0);
-    for (const it of old.items) run.addItem({ ...it });
-    for (const it of after) if ((it.k === "spec" || (it.k === "survey" && it.state !== "open")) && !it.carried) run.addItem({ ...it, carried: true });
-    for (const it of moved) run.addItem(it);
-    cur.addItem({ ...item, restored: run.id });
-    run.note(`Возвращён прошлый разговор #/r/${from}: следующий ход продолжит его целиком и перечитает около ${kTok(item.ctx)} токенов.`, "amber");
-    if (lines.length) run.carry.push(`Владелец вернул этот разговор после пересменки. В новом разговоре #/r/${cur.id} было:\n${squeeze(lines.join("\n"), 8000)}`);
-    return run;
+    for (const it of items) {
+      if (it.k === "delegation") lines.push(`Запущен исполнитель #/r/${it.runId} (${it.project}, «${it.title}»)`);
+      if (it.k === "survey" && it.state === "open") lines.push(`Владельцу показали опрос «${it.title}», он закрыт без ответов`);
+    }
+    return lines;
+  }
+
+  /**
+   * Разговор prev уступает место run. same — у них одна сессия (подъём упавшего). restoring — журнал поднимается после
+   * перезапуска: ленту run сейчас заменит журнал, а письма и строки ядра в нём уже лежат. why — что сказать на закрытом листе.
+   */
+  private leave(prev: Run, run: Run, same: boolean, why: string, restoring = false) {
+    // Прошлый разговор закрываем всегда: в простое его процесс тоже жив и держит claude.exe.
+    if (prev.isActive || prev.isAlive) prev.stop();
+    // Лист прежнего разговора отвечать некому: новый разговор его не помнит. Подъём упавшего разговора с той же
+    // сессией (conversation() после ошибки) — тот же разговор, лист остаётся открытым.
+    if (!same)
+      for (const it of prev.items)
+        if (it.k === "survey" && it.state === "open") {
+          prev.closeSheet(it, why);
+          this.sheetGone(it.id);
+        }
+    if (restoring) return;
+    // Непрочитанные письма уезжают (пересменка, «новый разговор», подъём упавшего): модель их ещё не видела. Так же уезжает
+    // carry — строки ядра, которые модель ещё не видела: отчёты, отложенные выключением ядра, очередь, не стартовавшая
+    // после перезапуска, закрытый владельцем опрос, переданный исполнитель.
+    for (const l of prev.items.filter(unreadLetter)) {
+      run.addItem({ ...l });
+      prev.addItem({ ...l, state: "moved" });
+    }
+    for (const f of prev.heldToCarry()) run.attachmentIds.add(f);
+    // Реплика, которая могла не дойти, едет в carry и называет свои вложения: новому разговору нужен доступ к ним
+    for (const it of prev.items) if (it.k === "user" && it.miss === "lost") for (const f of it.files ?? []) run.attachmentIds.add(f.id);
+    const left = prev.takeCarry();
+    run.carry.push(...left.filter((c) => !run.carry.includes(c)));
+    // Копия остаётся: строки прочтёт другая сессия, а эта, если её вернут, их так и не видела
+    if (!same) prev.carry = left;
   }
 
   /**
@@ -550,37 +645,34 @@ export class Lead {
     const run = this.host.open(this, resume, id, model);
     if (prev && resume && prev.sessionId === resume && !id)
       for (const key of prev.attachmentIds) run.attachmentIds.add(key);
-    // Прошлый разговор закрываем всегда: в простое его процесс тоже жив и держит claude.exe.
-    if (prev && prev.id !== run.id && (prev.isActive || prev.isAlive)) prev.stop();
-    // Лист прежнего разговора отвечать некому: новый разговор его не помнит. Подъём упавшего разговора с той же
-    // сессией (conversation() после ошибки) — тот же разговор, лист остаётся открытым.
-    if (prev && prev.id !== run.id && (!resume || prev.sessionId !== resume)) {
-      for (const it of prev.items)
-        if (it.k === "survey" && it.state === "open") {
-          prev.closeSheet(it, "начат новый разговор");
-          this.sheetGone(it.id);
-        }
-    }
-    // Непрочитанные письма уезжают в новый разговор (пересменка, «новый разговор», подъём упавшего): модель их ещё не
-    // видела. При восстановлении (id задан) — нет: ленту нового запуска сейчас заменит журнал, а письма в нём уже лежат.
-    // Так же уезжает carry — строки ядра, которые модель ещё не видела: отчёты, отложенные выключением ядра, очередь,
-    // не стартовавшая после перезапуска, закрытый владельцем опрос, переданный исполнитель. Раньше новый разговор их терял.
-    if (prev && prev.id !== run.id && !id) {
-      for (const l of prev.items.filter(unreadLetter)) {
-        run.addItem({ ...l });
-        prev.addItem({ ...l, state: "moved" });
-      }
-      for (const f of prev.heldToCarry()) run.attachmentIds.add(f);
-      run.carry.push(...prev.carry.splice(0));
-    }
+    if (prev && prev.id !== run.id) this.leave(prev, run, !!resume && prev.sessionId === resume, NEW_TALK, !!id);
     this.cur = run.id;
     this.host.changed();
     return run;
   }
 
+  /**
+   * Чистый разговор со ссылкой на прошлый. Карточка «Вернуть прошлый разговор» — элемент ленты, поэтому переживает и первые
+   * реплики, и перезапуск ядра. Прошлый пуст — ссылка ведёт туда же, куда вела его собственная.
+   */
+  private startOver(): Run {
+    const prev = this.current();
+    const run = this.newRun();
+    if (!prev || prev.id === run.id) return run;
+    const link = prev.items.filter(isLink).findLast((x) => !x.restored);
+    const from = prev.sessionId || (!link && prev.items.some((x) => x.k === "user")) ? prev.id : link?.from;
+    const old = from ? this.host.past(from) : undefined;
+    if (!old) return run;
+    const said = old.items.findLast((x) => x.k === "user" && !x.longService);
+    const title = squeeze((said?.k === "user" && said.text.replace(/\s+/g, " ").trim()) || "без твоих реплик", 140);
+    run.addItem({ k: "past", id: randomUUID(), t: Date.now(), lead: this.id, from: old.id, title, ctx: old.ctx });
+    if (old === prev) prev.note(`Начат новый разговор: #/r/${run.id}.`, "plain");
+    return run;
+  }
+
   /** Кнопка «Новый разговор». Сообщения, ждавшие конца пересменки, уходят в него. */
   fresh(): Run {
-    const run = this.newRun();
+    const run = this.startOver();
     this.sendLate();
     return run;
   }
@@ -624,6 +716,13 @@ export class Lead {
         return this.keepLate();
       }
     }
+    this.unpark();
+  }
+
+  /** Отложенное ушло или легло в carry: копия для диска в журнале пересменявшегося разговора больше не нужна. */
+  private unpark() {
+    this.lateAt?.park(null);
+    this.lateAt = null;
   }
 
   /** Отправить отложенное сейчас нельзя: оно уйдёт с ближайшим сообщением разговору. */
@@ -634,6 +733,7 @@ export class Lead {
       for (const f of m.files) cur.attachmentIds.add(f);
       cur.carry.push(`Сообщение владельца, написанное во время пересменки (ты его ещё не видел):\n${m.text}${m.files.length ? `\nВложения этого сообщения: ${m.files.join(", ")}` : ""}`);
     }
+    this.unpark();
   }
 
   /** Идёт ход или висит карточка решения. */
@@ -663,13 +763,16 @@ export class Lead {
    * Сообщение владельца ведущему: реплика или ответы на опрос (shown — что видно в ленте вместо полного текста). Любое
    * сообщение владельца снимает «Остальное реши сам»; ответы на лист ставят его заново (answered).
    */
-  toOwner(textInput: string, files: string[], shown?: string, sheet = false): Run {
+  toOwner(textInput: string, files: string[], shown?: string, sheet = false, turn?: TurnSettings): Run {
     this.ownerActed();
     this.finishAsked = false;
     if (this.handing) {
-      // Старый разговор закроется сразу после хода записи, и дописанного к нему модель не увидит
+      // Старый разговор закроется сразу после хода записи, и дописанного к нему модель не увидит. Настроек хода здесь не
+      // бывает: ход записи идёт, и такое сообщение отклонено раньше (refuseTurn)
       this.late.push({ text: textInput, files, ...(shown !== undefined ? { shown } : {}), sheet });
       this.handing.note(`Сообщение уйдёт сразу после пересменки: «${squeeze(shown ?? textInput, 300)}»`, "plain");
+      this.lateAt = this.handing;
+      this.handing.park({ text: textInput, files });
       return this.handing;
     }
     const run = sheet ? this.conversation() : this.beforeTurn();
@@ -678,20 +781,19 @@ export class Lead {
     // картиной, и отдельный ход на них не тратится.
     const batch = this.takeReports();
     this.showReports(run, batch);
-    const carry = [...run.carry];
     const alarms = batch.filter((b) => b.kind === "alarm");
     const lost = batch.filter((b) => b.restored && b.kind !== "alarm");
     const fresh = batch.filter((b) => !b.restored && b.kind !== "alarm");
-    if (alarms.length) run.carry.push(`Сработали твои будильники (их ход забрала реплика владельца):\n\n${alarms.map((b) => b.body).join("\n\n---\n\n")}`);
-    if (lost.length) run.carry.push(`${LOST_REPORTS}\n\n${lost.map((b) => b.body).join("\n\n---\n\n")}`);
-    if (fresh.length) run.carry.push(`Уже закончили исполнители:\n\n${fresh.map((b) => b.body).join("\n\n---\n\n")}\n\n${this.othersLine()}`);
-    run.carry.push(...this.waitingNotes(), ...this.surveyNotes(run));
+    if (alarms.length) run.carryOnce(`Сработали твои будильники (их ход забрала реплика владельца):\n\n${alarms.map((b) => b.body).join("\n\n---\n\n")}`);
+    if (lost.length) run.carryOnce(`${LOST_REPORTS}\n\n${lost.map((b) => b.body).join("\n\n---\n\n")}`);
+    if (fresh.length) run.carryOnce(`Уже закончили исполнители:\n\n${fresh.map((b) => b.body).join("\n\n---\n\n")}\n\n${this.othersLine()}`);
+    run.carryOnce(...this.waitingNotes(), ...this.surveyNotes(run));
     this.readLetters(run);
     try {
-      this.dispatchReports(run, batch, (attempt) => run.send(shown === undefined ? "owner" : "composed", textInput, files, [], shown, attempt));
+      this.dispatchReports(run, batch, (attempt) => run.send(shown === undefined ? "owner" : "composed", textInput, files, [], shown, attempt, turn));
     } finally {
-      // При отказе до отправки восстанови состав carry. Тело отчёта вернёт очередь.
-      if (batch.length && run.carry.length) run.carry = carry;
+      // Отказ до отправки: письма и строки ядра остались в carry, тело отчёта вернёт очередь
+      run.dropOnce();
     }
     return run;
   }
@@ -910,8 +1012,7 @@ export class Lead {
         const { wait: _gone, ...rest } = was;
         this.host.run(r.shown!.run)!.addItem({ ...rest, reportId: r.id, delivery: r.delivery ?? "pending", attempt: r.attempt });
       } else {
-        r.shown = { run: cur.id, id: randomUUID() };
-        cur.addItem({ k: "report", id: r.shown.id, t: Date.now(), from: r.from, title: r.title, text: r.body, reportId: r.id, delivery: r.delivery ?? "pending", attempt: r.attempt });
+        this.lay(cur, r, { delivery: r.delivery ?? "pending", attempt: r.attempt });
       }
       if (r.delivery === "uncertain" || r.delivery === "interrupted") continue;
       if (!this.willDeliverReport(r.id)) {
@@ -942,8 +1043,8 @@ export class Lead {
       return true;
     }
     const cur = this.current() ?? this.conversation();
-    const rep: Report = { id: randomUUID(), from, at: Date.now(), title: a.title, body: a.body, kind: "alarm", restored: true, shown: { run: cur.id, id: randomUUID() } };
-    cur.addItem({ k: "report", id: rep.shown!.id, t: Date.now(), from, title: rep.title, text: rep.body, reportId: rep.id, delivery: "pending", wait: { until: Date.now(), by: this.say("Джарвис", `Помощник «${this.name}»`), why: "будильник сработал, пока ядро было выключено: разберёт с твоим следующим сообщением" } });
+    const rep: Report = { id: randomUUID(), from, at: Date.now(), title: a.title, body: a.body, kind: "alarm", restored: true };
+    this.lay(cur, rep, this.waits(Date.now(), "будильник сработал, пока ядро было выключено: разберёт с твоим следующим сообщением"));
     this.host.stored(this, rep);
     this.pending.push(rep);
     this.host.changed();
@@ -991,6 +1092,17 @@ export class Lead {
     return this.workers().some((r) => r.parentRunId && r.status === "working") ? until : null;
   }
 
+  /** Отчёт элементом ленты разговора: текст и приложенные файлы — те же, что в очереди. */
+  private lay(run: Run, r: Report, extra: Pick<Extract<RunItem, { k: "report" }>, "delivery" | "attempt" | "wait"> = {}) {
+    r.shown = { run: run.id, id: randomUUID() };
+    run.addItem({ k: "report", id: r.shown.id, t: Date.now(), from: r.from, title: r.title, text: r.body, reportId: r.id, delivery: "pending", ...(r.files?.length ? { files: r.files } : {}), ...extra });
+  }
+
+  /** Пометка ждущего отчёта: до какого времени, кто его разберёт и почему не сейчас. */
+  private waits(until: number, why?: string) {
+    return { wait: { until, by: this.say("Джарвис", `Помощник «${this.name}»`), ...(why ? { why } : {}) } };
+  }
+
   /**
    * Отчёт ждёт остальных, а владелец вслепую не ждёт: элемент report ложится в ленту ведущего сразу, с пометкой ядра
    * и сроком. Модели он ещё не ушёл. Доставка пометку снимает (showReports).
@@ -998,8 +1110,7 @@ export class Lead {
   private showHeld(run: Run, until: number) {
     for (const b of this.pending) {
       if (b.shown) continue;
-      b.shown = { run: run.id, id: randomUUID() };
-      run.addItem({ k: "report", id: b.shown.id, t: Date.now(), from: b.from, title: b.title, text: b.body, reportId: b.id, delivery: "pending", wait: { until, by: this.say("Джарвис", `Помощник «${this.name}»`) } });
+      this.lay(run, b, this.waits(until));
       this.host.stored(this, b);
     }
   }
@@ -1017,8 +1128,7 @@ export class Lead {
         this.host.run(b.shown!.run)!.addItem(rest);
         if (b.shown!.run === run.id) continue;
       }
-      b.shown = { run: run.id, id: randomUUID() };
-      run.addItem({ k: "report", id: b.shown.id, t: Date.now(), from: b.from, title: b.title, text: b.body, reportId: b.id, delivery: "pending" });
+      this.lay(run, b);
     }
   }
 
@@ -1111,7 +1221,7 @@ export class Lead {
     const { chain } = this.turnBatch;
     try {
       this.dispatchReports(run, batch, (attempt) => {
-        run.carry.push(...this.waitingNotes(), ...this.surveyNotes(run));
+        run.carryOnce(...this.waitingNotes(), ...this.surveyNotes(run));
         this.readLetters(run);
         run.sendSystem(prompt, attempt);
       });
@@ -1134,8 +1244,7 @@ export class Lead {
   private holdForQuota(cur: Run, stall: { why: string; until: number }) {
     for (const b of this.pending) {
       if (b.shown) continue;
-      b.shown = { run: cur.id, id: randomUUID() };
-      cur.addItem({ k: "report", id: b.shown.id, t: Date.now(), from: b.from, title: b.title, text: b.body, reportId: b.id, delivery: "pending", wait: { until: stall.until, by: this.say("Джарвис", `Помощник «${this.name}»`), why: "разберёт после сброса лимита" } });
+      this.lay(cur, b, this.waits(stall.until, "разберёт после сброса лимита"));
       this.host.stored(this, b);
     }
     this.flushLater(Math.max(1000, stall.until - Date.now()));
@@ -1164,8 +1273,7 @@ export class Lead {
     for (const b of this.pending) {
       if (b.shown || !b.heldBy) continue;
       const hold = this.host.alarmHold(b.heldBy);
-      b.shown = { run: cur.id, id: randomUUID() };
-      cur.addItem({ k: "report", id: b.shown.id, t: Date.now(), from: b.from, title: b.title, text: b.body, reportId: b.id, delivery: "pending", wait: { until: hold.until, by: this.say("Джарвис", `Помощник «${this.name}»`), why: hold.why } });
+      this.lay(cur, b, this.waits(hold.until, hold.why));
       this.host.stored(this, b);
       n++;
     }
@@ -1356,8 +1464,8 @@ export class Lead {
   handoff(tidy: (() => Tidy | null) | null): { started: boolean; runId: string } {
     if (this.handing) throw fail("Пересменка уже идёт", 400);
     const cur = this.current();
-    if (!cur || !cur.items.length) {
-      const fresh = this.newRun();
+    if (!cur || blank(cur)) {
+      const fresh = this.startOver();
       return { started: false, runId: fresh.id };
     }
     if (cur.isActive || cur.view().pending > 0) throw fail(this.say("Дождись завершения текущего хода Джарвиса", `Дождись завершения текущего хода помощника «${this.name}»`), 400);
@@ -1408,7 +1516,7 @@ export class Lead {
     const cur = this.current();
     if (!cur || this.closed) return;
     this.keepLate();
-    this.lostWork(this.workers().filter((r) => r.parentRunId && (r.isActive || r.turnHeld)));
+    this.lostWork(this.workers().filter((r) => !r.job && r.parentRunId && (r.isActive || r.turnHeld)));
     for (const r of this.pending) this.host.stored(this, r);
   }
 

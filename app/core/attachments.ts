@@ -104,6 +104,8 @@ export type ContentBlock =
   | { type: "document"; source: { type: "base64"; media_type: "application/pdf"; data: string } };
 
 const ID_RE = /^[a-f0-9]{16}$/;
+/** Ключ миниатюры вложения (core/thumbs.ts): байты под этим id не меняются. */
+export const attachmentKey = (id: string) => `attachment|${id}`;
 export const validId = (id: unknown): id is string => typeof id === "string" && ID_RE.test(id);
 
 export function sizeText(n: number): string {
@@ -290,9 +292,12 @@ export class Attachments {
   }
   private uploads = 0;
   private readonly dir: string;
+  /** Байтов вложения больше нет: всё, что из них сделано (миниатюра), уходит следом. */
+  private readonly onGone: (id: string) => void;
 
-  constructor(dir: string) {
+  constructor(dir: string, onGone: (id: string) => void = () => undefined) {
     this.dir = dir;
+    this.onGone = onGone;
   }
 
   private file(id: string) {
@@ -482,13 +487,22 @@ export class Attachments {
     }
   }
 
+  /** Программа не приняла реплику: её файлы снова не отправлены и возвращаются в поле вместе с текстом. */
+  unmarkSent(ids: string[], runId: string) {
+    for (const id of new Set(ids)) {
+      const m = this.meta(id);
+      if (!m?.sentAt || m.runId !== runId) continue;
+      const { sentAt: _sent, runId: _run, ...rest } = m;
+      this.writeMeta(rest);
+    }
+  }
+
   /** Убрать вложение, которое ещё не отправлено (крестик на чипе, отмена). */
   remove(id: string): boolean {
     const m = this.meta(id);
     if (!m) return false;
     if (m.sentAt) throw fail("Это вложение уже отправлено: оно удалится само по сроку хранения.", 409);
-    this.pdf.delete(id);
-    fs.rmSync(this.file(id), { force: true });
+    this.erase(id);
     fs.rmSync(this.file(`${id}.json`), { force: true });
     return true;
   }
@@ -628,7 +642,7 @@ export class Attachments {
     };
     if (!isImage) headers["content-disposition"] = `attachment; filename*=UTF-8''${encodeURIComponent(m.name)}`;
     if (m.kind === "text") return { headers, body: Buffer.from(this.readText(m), "utf8") };
-    return { headers: { ...headers, "content-length": String(m.size) }, file: this.file(m.id) };
+    return { headers, file: this.file(m.id) };
   }
 
   // ---------- копия в проект ----------
@@ -687,13 +701,15 @@ export class Attachments {
 
   /**
    * Удалить байты вложения и его копии в проектах; описание остаётся с отметкой gone. Только записанные пути, без рекурсии.
+   * Копию, которую в проекте изменили, ядро не трогает: это уже работа исполнителя или владельца.
    * У картинки, которую увидел агент, описание уходит вместе с байтами: их за неделю бывают сотни.
    */
   private drop(m: AttachmentMeta, now: number) {
-    this.pdf.delete(m.id);
-    fs.rmSync(this.file(m.id), { force: true });
+    // Сверка — пока хранимые байты на месте
+    const same = (m.copies ?? []).filter((c) => this.untouched(m, c));
+    this.erase(m.id);
     if (m.seen) return void fs.rmSync(this.file(`${m.id}.json`), { force: true });
-    for (const c of m.copies ?? []) {
+    for (const c of same) {
       try {
         fs.rmSync(c, { force: true });
         fs.rmdirSync(path.dirname(c));
@@ -703,6 +719,25 @@ export class Attachments {
       }
     }
     this.writeMeta({ ...m, copies: undefined, gone: now });
+  }
+
+  private erase(id: string) {
+    this.pdf.delete(id);
+    fs.rmSync(this.file(id), { force: true });
+    this.onGone(id);
+  }
+
+  /** Копия в проекте та же, какой её положило ядро. Не прочиталась — считается изменённой: лишний файл лучше потерянной правки. */
+  private untouched(m: AttachmentMeta, copy: string): boolean {
+    try {
+      if (m.kind !== "text" && fs.statSync(copy).size !== m.size) return false;
+      const now = fs.readFileSync(copy);
+      // Текст ложится в проект под маскировкой, и хранилище ключей с тех пор могло измениться: подойдёт и нынешний вид, и хранимый
+      const was = fs.readFileSync(this.file(m.id));
+      return now.equals(was) || (m.kind === "text" && now.equals(Buffer.from(this.readText(m), "utf8")));
+    } catch {
+      return false;
+    }
   }
 
   /**
@@ -735,7 +770,7 @@ export class Attachments {
       if (m.gone || !fs.existsSync(this.file(m.id))) continue;
       if (!m.sentAt) {
         if (now - m.createdAt >= LIMITS.unsentMs) {
-          fs.rmSync(this.file(m.id), { force: true });
+          this.erase(m.id);
           fs.rmSync(this.file(`${m.id}.json`), { force: true });
           removed++;
         }

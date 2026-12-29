@@ -1,0 +1,337 @@
+/* Команды проекта (ui/ProjectCommands.tsx) и «Что знает новый разговор» (ui/ContextFiles.tsx) */
+.pc-note {
+  font-size: var(--t-13);
+  margin: 0 0 12px;
+}
+.pc-compact .card-head { margin-bottom: 10px; }
+.pc-compact .link { font-size: var(--t-12); }
+.pc-compact .pc-row { padding: 0; background: none; }
+.pc-compact .pc-list { flex-flow: row wrap; gap: 6px; }
+.pc-compact .pc-row:has(.pc-state:not(:empty), .pc-ask, .pc-hint) { width: 100%; }
+.pc-compact .pc-tools:empty, .pc-compact .pc-state:empty { display: none; }
+.pc-compact .pc-go { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+.pc-list,
+.cx-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+}
+.pc-list {
+  gap: 10px;
+}
+.pc-row {
+  background: var(--bg-2);
+  border-radius: var(--r-inner);
+  padding: 10px 12px 12px;
+  min-width: 0;
+}
+.pc-line {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+}
+.pc-state {
+  font-size: var(--t-13);
+  color: var(--fg-2);
+  min-width: 0;
+}
+.pc-state .dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  margin-right: 8px;
+  vertical-align: 1px;
+}
+.pc-bad {
+  color: var(--coral);
+}
+.pc-tools {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+/* Полный текст команды виден до нажатия: длинный прокручивается, а не обрезается */
+.pc-text {
+  margin-top: 8px;
+  font-size: var(--t-12);
+  line-height: 1.55;
+  max-height: 180px;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.pc-expand {
+  color: var(--fg-2);
+  padding-left: 12px;
+}
+.pc-hint {
+  margin: 8px 0 0;
+  font-size: var(--t-12);
+  color: var(--amber);
+}
+.pc-ask {
+  margin-top: 10px;
+}
+.kplan.pc-ask {
+  background: var(--bg-3);
+}
+.pc-ask-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.pc-out {
+  position: relative;
+  padding-top: 10px;
+}
+.pc-out pre {
+  margin: 0;
+  padding: 12px 44px 12px 14px;
+  background: var(--bg-0);
+  border-radius: var(--r-sm);
+  font-size: var(--t-12);
+  line-height: 1.55;
+  min-height: 44px;
+  max-height: 340px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.run-side .pc-out pre {
+  max-height: 220px;
+}
+.pc-copy {
+  position: absolute;
+  top: 16px;
+  right: 14px;
+}
+.pc-restore {
+  margin-top: 10px;
+}
+.pc-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  background: var(--bg-2);
+  border-radius: var(--r-inner);
+  padding: 14px;
+  margin-bottom: 10px;
+}
+.pc-form label {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: var(--t-12);
+}
+.pc-form .kinput {
+  width: 100%;
+}
+.pc-more {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--t-12);
+}
+.pc-more .mono {
+  font-size: var(--t-12);
+}
+
+/* Работающие команды на остальных страницах — снизу слева, строка Джарвиса по центру остаётся свободной */
+.pc-pills {
+  position: fixed;
+  left: 18px;
+  bottom: 18px;
+  z-index: 44;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  max-width: 270px;
+}
+.pc-pill {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 100%;
+  height: 32px;
+  padding: 0 13px;
+  border-radius: var(--r-pill);
+  background: var(--bg-2);
+  box-shadow:
+    var(--edge-top),
+    0 0 0 1px var(--edge-2),
+    0 14px 34px -12px rgba(0, 0, 0, 0.8);
+  font-size: var(--t-12);
+  transition: background-color var(--hover-out) var(--ease);
+}
+a.pc-pill:hover {
+  background: var(--bg-3);
+  transition-duration: var(--hover-in);
+}
+.pc-pill .dot {
+  width: 7px;
+  height: 7px;
+  flex: none;
+}
+.pc-pill .num {
+  flex: none;
+}
+/* Строка Джарвиса — до 660 px по центру: на узком экране капсула поднимается над ней */
+@media (max-width: 1260px) {
+  .pc-pills {
+    bottom: 84px;
+  }
+  .has-commands main {
+    padding-bottom: 150px;
+  }
+}
+
+/* Что знает новый разговор */
+.cx-note {
+  font-size: var(--t-13);
+  margin: 12px 0 8px;
+}
+.cx-list {
+  gap: 2px;
+  margin: 0 -10px;
+}
+.cx-file {
+  display: grid;
+  grid-template-columns: 14px minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 10px;
+  width: 100%;
+  padding: 8px 10px;
+  border-radius: var(--r-sm);
+  text-align: left;
+  transition: background-color var(--hover-out) var(--ease);
+}
+.cx-file:hover:not(:disabled) {
+  background: var(--bg-2);
+  transition-duration: var(--hover-in);
+}
+.cx-file:disabled {
+  cursor: default;
+}
+.cx-file svg {
+  margin-top: 3px;
+  color: var(--fg-3);
+}
+.cx-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.cx-name {
+  font-size: var(--t-13);
+  overflow-wrap: anywhere;
+}
+.is-off .cx-name {
+  color: var(--fg-3);
+  text-decoration: line-through;
+}
+.cx-from,
+.cx-size {
+  font-size: var(--t-12);
+}
+.cx-size {
+  text-align: right;
+  white-space: nowrap;
+}
+.cx-edit {
+  width: min(920px, calc(100vw - 32px));
+  max-width: none;
+  max-height: calc(100dvh - 48px);
+  margin: auto;
+  border: 0;
+  color: var(--fg-1);
+}
+.pc-leave {
+  width: min(460px, calc(100vw - 32px));
+  max-width: none;
+  margin: auto;
+  border: 0;
+  color: var(--fg-1);
+}
+.pc-leave-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: var(--t-14);
+}
+.pc-leave-list li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.pc-leave > p {
+  font-size: var(--t-13);
+}
+.cx-lead {
+  margin-top: 20px;
+  font-size: var(--t-14);
+  font-weight: 600;
+}
+.cx-lead-head {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 16px;
+  font-size: var(--t-13);
+}
+.pc-leave:not([open]),
+.cx-edit:not([open]) {
+  display: none;
+}
+.pc-leave::backdrop,
+.cx-edit::backdrop {
+  background: rgba(5, 5, 6, 0.62);
+}
+.cx-title {
+  overflow-wrap: anywhere;
+}
+.cx-area {
+  width: 100%;
+  height: min(56dvh, 620px);
+  flex: 0 1 auto;
+  min-height: 160px;
+  margin: 0;
+  padding: 14px 16px;
+  border: 0;
+  border-radius: var(--r-inner);
+  background: var(--bg-2);
+  color: var(--fg-1);
+  font-size: var(--t-13);
+  line-height: 1.6;
+  resize: none;
+}
+.cx-edit .kplan {
+  flex: none;
+}
+
+#pp-commands,
+#pp-context {
+  scroll-margin-top: 24px;
+}
+#pp-commands.is-target,
+#pp-context.is-target {
+  animation: targetFade 2.4s var(--ease) both;
+}
+@media (prefers-reduced-motion: reduce) {
+  #pp-commands.is-target,
+  #pp-context.is-target {
+    animation: none;
+    box-shadow: 0 0 0 1px var(--lime);
+  }
+}

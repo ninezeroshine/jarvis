@@ -64,7 +64,7 @@ export interface MachineDeps {
   now?: () => number;
 }
 
-/** Счёт тревоги: подряд замеров ниже порога и время последней тревоги. Чистая функция — её проверяет core/checks/machine.ts. */
+/** Счёт тревоги: подряд замеров ниже порога и время последней тревоги. Чистая функция — её проверяет core/checks/processes.ts. */
 export interface AlarmState {
   low: number;
   lastAt: number;
@@ -183,6 +183,12 @@ export class Machine {
       });
     return this.snapRun;
   }
+
+  /** Снимок, начатый не раньше этого вызова: идущий сейчас мог застать процессы, которых уже нет. */
+  async fresh(): Promise<Snap> {
+    if (this.snapRun) await this.snapRun;
+    return this.snapshot(0);
+  }
 }
 
 /** Снимок процессов машины: когда снят и что в нём; list null — снимок не получен. */
@@ -212,9 +218,10 @@ export function topLines(list: Proc[]): string {
 }
 
 // Время рождения — FILETIME (100 нс с 1601 года): в мс эпохи его переводит listProcs. Замер 12.12 на машине владельца:
-// около 1,5 с на снимок с командными строками.
+// около 1,5 с на снимок с командными строками. Без UTF-8 «→» в чьей-то командной строке выходит управляющим знаком, и JSON
+// не разбирается: снимка нет вовсе.
 const PS_SCRIPT =
-  "Get-CimInstance Win32_Process -Property Name,ProcessId,ParentProcessId,WorkingSetSize,CreationDate,CommandLine,KernelModeTime,UserModeTime | Select-Object Name,ProcessId,ParentProcessId,WorkingSetSize,CommandLine,@{n='T';e={[double]$_.KernelModeTime+[double]$_.UserModeTime}},@{n='B';e={if($_.CreationDate){$_.CreationDate.ToFileTimeUtc()}else{0}}} | ConvertTo-Json -Compress";
+  "[Console]::OutputEncoding=New-Object Text.UTF8Encoding $false; Get-CimInstance Win32_Process -Property Name,ProcessId,ParentProcessId,WorkingSetSize,CreationDate,CommandLine,KernelModeTime,UserModeTime | Select-Object Name,ProcessId,ParentProcessId,WorkingSetSize,CommandLine,@{n='T';e={[double]$_.KernelModeTime+[double]$_.UserModeTime}},@{n='B';e={if($_.CreationDate){$_.CreationDate.ToFileTimeUtc()}else{0}}} | ConvertTo-Json -Compress";
 const FILETIME_EPOCH_MS = 11644473600000;
 
 /** Все процессы машины. Windows — один вызов PowerShell (CIM даёт родителя, рождение и командную строку), остальные — ps. */

@@ -3,6 +3,7 @@
 // всё, что пункт делает, приходит снаружи в MenuEnv — поэтому состав меню проверяется в core/check.ts.
 // Разметка и клавиатура — ui/ContextMenu.tsx. Новый вид элемента — одна функция в MENUS.
 import { useSyncExternalStore } from "react";
+import type { DiskFile } from "../../../core/view-rules.ts";
 import type { ProjectStatus, ProjectSummary, RunItem, RunView, SeenOrigin, StepDetail } from "./types.ts";
 import { quoteText, tooLong } from "./selection.ts";
 import { SENIOR, leadHref, leadOf } from "./derive.ts";
@@ -13,7 +14,7 @@ export { quoteText };
 export type IconKey =
   | "open" | "newtab" | "copy" | "link" | "folder" | "stop" | "pause" | "message" | "survey" | "decision" | "history"
   | "project" | "quote" | "reuse" | "task" | "ask" | "preview" | "image" | "session" | "play" | "pinned" | "active" | "paused" | "archived"
-  | "output" | "goto" | "explorer" | "section";
+  | "output" | "goto" | "explorer" | "section" | "download" | "share";
 
 export interface MenuItem {
   kind: "item";
@@ -57,12 +58,26 @@ export interface MessageSubject {
   runId: string;
   text: string;
   reuse?: () => void;
+  /** Реплика агента в истории: начать от неё новую ветку разговора. */
+  branch?: () => void;
+  rewind?: () => void;
+}
+export interface FileSubject extends DiskFile {
+  /** Откуда на него смотрят (lib/files.ts). */
+  scope: string;
+  /** Каким его показал агент. */
+  was?: Pick<DiskFile, "size" | "mtime">;
+  /** Почему файл не открыть, словами ядра: остаются только «Открыть» с этим же ответом и путь. */
+  miss?: string;
+  /** Открыть так же, как по нажатию: вместе с соседями. */
+  open?: () => void;
 }
 export interface Subjects {
   tool: ToolSubject;
   run: RunView;
   project: ProjectSummary;
   message: MessageSubject;
+  file: FileSubject;
 }
 export type MenuKind = keyof Subjects;
 
@@ -107,6 +122,8 @@ export interface MenuEnv {
   runKind?: (runId: string) => RunView["kind"] | null;
   /** Папка проекта в Проводнике (ядро само находит папку по id). */
   openFolder?: (projectId: string) => unknown;
+  /** Действия с файлом. Нет share — система такой файл не примет, нет reveal — панель открыта издалека. */
+  file?: (f: FileSubject) => { open: () => unknown; save: () => unknown; share?: () => unknown; reveal?: () => unknown };
 }
 
 const item = (id: string, label: string, icon: IconKey, extra: Partial<MenuItem> = {}): MenuItem => ({ kind: "item", id, label, icon, ...extra });
@@ -303,7 +320,26 @@ export const MENUS: { [K in MenuKind]: (s: Subjects[K], env: MenuEnv) => MenuEnt
         quote && item("quote", "Процитировать в ответ", "quote", { run: () => quote(quoteText(m.text)) }),
         m.reuse && item("reuse", "Вернуть в поле ввода", "reuse", { run: m.reuse }),
       ],
+      [m.branch && item("branch", "Попробовать иначе", "session", { note: "Новая ветка от этой реплики", run: m.branch })],
+      [m.rewind && item("rewind", "Вернуть файлы к этому месту", "reuse", { note: "Сначала покажу список файлов", run: m.rewind })],
       [item("task", "Задачей в «От тебя»", "task", { note: taskText(m.text), run: () => env.addWaiting(taskText(m.text)) })],
+    );
+  },
+
+  /** Файл в разговоре: карточка, миниатюра под текстом, чип или ссылка в тексте. */
+  file(f, env) {
+    const act = env.file?.(f);
+    const here = !f.miss;
+    return groups(
+      [
+        act && item("open", "Открыть", "open", { note: f.miss, run: act.open }),
+        act && here && item("save", "Скачать", "download", { run: act.save }),
+        act?.share && here && item("share", "Поделиться", "share", { run: act.share }),
+      ],
+      [
+        item("copy-path", "Скопировать путь", "copy", { copy: f.path }),
+        act?.reveal && here && item("explorer", "Показать в Проводнике", "explorer", { run: act.reveal }),
+      ],
     );
   },
 };
@@ -326,7 +362,7 @@ export function menuTitle<K extends MenuKind>(kind: K, s: Subjects[K], leadName?
     return [t.label, t.t.target].filter(Boolean).join(" · ");
   }
   if (kind === "run") return (s as RunView).kind === "jarvis" ? (leadName?.(leadOf(s as RunView)) ?? "Джарвис") : (s as RunView).title;
-  if (kind === "project") return (s as ProjectSummary).name;
+  if (kind === "project" || kind === "file") return (s as ProjectSummary | FileSubject).name;
   return (s as MessageSubject).k === "user" ? "Твоё сообщение" : "Ответ";
 }
 
@@ -398,6 +434,8 @@ export interface MenuRequest<K extends MenuKind = MenuKind> {
   selection?: string;
   /** Элемент, у которого открыто меню: «⋯» показывает aria-expanded. */
   owner?: unknown;
+  /** Меню открыл палец, который ещё лежит на экране: пока он не поднялся, его дрожь — не прокрутка мимо меню. */
+  held?: boolean;
   /** Номер открытия: новое меню поверх открытого — новый экземпляр со своим фокусом. */
   n?: number;
 }

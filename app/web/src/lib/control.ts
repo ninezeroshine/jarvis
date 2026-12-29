@@ -4,10 +4,13 @@ import { useMemo, useSyncExternalStore } from "react";
 import type { ArsenalPrefs, AutonomyMode, DraftView, EngineInfo, Mode, ModelOption, ProjectStatus, RoleId, RolePick, RouteView, RunItem, RunView, Settings, StepDetail, SuggestedAction, UpdateId, UpdatesView } from "./types.ts";
 import { announce, useStore } from "./store.ts";
 import { modelName, setModelTitles } from "./format.ts";
-import { EFFORT_HINT, modeOptions, programOf } from "./settings.ts";
+import { modeOptions, programOf } from "./settings.ts";
+import { threadAfter, type RunItemEvent } from "./thread.ts";
 import type { ReviewResult } from "./review.ts";
 import type { ReviewEntry, SavedEntry } from "../../../core/review.ts";
+import { levelTitle, switchTitle, type TurnSettings } from "../../../core/engines/modes.ts";
 import { MODEL_OPTIONS } from "./tierpick.ts";
+import type { TurnMarks } from "./turn.ts";
 
 // ---------- POST ----------
 
@@ -75,15 +78,14 @@ export async function loadThread(runId: string) {
 }
 
 /** Событие run-item. Пропуск по счётчику rev (потеряли событие при обрыве) — перечитываем ленту целиком. */
-export function onRunItem(p: { runId: string; rev: number; item: RunItem }) {
+export function onRunItem(p: RunItemEvent) {
   const th = threads.get(p.runId);
   if (!th) return; // ленту никто не открывал
-  if (!th.loaded || p.rev > th.rev + 1) {
-    void loadThread(p.runId);
-    return;
-  }
-  const known = th.items.some((x) => x.id === p.item.id);
-  setThread(p.runId, { ...th, rev: Math.max(th.rev, p.rev), items: known ? th.items.map((x) => (x.id === p.item.id ? p.item : x)) : [...th.items, p.item] });
+  // Загруженная лента это событие уже учла
+  if (th.loaded && p.rev <= th.rev) return;
+  const items = th.loaded && p.rev === th.rev + 1 ? threadAfter(th.items, p) : null;
+  if (items) setThread(p.runId, { ...th, rev: p.rev, items });
+  else void loadThread(p.runId);
 }
 
 /**
@@ -136,6 +138,7 @@ export interface SettingsPatch {
   setupDone: boolean;
   /** Раз в день сверять версии программ. */
   updateCheck: boolean;
+  autoCleanup: boolean;
   /** Папки: списки целиком. Папка памяти начинает действовать после перезапуска ядра; пустая строка — обычное место. */
   projectRoots: string[];
   projectDirs: string[];
@@ -169,6 +172,7 @@ export interface SettingsPatch {
   browser: { on?: boolean };
   /** Программы: id из списка ядра → включить или выключить. */
   engines: Record<string, { on: boolean }>;
+  engineMinEffort: Record<string, string>;
   /** Уровни моделей программы: id → уровень → семья или null (без уровня); null вместо объекта — назначение по умолчанию. */
   engineTiers: Record<string, Partial<Record<"top" | "mid" | "low", string | null>> | null>;
   /** Свой порог лимита программы: id → порог или null (порог программы по умолчанию). */
@@ -187,19 +191,43 @@ export const setProjectStatus = (id: string, status: ProjectStatus) =>
   act(() => post<{ id: string; status: ProjectStatus }>(`/api/projects/${encodeURIComponent(id)}/status`, { status }), "Статус проекта не сохранился");
 export const setProjectStatuses = (updates: Record<string, ProjectStatus>) =>
   act(() => post<{ updated: number }>("/api/projects/statuses", { updates }), "Статусы проектов не сохранились");
-export const startRun = (b: { projectId: string; task: string; title?: string; model: string; effort?: string; mode: Mode; attachments?: string[]; browser?: boolean; fallbacks?: string[] }) =>
+/** Чем начать запуск; modes — переключатели на весь запуск, turn — скорость первого хода. */
+interface Launch {
+  task: string;
+  model: string;
+  effort?: string;
+  long?: import("../../../core/long-types.ts").Budget;
+  modes?: string[];
+  turn?: TurnSettings;
+  mode: Mode;
+  attachments?: string[];
+  fallbacks?: string[];
+}
+export const startRun = (b: Launch & { projectId: string; title?: string; browser?: boolean; codexBrief?: boolean }) =>
   act(() => post<{ runId: string }>("/api/runs", b), "Сессия не запустилась");
+/** Продолжить сессию из истории её копией; at — ветка от этой реплики агента. Папку и проект находит ядро. */
+export const resumeSession = (b: Launch & { sessionId: string; at?: string }) =>
+  act(() => post<{ runId: string }>("/api/runs", b), "Сессия не продолжилась");
 /** Что будет с запуском из окна новой сессии: модель старта и причина резерва (core: runRoute). Ошибку окно показывает само. */
-export const routeRun = (b: { model: string; mode: Mode; browser?: boolean; fallbacks: string[] }) => post<RouteView>("/api/runs/route", b);
-/** runId в ответе — реплика ушла в другой разговор: в разговоре ведущего после паузы ядро начало новый (автопересменка). */
-export const sendRun = (id: string, text: string, attachments: string[] = []) =>
-  act(() => post<{ ok: true; runId?: string }>(`/api/runs/${id}/send`, { text, attachments }), "Сообщение не отправлено");
+export const routeRun = (b: { model: string; mode: Mode; browser?: boolean; fallbacks: string[]; resumes?: number }) => post<RouteView>("/api/runs/route", b);
+/**
+ * runId в ответе — реплика ушла в другой разговор: в разговоре ведущего после паузы ядро начало новый (автопересменка).
+ * turn — уровень и скорость только на ход, который начнёт эта реплика; sendId — номер отправки (lib/draft.ts).
+ */
+export const sendRun = (id: string, text: string, attachments: string[] = [], turn?: TurnSettings, sendId?: string) =>
+  act(() => post<{ ok: true; runId?: string }>(`/api/runs/${id}/send`, { text, attachments, turn, sendId }), "Сообщение не отправлено");
 export const interruptRun = (id: string) => act(() => post(`/api/runs/${id}/interrupt`, {}), "Не удалось прервать");
 export const stopRun = (id: string) => act(() => post(`/api/runs/${id}/stop`, {}), "Не удалось остановить");
+/** Один субагент или фоновая команда: ход агента идёт дальше. */
+export const stopTask = (id: string, task: string) => act(() => post(`/api/runs/${id}/stop-task`, { task }), "Задача не остановлена");
 export const setRunMode = (id: string, mode: Mode) => act(() => post(`/api/runs/${id}/mode`, { mode }), "Режим не сменился");
-export const decide = (id: string, itemId: string, decision: Record<string, unknown>) =>
-  act(() => post(`/api/runs/${id}/decide`, { itemId, decision }), "Решение не дошло");
-export const revokeGrant = (id: string, tool: string) => act(() => post(`/api/runs/${id}/revoke`, { tool }), "Разрешение не отозвано");
+/** Уровень мышления исполнителя; пустая строка — «по умолчанию». */
+export async function setRunEffort(id: string, effort: string): Promise<void> {
+  if ((await act(() => post(`/api/runs/${id}/effort`, { effort }), "Мышление не сменилось")) !== null)
+    announce({ tone: "lime", title: `Мышление исполнителя: ${effort ? levelTitle(effort) : "по умолчанию"}`, detail: effort ? EFFORT_COST : "Действует уровень самой модели" });
+}
+/** Переключатель запуска. Ответ приходит, когда программа его подтвердила; не приняла — причина словами ядра. */
+export const setRunSwitch = (id: string, mode: string, on: boolean) => act(() => post(`/api/runs/${id}/switch`, { id: mode, on }), `${switchTitle(mode)} не ${on ? "включился" : "выключился"}`);
 /** «Передать Джарвису»: исполнитель закрытого помощника переходит к Джарвису. Модель не зовётся. */
 export const handoverRun = (id: string) => act(() => post(`/api/runs/${id}/handover`, {}), "Исполнитель не передан");
 /** «Запустить всё равно»: запуск ждал исполнителя другого ведущего в своём проекте; дальше стартует сразу, если лимит не исчерпан. */
@@ -210,7 +238,7 @@ export const confirmDelivery = (id: string, reportId: string, attempt: string) =
 export const pauseHeavy = () => act(() => post<{ paused: string[]; text: string }>("/api/machine/pause", {}), "Пауза не поставлена");
 /** «Продолжить оборванные» после перезапуска ядра: исполнители стартуют волнами по брони памяти. */
 export const resumeCut = (itemId: string) => act(() => post<{ started: number; skipped: number }>("/api/runs/resume-cut", { itemId }), "Продолжение не запущено");
-export const answerProposal = (runId: string, itemId: string, accept: boolean, extra: { model?: string; mode?: Mode; effort?: string } = {}) =>
+export const answerProposal = (runId: string, itemId: string, accept: boolean, extra: { long?: import("../../../core/long-types.ts").Budget; model?: string; mode?: Mode; effort?: string; fast?: boolean; modes?: string[] } = {}) =>
   act(() => post<{ runId: string | null }>("/api/proposals", { runId, itemId, accept, ...extra }), "Предложение не обработано");
 /** Полный шаг запуска из транскрипта. Ядро не ответило — исключение; данных нет — state "gone" со словами. */
 export async function fetchStep(runId: string, stepId: string): Promise<StepDetail> {
@@ -255,16 +283,21 @@ export const undoReview = (id: string) => act(() => post<{ restored: string[]; m
 
 export interface UiState {
   drawer: boolean;
-  newSession: { open: boolean; projectId?: string; task?: string };
+  newSession: { open: boolean; projectId?: string; task?: string; codex?: boolean };
   focusPicker: boolean;
   focusDock: number; // счётчик: изменился — фокус в строку Джарвиса
   /** «Написать исполнителю» из меню: страница этого запуска ставит курсор в своё поле. */
   focusRun: { id: string; n: number } | null;
   /** Окно «Новый помощник». */
   newLead: boolean;
+  /** Окно «Продолжить сессию»: id сессии истории; at — ветка от этой реплики агента, t — её время. */
+  resume: { sessionId: string; at?: string; t?: number } | null;
+  /** «Подумать глубже» и «Быстро» на ближайшее сообщение, по id ведущего или запуска (lib/turn.ts). */
+  turn: Record<string, TurnMarks>;
 }
-let ui: UiState = { drawer: false, newSession: { open: false }, focusPicker: false, focusDock: 0, focusRun: null, newLead: false };
+let ui: UiState = { drawer: false, newSession: { open: false }, focusPicker: false, focusDock: 0, focusRun: null, newLead: false, resume: null, turn: {} };
 const uiSubs = new Set<() => void>();
+export const uiState = (): UiState => ui;
 export function setUi(patch: Partial<UiState>) {
   ui = { ...ui, ...patch };
   uiSubs.forEach((f) => f());
@@ -275,6 +308,7 @@ export function useUi<T>(sel: (s: UiState) => T): T {
     () => sel(ui),
   );
 }
+
 export const openNewSession = (projectId?: string, task?: string) => setUi({ newSession: { open: true, projectId, task } });
 export const openFocusPicker = () => setUi({ focusPicker: true });
 
@@ -311,45 +345,27 @@ export function useModeOptions(model: string) {
 
 // ---------- уровень мышления ----------
 
-/** Запасной список уровней, пока ядро не прислало свой: какие есть у модели, знает её программа. */
-export const EFFORTS = ["low", "medium", "high", "xhigh", "max"] as const;
-/** Одна строка для панели рядом с выбором уровня. */
+/** Одна строка для панели рядом с выбором уровня. Сами пункты меню — lib/modes.ts. */
 export const EFFORT_COST = "Чем выше уровень мышления, тем дольше ответ и быстрее уходит лимит подписки.";
-
-/** Уровни модели: из списка ядра. Модели нет в списке или список ещё не пришёл — все, годность проверит ядро. */
-export function effortsOf(model: string, models: readonly ModelOpt[]): readonly string[] {
-  return models.find((m) => m.value === model)?.efforts ?? EFFORTS;
-}
-
-/**
- * Пункты меню уровня мышления для модели. Первый — «по умолчанию»: ядро уровень не передаёт, его берёт программа (из
- * своих настроек или у самой модели). applied — уровень, на котором живой запуск работает при «по умолчанию»:
- * он встаёт в подпись первого пункта («medium · по умолчанию»).
- */
-export function effortMenu(model: string, models: readonly ModelOpt[], current = "", applied?: string): { value: string; label: string; hint: string }[] {
-  const levels = effortsOf(model, models);
-  const list = current && !levels.includes(current) ? [...levels, current] : levels;
-  return [
-    { value: "", label: applied && !current ? `${applied} · по умолчанию` : "по умолчанию", hint: `уровень выберет ${models.find((m) => m.value === model)?.group ?? "сама программа"}: по своим настройкам или по модели` },
-    ...list.map((l) => ({ value: l, label: l, hint: levels.includes(l) ? (EFFORT_HINT[l] ?? "") : "у этой модели такого уровня нет" })),
-  ];
-}
 
 /**
  * Уровень мышления запуска словами — одно место для всех подписей панели. Явный уровень — как есть; без него —
  * уровень, на котором процесс работает на деле, с пометкой «по умолчанию» («medium · по умолчанию»), а пока процесс
- * его не назвал (до первого хода) — просто «по умолчанию». null — подписи нет: у модели уровней нет.
+ * его не назвал (до первого хода) — просто «по умолчанию». null — подписи нет: у модели уровней нет. Идёт ход с «Подумать
+ * глубже» — его уровень: «xhigh · этот ход».
  */
-export function effortLabel(r: { model: string; effort?: string | null; appliedEffort?: string }, models: readonly ModelOpt[]): string | null {
-  if (r.effort) return r.effort;
-  if (r.appliedEffort) return `${r.appliedEffort} · по умолчанию`;
+export function effortLabel(r: { model: string; effort?: string | null; appliedEffort?: string; turnEffort?: string }, models: readonly ModelOpt[]): string | null {
+  if (r.turnEffort) return `${levelTitle(r.turnEffort)} · этот ход`;
+  if (r.effort) return levelTitle(r.effort);
+  if (r.appliedEffort) return `${levelTitle(r.appliedEffort)} · по умолчанию`;
   return models.find((m) => m.value === r.model)?.efforts?.length === 0 ? null : "по умолчанию";
 }
 
-/** Модель и уровень мышления одной строкой: «Opus 5.5 · high». */
-export function runModelLabel(r: { model: string; effort?: string | null; appliedEffort?: string }, models: readonly ModelOpt[]): string {
+/** Модель и уровень мышления одной строкой: «Opus 5.5 · high». Ход доводит замена — называется она: «Sonnet 5.6 вместо Opus 5.5 · high». */
+export function runModelLabel(r: { model: string; standIn?: string; effort?: string | null; appliedEffort?: string; turnEffort?: string }, models: readonly ModelOpt[]): string {
   const e = effortLabel(r, models);
-  return e ? `${modelName(r.model)} · ${e}` : modelName(r.model);
+  const name = r.standIn ? `${modelName(r.standIn)} вместо ${modelName(r.model)}` : modelName(r.model);
+  return e ? `${name} · ${e}` : name;
 }
 
 // Модели — у ядра, а ядро берёт их у включённых программ; запасной список нужен только до первого ответа.
@@ -365,18 +381,24 @@ export async function refreshModels(force = true): Promise<ModelOpt[] | null> {
   try {
     const r = await fetch(`/api/models${force ? "?refresh=1" : ""}`);
     if (!r.ok) return null;
-    const list = (await r.json()) as ModelOpt[];
-    if (list?.length) {
-      modelsCache = list;
-      setModelTitles(list);
-      modelSubs.forEach((f) => f());
-      return list;
-    }
+    return takeModels((await r.json()) as ModelOpt[]);
   } catch {
     // оставим запасной или старый список
   }
   return null;
 }
+
+/** Список от ядра: ответом на вопрос или событием models, когда сменились модели, цена режима или причина, почему его не включить. */
+export function takeModels(list: ModelOpt[]): ModelOpt[] | null {
+  if (!list?.length) return null;
+  modelsCache = list;
+  setModelTitles(list);
+  modelSubs.forEach((f) => f());
+  return list;
+}
+
+/** Связь с ядром рвалась: событие models могло пройти мимо. */
+export const rereadModels = () => void (modelsCache && refreshModels(false));
 
 /** Чаще этого список сам не перечитывается: включённая программа без входа моделей не отдаст и на десятый вопрос. */
 const MODELS_GAP_MS = 10e3;
@@ -420,6 +442,7 @@ export const queuedWords = (v: Pick<RunView, "queuedWhy" | "blockedBy">) =>
 
 /** Состояние запуска словами. Лист опроса ход не держит: запуск с открытым листом стоит, но ждёт ответов владельца. */
 export const statusLabel = (v: RunView) =>
+  v.long && v.long.phase !== "working" ? ({ queued: "ждёт старта", paused: "на паузе", sleep: "ждёт продолжения", quota: "ждёт сброса лимита", survey: "ждёт ответов", finished: "долгая работа завершена" })[v.long.phase] :
   v.survey && v.status !== "working" && v.status !== "queued" && v.status !== "waiting"
     ? "ждёт твоих ответов на опрос"
     : ({ queued: "ждёт старта", working: v.doing ?? "работает", waiting: "ждёт твоего решения", idle: "ход завершён", error: "ошибка", stopped: "остановлена" })[v.status];

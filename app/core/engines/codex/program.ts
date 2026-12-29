@@ -16,6 +16,9 @@ import type { ToolPipe } from "../../tools/pipe.ts";
 import type { Tier } from "../tiers.ts";
 
 export interface CodexDeps {
+  minEffort?: () => string | undefined;
+  /** Подмена генератора схемы в проверках. */
+  methods?: () => Promise<string[]>;
   /** Подмены для проверок: настоящий codex.exe из core/check.ts не запускается. */
   spawn?: (file: string, args: string[], options: SpawnOptions) => ChildProcess;
   killTree?: (pid: number) => void;
@@ -65,7 +68,7 @@ function isFile(p: string): boolean {
   }
 }
 
-/** Профиль программы Jarvis: свой вход, свой config.toml. Общий ~/.codex (десктоп Codex и CLI владельца) не читается и не пишется. */
+/** Профиль программы Jarvis: свой вход, свой config.toml. Движок не использует личный ~/.codex. Журналы владельца отдельно читает history-codex.ts. */
 export function codexHome(d: CodexDeps): string {
   return d.home?.() ?? path.join(baseEnv(d).USERPROFILE || os.homedir(), ".jarvis", "engines", "codex");
 }
@@ -113,7 +116,8 @@ computer_use = false
 `;
 
 /** Сервер протокола по stdio. --strict-config: опечатка в config.toml — отказ старта, а не молча другой вход. */
-export const ARGS = ["--strict-config", "app-server", "--listen", "stdio://"];
+// До start и resume, включая служебные процессы. Профиль общий для нескольких ядер.
+export const ARGS = ["--strict-config", "--disable", "goals", "--enable", "default_mode_request_user_input", "app-server", "--listen", "stdio://"];
 
 /**
  * Песочница Windows не готова (windowsSandbox/readiness): у сессии нет оболочки вовсе, только ответы текстом и

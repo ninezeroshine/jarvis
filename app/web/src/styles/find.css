@@ -1,0 +1,114 @@
+/* Поиск по тексту разговоров и подсказки поля ввода */
+
+/* ---------- Подсказки «@» и «/» ---------- */
+.smenu-pop.hints {
+  animation: hintsIn var(--d-1) var(--ease);
+}
+@keyframes hintsIn {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+}
+.hint {
+  cursor: pointer;
+  font-size: var(--t-13);
+}
+.hint svg {
+  flex: none;
+}
+.hint-name {
+  flex: 0 1 auto;
+  max-width: 60%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+}
+.hint-about {
+  flex: 1;
+  min-width: 0;
+  font-size: var(--t-12);
+  color: var(--fg-3);
+}
+.hint-note {
+  padding: 6px 10px;
+  font-size: var(--t-12);
+  color: var(--fg-3);
+}
+
+/* ---------- Поиск по тексту ---------- */
+.tfind {
+  margin-top: 16px;
+}
+.tfind-ask {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+}
+.tfind-ask .faint {
+  font-size: var(--t-12);
+}
+.tfind-list {
+  list-style: none;
+  margin: 12px -10px 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.tfind-head {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  padding: 0 10px 2px;
+  min-width: 0;
+}
+.tfind-head .faint {
+  font-size: var(--t-12);
+  flex: none;
+}
+.tfind-title {
+  font-weight: 500;
+  min-width: 0;
+}
+.tfind-hit {
+  display: grid;
+  grid-template-columns: 118px minmax(0, 1fr);
+  gap: 14px;
+  padding: 7px 10px;
+  border-radius: 12px;
+  color: var(--fg-2);
+  font-size: var(--t-13);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  transition: background-color var(--hover-out) var(--ease);
+}
+.tfind-hit:hover {
+  background: var(--bg-2);
+  transition-duration: var(--hover-in);
+}
+.tfind-hit .faint {
+  font-size: var(--t-12);
+}
+.tfind-hit mark {
+  background: var(--lime-dim);
+  color: var(--fg-1);
+  border-radius: 4px;
+}
+.tfind-more {
+  padding: 0 10px;
+  font-size: var(--t-12);
+}
+@media (max-width: 760px) {
+  .tfind-hit {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .smenu-pop.hints {
+    animation: none;
+  }
+}

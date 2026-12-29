@@ -1,9 +1,11 @@
 // Карточка подписки: одна и та же в настройках и на первом запуске. Состояние, тариф и версию ядро спрашивает у самой
 // программы служебными вызовами, модель не вызывается. Названия — от ядра, новая программа появляется здесь сама.
 import { ChevronDown, Gauge, LogIn, RefreshCw } from "lucide-react";
+import { EFFORTS } from "../../../../core/effort.ts";
 import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from "react";
 import type { EngineInfo, EngineStatus, ModelOption, RoleView, Settings } from "../../lib/types.ts";
 import { act, post, refreshModels, type SettingsPatch } from "../../lib/control.ts";
+import { AWAY } from "../../lib/away.ts";
 import { ABOVE_WEEKLY, aboveAsks } from "../../lib/derive.ts";
 import { ago, duration, plural } from "../../lib/format.ts";
 import { STEPS, currentMain, engineState, isReady, movesTalk, offWarning, planWord, setupSays, steps, type SetupSaid } from "../../lib/settings.ts";
@@ -234,7 +236,8 @@ export function SubscriptionCard({ e, c, setup }: { e: EngineInfo; c: Ctx; setup
       </>
     );
   else if (state.need === "login")
-    help = st?.setup?.login ? (
+    // Вход открывает браузер домашнего компьютера: издалека его не закончить
+    help = AWAY ? <span className="faint">Войти можно только с домашнего компьютера</span> : st?.setup?.login ? (
       <>
         <span className="faint">Войди в терминале:</span>
         <Command text={st.setup.login} what="Как войти" />
@@ -325,6 +328,19 @@ export function SubscriptionCard({ e, c, setup }: { e: EngineInfo; c: Ctx; setup
               />
               <span className="faint">{guard.about}</span>
             </dd>
+            {e.minEffort && <>
+              <dt>Наименьший уровень мышления</dt>
+              <dd>
+                <SelectMenu
+                  value={e.minEffort}
+                  onChange={(v) => void row.save({ engineMinEffort: { [e.id]: v } }).then(s => { if (s) void refreshModels(false); })}
+                  options={EFFORTS.map(value => ({ value, label: value }))}
+                  ariaLabel={`Наименьший уровень мышления ${name}`}
+                  width={140}
+                />
+                <span className="faint">Для всех ролей и субагентов. Если у модели нет такого уровня, берём ближайший выше или самый высокий обычный.</span>
+              </dd>
+            </>}
             {e.tiers &&
               (["top", "mid", "low"] as const).map((tier) => {
                 const model = st?.tiers?.find((x) => x.tier === tier)?.model;

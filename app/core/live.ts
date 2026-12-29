@@ -13,17 +13,20 @@ export interface Pulse {
 }
 
 export interface LiveSession {
-  pid: number;
+  program?: string;
+  window?: number;
+  pid: number | null;
   sessionId: string;
   name: string | null;
   cwd: string;
-  state: "working" | "turn"; // работает / ход завершён и ждёт человека
+  state: "working" | "waiting" | "turn"; // работает / вопрос держит ход / ход завершён
   since: number; // с какого момента в этом состоянии
   entrypoint: string | null;
   version: string | null;
   startedAt: number | null;
   /** id сессии в десктопе (local_…): из него собирается ссылка claude://claude.ai/epitaxy/<id>. */
   hostSessionId: string | null;
+  quiet?: boolean;
   doing: string | null; // последнее действие: «Edit · core/live.ts»
   lastReply: string | null;
   lastAt: number | null;

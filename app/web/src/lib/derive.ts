@@ -1,40 +1,79 @@
 // Расчёты поверх снимка. Один источник для острова, мостика и списков: «один счётчик везде».
+import { SENIOR, leadHref, leadName, leadOf } from "../../../core/lead-names.ts";
 import { readingFresh } from "../../../core/quota.ts";
-import type { EngineInfo, EngineLimits, LeadView, Limits, Live, Reading, RunView, Snapshot } from "./types.ts";
+import type { EngineInfo, EngineLimits, LeadView, Limits, Live, Reading, RunView, SessionSummary, Snapshot } from "./types.ts";
 import { dayKey } from "./format.ts";
 
-// ---------- ведущие: Джарвис и помощники ----------
-
-/** Id старшего ведущего — Джарвиса. */
-export const SENIOR = "jarvis";
-/** Чей запуск: у журнала без поля — Джарвиса. */
-export const leadOf = (r: Pick<RunView, "lead">) => r.lead || SENIOR;
-/** Вкладка ведущего: Джарвис — #/, помощник — #/a/<id>; at — шаг разговора. */
-export const leadHref = (id: string, at?: string) => (id === SENIOR ? "#/" : `#/a/${encodeURIComponent(id)}`) + (at ? `?at=${encodeURIComponent(at)}` : "");
-/**
- * Имя ведущего для подписей. Закрытого помощника в снимке нет, а его запуски и карточки ещё могут быть в списке:
- * тогда «закрытый помощник» — честнее, чем приписать их Джарвису. leads null — снимка ещё нет: закрыт ли он, неизвестно.
- */
-export function leadName(id: string, leads: readonly LeadView[] | null): string {
-  return leads?.find((l) => l.id === id)?.name ?? (id === SENIOR ? "Джарвис" : leads ? "закрытый помощник" : "Помощник");
-}
+export { SENIOR, leadHref, leadName, leadOf };
 
 const WEEK = 7 * 24 * 3600e3;
-/** Сессия «ждёт тебя», если её ход завершился не раньше этого срока. Старше — просто открытая вкладка. */
+/** Сессия «закончила ход», если это было не раньше этого срока. Старше — просто открытая вкладка. */
 export const FRESH_TURN = 12 * 3600e3;
 
 /** Запуск ждёт владельца: открыта карточка решения или лист опроса (лист ход не держит и в pending не входит). */
 export const waitsOwner = (r: RunView | null | undefined) => !!r && (r.pending > 0 || !!r.survey);
 
+/**
+ * Кто ждёт владельца — один список и одно число на всех экранах: остров, «Монитор», «От тебя», заголовок вкладки браузера.
+ * Ждёт тот, кто без ответа стоит: открыта карточка решения или лист опроса — у исполнителя, запуска владельца или ведущего.
+ */
+export const decisionsOf = (runs: RunView[] | undefined): RunView[] => (runs ?? []).filter(waitsOwner).sort((a, b) => b.updatedAt - a.updatedAt);
+
+export const programOf = (s: SessionSummary) => s.program ?? "Claude Code";
+export const pinnedFirst = (sessions: SessionSummary[], pinned: ReadonlySet<string>) =>
+  pinned.size ? sessions.filter((s) => pinned.has(s.id)).concat(sessions.filter((s) => !pinned.has(s.id))) : sessions;
+
+export const sessionLabels = { pinned: "Закреплённые", waiting: "Ждут тебя", working: "Работают", finished: "Закончили", earlier: "Раньше" };
+export type SessionGroup = keyof typeof sessionLabels;
+
+/** Сохраняем порядок истории внутри группы. Карточка решения важнее статуса фонового процесса. */
+export function sessionGroups(sessions: SessionSummary[], pinned: ReadonlySet<string>, live: Map<string, Live>, runs: Map<string, RunView>, now: number) {
+  const groups: Record<SessionGroup, SessionSummary[]> = { pinned: [], waiting: [], working: [], finished: [], earlier: [] };
+  for (const s of sessions) {
+    const l = live.get(s.id), r = runs.get(s.id);
+    if (pinned.has(s.id)) groups.pinned.push(s);
+    else if (waitsOwner(r) || r?.status === "waiting" || l?.state === "waiting") groups.waiting.push(s);
+    else if (r?.status === "working" || l?.state === "working") groups.working.push(s);
+    else if ((l?.state === "turn" || r?.status === "idle") && now - (l?.lastAt ?? l?.since ?? r?.updatedAt ?? 0) < FRESH_TURN) groups.finished.push(s);
+    else groups.earlier.push(s);
+  }
+  return groups;
+}
+
+export const questionsOf = (live: Live[] | undefined) => (live ?? []).filter((l) => l.state === "waiting" && !l.runId);
+export const questionText = (l: Live) => l.program ? `Ждёт ответа в ${l.program}` : "Ждёт ответа";
+
+/**
+ * Состояние агентов для острова и «Монитора». waiting — ждут решения или ответа (янтарное число); finished — сессии вне панели,
+ * которые недавно закончили ход: они ничего не держат, поэтому стоят отдельно и в число ждущих не входят; resting — открыты
+ * без движения. working — то же число, что в шапке блока «Агенты».
+ */
 export function liveGroups(live: Live[] | undefined, now: number, runs: RunView[] = []) {
-  const all = live ?? [];
-  const working = all.filter((l) => l.state === "working");
-  // Запуск из панели в простое не «ждёт ответа»: если ему нужно решение, он попадёт в decisions.
-  const waiting = all.filter((l) => l.state === "turn" && !l.runId && now - (l.lastAt ?? l.since) < FRESH_TURN);
-  const resting = all.filter((l) => l.state === "turn" && now - (l.lastAt ?? l.since) >= FRESH_TURN);
-  // Запуски из панели, которые стоят на карточке решения или на листе опроса: это тоже «ждут тебя».
-  const decisions = runs.filter(waitsOwner);
-  return { working, waiting, resting, decisions };
+  const decisions = decisionsOf(runs), questions = questionsOf(live);
+  const turn = (live ?? []).filter((l) => l.state === "turn");
+  const fresh = (l: Live) => now - (l.lastAt ?? l.since) < FRESH_TURN;
+  return {
+    working: agentRows(live, runs).working,
+    decisions, questions, waiting: decisions.length + questions.length,
+    finished: turn.filter((l) => !l.runId && fresh(l)),
+    resting: turn.filter((l) => !fresh(l)),
+  };
+}
+
+/** Чего запуск ждёт от владельца: суть карточки без текста команды (её даёт ядро) или название опроса. */
+export function decisionText(r: Pick<RunView, "pending" | "waitingFor" | "survey">): string {
+  if (r.pending > 0) return `${r.waitingFor || "нужно твоё решение"}${r.pending > 1 ? ` · и ещё ${r.pending - 1}` : ""}`;
+  return r.survey ? `опрос «${r.survey.title}» · ${r.survey.count} вопр.` : "нужно твоё решение";
+}
+
+/**
+ * Где на это ответить. Карточку исполнителя повторяет карточка делегирования — но только в том разговоре, который его
+ * запустил: после пересменки и у запуска, который начал сам владелец, ответить можно лишь на странице запуска.
+ */
+export function answerPlace(r: Pick<RunView, "kind" | "lead" | "pending" | "parentRunId">, leads: readonly LeadView[]): string {
+  if (r.kind === "jarvis") return "ответь в разговоре";
+  const lead = leads.find((l) => l.id === leadOf(r));
+  return r.pending > 0 && r.parentRunId && lead?.runId === r.parentRunId ? "ответь на странице запуска или в чате" : "ответь на странице запуска";
 }
 
 /** Строка блока «Агенты»: запуск панели или работающая сессия десктопа и CLI. */
@@ -58,59 +97,8 @@ export function agentRows(live: Live[] | undefined, runs: RunView[] = []) {
     if (state) rows.push({ key: r.id, state, run: r, live: null });
   }
   for (const l of live ?? []) if (l.state === "working" && !l.runId) rows.push({ key: l.sessionId, state: "working", run: null, live: l });
-  const count = (s: AgentRow["state"]) => rows.filter((x) => x.state === s).length;
+  const count = (s: AgentRow["state"]) => rows.filter((x) => x.state === s && !x.live?.quiet).length;
   return { rows, working: count("working"), waiting: count("waiting"), queued: count("queued") };
-}
-
-/** Событие для системного уведомления, когда вкладка панели не на переднем плане. */
-export interface AwayNews {
-  /** На метку — одно уведомление: card — ждёт клика владельца, done — кто-то закончил. */
-  tag: "card" | "done";
-  /** Проект или «Джарвис». */
-  who: string;
-  title: string;
-  body: string;
-  /** Место панели, которое откроет клик по уведомлению. */
-  href: string;
-}
-
-/**
- * Что случилось между двумя снимками запусков и стоит уведомления: появилась карточка или вопрос, открылся лист опроса,
- * закончила пачка исполнителей ведущего, закончила ход ручная сессия, ведущий (Джарвис или помощник) ответил. В тексте — проект
- * или имя ведущего и суть в нескольких словах: заголовок карточки (waitingFor) без текста команды, вопроса и плана; у листа — его
- * название и число вопросов, без самих вопросов и вариантов; текста отчёта и ответа здесь нет. Ход, который кончился при открытом
- * листе, — не «закончил»: лист появляется, пока запуск ещё работает, а конец хода приходит следующим снимком.
- * Пачка считается у каждого ведущего своя: исполнители Джарвиса не держат молчащей пачку помощника.
- */
-export function awayNews(prev: RunView[], next: RunView[], projectName: (id: string | null) => string, leads: readonly LeadView[] = []): AwayNews[] {
-  const before = new Map(prev.map((r) => [r.id, r]));
-  const out: AwayNews[] = [];
-  // пачку держат работающие и ждущие старта исполнители ведущего, ожидание клика — нет
-  const inBatch = (lead: string) => (r: RunView) => r.kind === "worker" && !!r.parentRunId && leadOf(r) === lead && (r.status === "working" || r.status === "queued");
-  const finished = new Map<string, string[]>();
-  for (const r of next) {
-    const b = before.get(r.id);
-    if (!b) continue;
-    const lead = leadOf(r);
-    const who = r.kind === "jarvis" ? leadName(lead, leads) : projectName(r.projectId);
-    const href = r.kind === "jarvis" ? leadHref(lead) : `#/r/${r.id}`;
-    // карточка исполнителя помощника подписана и его именем: чья это работа, видно из уведомления
-    const whose = r.kind === "worker" && lead !== SENIOR ? `${who} · ${leadName(lead, leads)}` : who;
-    const ended = b.status === "working" && (r.status === "idle" || r.status === "error") && !r.survey;
-    if (r.pending > b.pending) out.push({ tag: "card", who, title: `Нужно твоё решение · ${whose}`, body: r.waitingFor || "открой карточку в панели", href });
-    else if (r.survey && r.survey.id !== b.survey?.id) out.push({ tag: "card", who, title: `Опрос ждёт твоих ответов · ${whose}`, body: `«${r.survey.title}» · ${r.survey.count} вопр.`, href });
-    else if (r.kind === "jarvis" && ended && r.status === "idle")
-      // имя помощника не склоняем и род не угадываем: «<имя>: есть ответ», а не «<имя> ответил»
-      out.push(lead === SENIOR ? { tag: "done", who, title: "Джарвис ответил", body: "Ответ — в разговоре с Джарвисом", href } : { tag: "done", who, title: `${who}: есть ответ`, body: `Ответ — в разговоре с помощником ${who}`, href });
-    else if (r.kind === "worker" && r.parentRunId && ended) finished.set(lead, [...(finished.get(lead) ?? []), who]);
-    else if (r.kind === "worker" && ended) out.push({ tag: "done", who, title: `Сессия закончила ход · ${who}`, body: r.title, href });
-  }
-  for (const [lead, list] of finished) {
-    if (!prev.some(inBatch(lead)) || next.some(inBatch(lead))) continue;
-    const names = [...new Set(list)].join(", ");
-    out.push({ tag: "done", who: names, title: "Исполнители закончили", body: `${names} — отчёт у ${lead === SENIOR ? "Джарвиса" : `помощника ${leadName(lead, leads)}`}`, href: leadHref(lead) });
-  }
-  return out;
 }
 
 // ---------- объявления острова ----------
@@ -143,8 +131,8 @@ export function diffRuns(prev: RunView[], next: RunView[], leads: readonly LeadV
     if (r.pending > b.pending) out.push({ tone: "amber", title: "Нужно твоё решение", detail: name, href, brief: worker && !!r.parentRunId });
     // Лист ход не держит: ход, кончившийся после листа, — ожидание ответов, а не «закончила ход»
     else if (r.survey && r.survey.id !== b.survey?.id) out.push({ tone: "amber", title: "Опрос ждёт твоих ответов", detail: `${name} · «${r.survey.title}»`, href });
-    else if (b.status === "working" && r.status === "idle" && worker && !r.survey) out.push({ tone: "lime", title: "Сессия закончила ход", detail: name, href });
-    else if (b.status !== "error" && r.status === "error") out.push({ tone: "coral", title: "Запуск упал", detail: r.error ?? name, href, brief: worker });
+    else if (!r.long && b.status === "working" && r.status === "idle" && worker && !r.survey) out.push({ tone: "lime", title: "Сессия закончила ход", detail: name, href });
+    else if (!r.long && b.status !== "error" && r.status === "error") out.push({ tone: "coral", title: "Запуск упал", detail: r.error ?? name, href, brief: worker });
   }
   return out;
 }

@@ -4,19 +4,52 @@ import { Bot, ChevronDown, ChevronRight, FilePen, FileText, FolderSearch, Globe,
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { Item, Page, SessionDetail } from "../lib/types.ts";
 import { ago, compact, dayMonth, duration, hhmm, modelName, num, plural, tok } from "../lib/format.ts";
-import { sessionWindow } from "../lib/derive.ts";
+import { post, setUi } from "../lib/control.ts";
+import { questionText, sessionWindow } from "../lib/derive.ts";
+import { onOldPlace } from "../lib/place.ts";
 import { href } from "../lib/router.ts";
 import { useStore } from "../lib/store.ts";
+import { hiddenThoughts, useFeedLevel, useOpenSet } from "../lib/feed.ts";
+import { StepDiffView } from "../ui/Diff.tsx";
+import { StepRow } from "../ui/StepRow.tsx";
+import { FeedLevelButton } from "../ui/PlanPin.tsx";
+import { ThoughtRow } from "../ui/Thought.tsx";
 import { Markdown } from "../ui/Markdown.tsx";
+import { MenuButton, menuProps } from "../ui/ContextMenu.tsx";
 import { ContextField } from "../ui/meters.tsx";
+import { SessionPin } from "./Sessions.tsx";
+import { ResumeButton } from "./ResumeSession.tsx";
 import { LoadError, Reveal, SwapText, ease, useJson, useNow } from "../ui/primitives.tsx";
+
+function ContinueCodex({ id, projectId }: { id: string; projectId: string }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const open = async () => {
+    setBusy(true);
+    setError("");
+    try {
+      const { task } = await post<{ task: string }>(`/api/sessions/${id}/brief`, {});
+      setUi({ newSession: { open: true, projectId, task, codex: true } });
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+  return <div>
+    <button className="btn btn-primary" disabled={busy} onClick={open}>{busy ? "Собираю выжимку…" : "Продолжить"}</button>
+    <p className="field-hint faint">Откроется черновик новой сессии</p>
+    {error && <p role="alert" className="coral">{error}</p>}
+  </div>;
+}
 
 export function SessionPage({ id, at }: { id: string; at?: number }) {
   const version = useStore((s) => s.snap?.sessions.find((x) => x.id === id)?.lastAt ?? 0);
-  const { data: s, error, reload } = useJson<SessionDetail>(`/api/sessions/${id}?v=${version}`);
+  const { data: s, error, reload } = useJson<SessionDetail & { copied?: number }>(`/api/sessions/${id}?v=${version}`);
   const live = useStore((s) => s.snap?.live.find((l) => l.sessionId === id));
   const projectName = useStore((st) => (s ? st.snap?.projects.find((p) => p.id === s.project)?.name : undefined));
-  const window = useStore((s) => s.snap && sessionWindow(id, s.snap));
+  const fallback = useStore((s) => s.snap && sessionWindow(id, s.snap));
+  const window = s?.program ? s.window ?? null : fallback;
   const now = useNow(1000);
   const [focus, setFocus] = useState<number | undefined>(at);
 
@@ -34,6 +67,10 @@ export function SessionPage({ id, at }: { id: string; at?: number }) {
       </div>
     );
 
+  const working = live?.state === "working";
+  const finished = live?.state === "turn" && !!live.program;
+  const liveText = !live ? "" : working ? live.doing ?? "работает" : live.state === "waiting" ? questionText(live) :
+    `${finished ? "Ход завершён" : "твой ход"} · ${ago(live.lastAt ?? live.since, now)}`;
   const topTools = Object.entries(s.tools).sort((a, b) => b[1] - a[1]).slice(0, 8);
   const maxTool = topTools[0]?.[1] ?? 1;
   return (
@@ -48,31 +85,40 @@ export function SessionPage({ id, at }: { id: string; at?: number }) {
           </div>
           <h1 className="page-title session-title">{s.title}</h1>
           <div className="chips-row">
+            <SessionPin s={s} />
             {live && (
-              <span className={`chip ${live.state === "working" ? "chip-lime" : "chip-amber"}`}>
-                <span className={`dot ${live.state === "working" ? "dot-lime is-live" : "dot-amber"}`} style={{ width: 6, height: 6 }} />
-                <SwapText text={live.state === "working" ? (live.doing ?? "работает") : `твой ход · ${ago(live.lastAt ?? live.since, now)}`} />
+              <span className={`chip ${working ? "chip-lime" : finished ? "" : "chip-amber"}`}>
+                <span className={`dot ${working ? "dot-lime is-live" : finished ? "" : "dot-amber"}`} style={{ width: 6, height: 6 }} />
+                <SwapText text={liveText} />
               </span>
             )}
-            <span className="chip">{modelName(s.model)}</span>
+            {s.model && <span className="chip">{modelName(s.model)}</span>}
             {s.startedAt && <span className="chip">начата {dayMonth(s.startedAt)}, {hhmm(s.startedAt)}</span>}
-            {s.startedAt && s.lastAt && <span className="chip">идёт {duration(s.lastAt - s.startedAt)}</span>}
+            {!s.messagesOnly && s.startedAt && s.lastAt && <span className="chip">{s.program ? "длительность" : "идёт"} {duration(s.lastAt - s.startedAt)}</span>}
             {s.gitBranch && s.gitBranch !== "HEAD" && <span className="chip">{s.gitBranch}</span>}
-            {s.version && <span className="chip chip-ghost">Claude Code {s.version}</span>}
+            {!!s.copied && (
+              <span className="chip" data-tip="Разговор начат копией другой сессии. Её ответы, токены и дни здесь не посчитаны">
+                копия: {num(s.copied)} {plural(s.copied, ["ответ", "ответа", "ответов"])} из прошлой сессии
+              </span>
+            )}
+            {s.program && !s.messagesOnly && !live && <span className="chip">{s.turn === "done" ? "Ход завершён" : s.turn === "aborted" ? "Ход прерван" : "Состояние неизвестно"}</span>}
+            {s.version && <span className="chip chip-ghost">{s.program ?? "Claude Code"} {s.version}</span>}
           </div>
         </div>
+        {s.program === "Codex" ? <ContinueCodex key={id} id={id} projectId={s.project} /> :
+          s.program ? <span className="faint">Только чтение</span> : <ResumeButton id={id} version={version} />}
       </Reveal>
 
       {s.lastReply && (
         <Reveal i={1}>
           <section className="card outcome">
-            <span className="pp-label">чем закончилось</span>
+            <span className="pp-label">{s.program ? "последний ответ" : "чем закончилось"}</span>
             <Markdown source={s.lastReply.length > 700 ? s.lastReply.slice(0, 700).replace(/\s+\S*$/, "") + " …" : s.lastReply} />
           </section>
         </Reveal>
       )}
       <div className="grid" style={{ marginTop: s.lastReply ? 16 : 0 }}>
-        <Reveal i={1} className="span-8">
+        {!s.messagesOnly && <Reveal i={1} className="span-8">
           <section className="card">
             <div className="card-head">
               <div className="card-title">
@@ -85,8 +131,8 @@ export function SessionPage({ id, at }: { id: string; at?: number }) {
             </div>
             <ContextCurve curve={s.curve} window={window ?? (s.contextPeak || 1)} onPick={setFocus} />
           </section>
-        </Reveal>
-        <Reveal i={2} className="span-4">
+        </Reveal>}
+        {!s.messagesOnly && <Reveal i={2} className="span-4">
           <section className="card session-side">
             <div className="session-ctx">
               <ContextField tokens={s.context} window={window} />
@@ -109,9 +155,9 @@ export function SessionPage({ id, at }: { id: string; at?: number }) {
               </div>
             )}
           </section>
-        </Reveal>
+        </Reveal>}
         <Reveal i={3} className="span-12">
-          <Transcript id={id} focusAt={focus} version={version} />
+          <Transcript id={id} focusAt={focus} version={version} messagesOnly={s.messagesOnly} />
         </Reveal>
       </div>
     </div>
@@ -206,7 +252,7 @@ function groupItems(items: Item[]): Group[] {
   return out;
 }
 
-function Transcript({ id, focusAt, version }: { id: string; focusAt?: number; version: number }) {
+function Transcript({ id, focusAt, version, messagesOnly }: { id: string; focusAt?: number; version: number; messagesOnly?: boolean }) {
   const [page, setPage] = useState<Page | null>(null);
   const [busy, setBusy] = useState(false);
   /** Сбой помнит свой запрос: «Повторить» делает то, что не вышло, а не первую загрузку поверх раскрытой истории. */
@@ -216,6 +262,8 @@ function Transcript({ id, focusAt, version }: { id: string; focusAt?: number; ve
   const atEnd = page ? page.to === page.total : false;
   const root = useRef<HTMLDivElement>(null);
   const pendingScroll = useRef<number | null>(null);
+  /** Разговор открывается с конца: перехода к месту нет, и человек не вернулся туда, где уже читал. */
+  const toEnd = useRef(!focusAt && !onOldPlace());
 
   const get = useCallback(async (q: string, again: () => void) => {
     setBusy(true);
@@ -266,6 +314,14 @@ function Transcript({ id, focusAt, version }: { id: string; focusAt?: number; ve
 
   useLayoutEffect(() => {
     const i = pendingScroll.current;
+    if (page && toEnd.current) {
+      toEnd.current = false;
+      // Пока лента грузилась, страницу уже прокрутили — человек выбрал место сам
+      const last = i === null && window.scrollY < 8 ? [...(root.current?.querySelectorAll<HTMLElement>("[data-i]") ?? [])].at(-1) : undefined;
+      // Длинный последний ответ читают с начала, короткий виден вместе с концом страницы
+      if (last && last.offsetHeight > window.innerHeight * 0.6) last.scrollIntoView({ block: "start" });
+      else if (last) window.scrollTo({ top: document.documentElement.scrollHeight });
+    }
     if (i === null || !root.current) return;
     pendingScroll.current = null;
     // Блок помечен номером первой строки, искомая может лежать внутри: берём последний блок не дальше цели.
@@ -299,6 +355,7 @@ function Transcript({ id, focusAt, version }: { id: string; focusAt?: number; ve
           {page && <span className="card-meta num">строки {num(page.from + 1)}–{num(page.to)} из {num(page.total)}</span>}
         </div>
         {busy && <span className="card-meta">загружаю…</span>}
+        {!messagesOnly && <FeedLevelButton />}
       </div>
       {failed && <LoadError title="Лента не загрузилась" error={failed.error} onRetry={failed.again} stale={!!page} />}
       {!page && !failed && <div className="skel" style={{ height: 300 }} />}
@@ -316,7 +373,7 @@ function Transcript({ id, focusAt, version }: { id: string; focusAt?: number; ve
           return (
             <div key={`${firstI}-${gi}`} data-i={firstI} className={`tr-block ${lit ? "is-flash" : ""}`}>
               {g.kind === "prompt" && g.item.k === "prompt" && <Prompt text={g.item.text} t={g.item.t} />}
-              {g.kind === "text" && g.item.k === "text" && <Reply text={g.item.text} t={g.item.t} ctx={g.item.ctx} />}
+              {g.kind === "text" && g.item.k === "text" && <Reply text={g.item.text} t={g.item.t} ctx={g.item.ctx} uuid={g.item.uuid} sessionId={id} />}
               {g.kind === "compact" && g.item.k === "compact" && (
                 <div className="tr-compact">
                   <Minimize2 size={13} /> Сжатие контекста{g.item.pre ? ` · было ${tok(g.item.pre)}` : ""}
@@ -352,12 +409,14 @@ function Prompt({ text, t }: { text: string; t: number }) {
   );
 }
 
-function Reply({ text, t, ctx }: { text: string; t: number; ctx?: number }) {
+function Reply({ text, t, ctx, uuid, sessionId }: { text: string; t: number; ctx?: number; uuid?: string; sessionId: string }) {
+  const subject = { runId: "", k: "text" as const, id: uuid ?? String(t), text, ...(uuid ? { branch: () => setUi({ resume: { sessionId, at: uuid, t } }) } : {}) };
   return (
-    <div className="tr-reply" data-sel="msg">
-      <div className="tr-who">
+    <div className="tr-reply" data-sel="msg" {...menuProps("message", subject)}>
+      <div className="tr-who tr-who-menu">
         <span className="lime">Агент</span> · {hhmm(t)}
         {ctx ? <span className="faint"> · контекст {tok(ctx)}</span> : null}
+        <MenuButton kind="message" subject={subject} label="ответ агента" />
       </div>
       <Markdown source={text} />
     </div>
@@ -372,12 +431,14 @@ const TOOL_ICON: Record<string, typeof Wrench> = {
 
 function Steps({ items }: { items: Item[] }) {
   const results = new Map(items.filter((x): x is Extract<Item, { k: "result" }> => x.k === "result").map((r) => [r.id, r]));
-  // Пустые размышления (модель не сохранила текст) не показываем: в них нечего читать.
-  const tools = items.filter((x) => x.k === "tool" || (x.k === "thinking" && x.chars > 0));
-  const [open, setOpen] = useState<string | null>(null);
-  const collapsed = tools.length > 8;
+  const level = useFeedLevel();
+  const full = level === "full";
+  const tools = items.filter((x) => x.k === "tool" || (x.k === "thinking" && level !== "plain"));
+  const [isShown, flip] = useOpenSet(full);
+  const collapsed = tools.length > 8 && !full;
   const [all, setAll] = useState(false);
   const shown = collapsed && !all ? [...tools.slice(0, 3), null, ...tools.slice(-3)] : tools;
+  if (!tools.length) return null;
   return (
     <div className="tr-steps">
       {shown.map((it, idx): ReactNode => {
@@ -385,27 +446,38 @@ function Steps({ items }: { items: Item[] }) {
           return (
             <button key="more" className="tr-step tr-step-more faint" onClick={() => setAll(true)}>
               <ChevronDown size={13} /> ещё {tools.length - 6} {plural(tools.length - 6, ["шаг", "шага", "шагов"])}
+              {hiddenThoughts(tools.slice(3, -3).filter((x) => x.k === "thinking").length)}
             </button>
           );
-        if (it.k === "thinking")
-          return (
-            <div key={`th-${it.i}-${idx}`} className="tr-step faint">
-              <Sparkles size={13} /> размышление · {compact(it.chars)} {plural(it.chars, ["знак", "знака", "знаков"])}
-            </div>
-          );
+        // Сколько думал, транскрипт не хранит: строка без времени
+        if (it.k === "thinking") {
+          const id = `th-${it.i}`;
+          return <ThoughtRow key={`${id}-${idx}`} className="tr-step" text={it.text} open={isShown(id)} onToggle={() => flip(id)} />;
+        }
         if (it.k !== "tool") return null;
         const Icon = TOOL_ICON[it.name] ?? (it.name.startsWith("mcp__") ? Globe : Wrench);
         const r = results.get(it.id);
-        const isOpen = open === it.id;
+        const isOpen = isShown(it.id);
         return (
           <div key={`${it.id}-${idx}`} className={`tr-step-wrap ${isOpen ? "is-open" : ""}`}>
-            <button className="tr-step" onClick={() => setOpen(isOpen ? null : it.id)} disabled={!r}>
-              <Icon size={13} />
-              <span className="tr-tool">{it.name.replace(/^mcp__(.+?)__/, "")}</span>
-              <span className="mono clip faint">{it.target}</span>
+            <StepRow
+              className="tr-step"
+              head={
+                <>
+                  <Icon size={13} />
+                  <span className="tr-tool">{it.name.replace(/^mcp__(.+?)__/, "")}</span>
+                </>
+              }
+              target={it.target}
+              step={it}
+              diff={r?.diff}
+              open={isOpen}
+              onToggle={r ? () => flip(it.id) : undefined}
+            >
               {r?.err && <span className="dot dot-coral" style={{ width: 6, height: 6 }} />}
-            </button>
-            {isOpen && r && (
+            </StepRow>
+            {isOpen && r?.diff && <StepDiffView diff={r.diff} file={it.file} />}
+            {isOpen && r && !r.diff && (
               <motion.pre className="tr-result mono" initial={{ opacity: 0, height: 0 }} animate={{ opacity: 1, height: "auto" }} transition={{ duration: 0.22, ease }}>
                 {r.preview || "(пустой вывод)"}
               </motion.pre>

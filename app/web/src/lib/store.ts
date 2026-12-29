@@ -1,11 +1,16 @@
 // Состояние панели: снимок ядра плюс поток изменений по SSE. Браузер сам переподключается и
 // присылает Last-Event-ID; ядро досылает пропущенное или говорит reset — тогда перечитываем снимок.
 import { useSyncExternalStore } from "react";
-import type { AlarmView, Indexing, LeadView, Limits, Live, MachineView, ProjectSummary, RoleView, RunItem, RunView, SessionSummary, Settings, Snapshot, SystemInfo, TaskLine, UpdatesView } from "./types.ts";
-import { modelsNews, onRunItem, reloadThreads } from "./control.ts";
+import type { ActionRun, AlarmView, Indexing, LeadView, Limits, Live, MachineView, ModelOption, ProjectSummary, RemoteView, RoleView, RunView, SessionSummary, Settings, Snapshot, SystemInfo, TaskLine, UpdatesView } from "./types.ts";
+import { modelsNews, onRunItem, reloadThreads, rereadModels, takeModels } from "./control.ts";
+import type { RunItemEvent } from "./thread.ts";
+import { tabStream, type Frame, type StreamMsg } from "./stream.ts";
 import { modelsBehind } from "./settings.ts";
-import { awayNews, probeNews, queueAnn, diffRuns } from "./derive.ts";
-import { notifyAway } from "./notify.ts";
+import { questionText, probeNews, queueAnn, diffRuns } from "./derive.ts";
+import type { News } from "../../../core/news.ts";
+import { notifyHome, openNotify } from "./notify.ts";
+import { AWAY, checkSession, onGone } from "./away.ts";
+import { onLock } from "./lock.ts";
 import { go } from "./router.ts";
 
 export type Conn = "connecting" | "open" | "down";
@@ -29,9 +34,12 @@ interface State {
   announcements: Announcement[];
   /** Растёт на каждое событие keys: страница «Ключи» перечитывает список. Само событие данных не несёт. */
   keysRev: number;
+  /** Доступ издалека: у каждого устройства свой вид, поэтому в общем снимке его нет. null — ещё не прочитан. */
+  remote: RemoteView | null;
+  remoteError: string | null;
 }
 
-let state: State = { snap: null, conn: "connecting", error: null, announcements: [], keysRev: 0 };
+let state: State = { snap: null, conn: "connecting", error: null, announcements: [], keysRev: 0, remote: null, remoteError: null };
 const subs = new Set<() => void>();
 
 function set(patch: Partial<State>) {
@@ -80,9 +88,11 @@ function diffLive(prev: Live[], next: Live[]) {
     if (l.runId) continue; // у запусков из панели свои объявления (diffRuns), а имя в реестре служебное
     const b = before.get(l.sessionId);
     const name = l.name ?? l.title ?? "Сессия";
-    if (b?.state === "working" && l.state === "turn") {
+    if (l.state === "waiting" && b?.state !== "waiting") {
+      announce({ tone: "amber", title: questionText(l), detail: name, href: `#/s/${l.sessionId}` });
+    } else if (b && b.state !== "turn" && l.state === "turn") {
       announce({ tone: "amber", title: "Твой ход", detail: name, href: `#/s/${l.sessionId}` });
-    } else if (b && b.state === "turn" && l.state === "working") {
+    } else if (b && b.state !== "working" && l.state === "working") {
       announce({ tone: "lime", title: "Агент взялся за работу", detail: name, href: `#/s/${l.sessionId}` });
     } else if (!b && prev.length) {
       announce({ tone: "plain", title: "Новая сессия", detail: name, href: `#/s/${l.sessionId}` });
@@ -99,17 +109,46 @@ function upsertSession(list: SessionSummary[], s: SessionSummary): SessionSummar
 }
 
 let snapRetry: number | null = null;
+/** Номер запроса снимка: из двух запросов в пути верен последний, поздний ответ прежнего не нужен. */
+let snapAsk = 0;
+/** События состояния, пришедшие, пока снимок в пути: лягут поверх него. Состояние приходит целиком, хватает последнего каждого вида. */
+let during: Map<string, Frame> | null = null;
+
 /** Снимок заново. Зовут и настройки после смены папок: проекты и состояние папок приходят только в нём. */
 export async function loadSnapshot(): Promise<void> {
   if (snapRetry) clearTimeout(snapRetry);
   snapRetry = null;
+  const mine = ++snapAsk;
+  during ??= new Map();
   try {
     const r = await fetch("/api/snapshot");
     if (!r.ok) throw new Error(`ядро ответило ${r.status}`);
-    set({ snap: (await r.json()) as Snapshot, error: null });
+    const snap = (await r.json()) as Snapshot;
+    if (mine !== snapAsk) return;
+    const late = [...during.values()];
+    during = null;
+    set({ snap, error: null });
+    // Без объявлений: их дали эти же события, когда пришли
+    for (const f of late) if (Number(f.id) > snap.seq) STATE[f.type]!(JSON.parse(f.data), true);
   } catch (e) {
+    if (mine !== snapAsk) return;
     set({ error: (e as Error).message || "нет связи" });
     snapRetry ??= window.setTimeout(loadSnapshot, 3000);
+  }
+}
+
+/** Доступ издалека: ответ на кнопку или перечитанный. */
+export const setRemote = (remote: RemoteView): void => set({ remote, remoteError: null });
+let remoteAsk = 0;
+export async function loadRemote(): Promise<void> {
+  const mine = ++remoteAsk;
+  try {
+    const r = await fetch("/api/remote", { headers: { "x-jarvis": "1" } });
+    const j = (await r.json().catch(() => ({}))) as RemoteView & { error?: string };
+    if (!r.ok) throw new Error(r.status === 404 ? "Перезапусти ядро, чтобы увидеть доступ издалека" : (j.error ?? `ядро ответило ${r.status}`));
+    if (mine === remoteAsk) setRemote(j);
+  } catch (e) {
+    if (mine === remoteAsk) set({ remoteError: e instanceof TypeError ? "Нет связи с ядром" : (e as Error).message });
   }
 }
 
@@ -119,89 +158,88 @@ export function retrySnapshot() {
   void loadSnapshot();
 }
 
-let es: EventSource | null = null;
-let lastId = "";
-let lastSeen = Date.now();
-let retry: number | null = null;
-const SILENCE = 25e3; // ядро шлёт ping раз в 10 с; тишина дольше — связь потеряна
+// Набор программ приходит настройками, а кто на чём работает — ролями; порядок событий — дело ядра
+const checkModels = () => modelsNews((models) => modelsBehind(state.snap?.roles ?? [], state.snap?.settings?.engineList ?? [], models));
 
+/** События, которые меняют снимок. replay — событие ложится поверх только что пришедшего снимка: объявление уже было. */
+const STATE: Record<string, (d: any, replay: boolean) => void> = {
+  live: (live: Live[], replay) => {
+    if (state.snap && !replay) diffLive(state.snap.live, live);
+    patchSnap({ live });
+  },
+  session: (s: SessionSummary) => state.snap && patchSnap({ sessions: upsertSession(state.snap.sessions, s) }),
+  limits: (limits: Limits) => patchSnap({ limits }),
+  projects: (projects: ProjectSummary[]) => patchSnap({ projects }),
+  index: (indexing: Indexing) => patchSnap({ indexing }),
+  runs: (runs: RunView[], replay) => {
+    if (state.snap && !replay) diffRuns(state.snap.runs, runs, state.snap.leads).forEach(announce);
+    patchSnap({ runs });
+  },
+  leads: (leads: LeadView[]) => patchSnap({ leads }),
+  alarms: (alarms: AlarmView[]) => patchSnap({ alarms }),
+  machine: (machine: MachineView) => patchSnap({ machine }),
+  tasks: (tasks: TaskLine[]) => patchSnap({ tasks }),
+  settings: (settings: Settings) => (patchSnap({ settings }), checkModels()),
+  roles: (roles: RoleView[]) => (patchSnap({ roles }), checkModels()),
+  updates: (updates: UpdatesView) => patchSnap({ updates }),
+  actions: (actions: ActionRun[]) => patchSnap({ actions }),
+  system: (system: SystemInfo) => patchSnap({ system }),
+};
+/** Остальные события: снимок их не несёт. */
+const OTHER: Record<string, (d: any) => void> = {
+  reset: () => void loadSnapshot(),
+  "run-item": (p: RunItemEvent) => onRunItem(p),
+  models: (list: ModelOption[]) => takeModels(list),
+  keys: () => set({ keysRev: state.keysRev + 1 }),
+  remote: () => void loadRemote(),
+  navigate: ({ href }: { href: string }) => go(href),
+  notice: (n: Omit<Announcement, "id">) => announce(n),
+  news: (n: News) => notifyHome(n),
+};
+
+let started = false;
 export function start() {
-  if (es) return;
-  loadSnapshot();
-  connect();
-  // Сторож: прокси может держать мёртвое соединение открытым, и onerror не придёт.
-  setInterval(() => {
-    if (Date.now() - lastSeen > SILENCE) {
-      set({ conn: "down" });
-      connect();
-    }
-  }, 5e3);
+  if (started) return;
+  started = true;
+  // Поток — раньше снимка: что случилось после него, придёт событием
+  const stream = tabStream(onStream, reread);
+  onGone(stream.close);
+  onLock(stream.pause, stream.resume);
+  void loadSnapshot();
+  void loadRemote();
+  openNotify();
 }
 
-function connect() {
-  es?.close();
-  lastSeen = Date.now();
-  es = new EventSource(`/api/events${lastId ? `?since=${lastId}` : ""}`);
-  es.onopen = () => {
-    const wasDown = state.conn === "down";
-    lastSeen = Date.now();
-    set({ conn: "open" });
-    if (wasDown) {
-      loadSnapshot();
-      reloadThreads();
-    }
-  };
-  es.onerror = () => {
-    set({ conn: "down" });
-    // Ответ не 200 (ядро лежит за прокси) закрывает EventSource навсегда — переподключаемся сами.
-    if (es?.readyState === EventSource.CLOSED && !retry) {
-      retry = window.setTimeout(() => {
-        retry = null;
-        connect();
-      }, 2000);
-    }
-  };
-  const on = <T,>(type: string, fn: (d: T) => void) =>
-    es!.addEventListener(type, (e) => {
-      const me = e as MessageEvent;
-      lastSeen = Date.now();
-      if (me.lastEventId) lastId = me.lastEventId;
-      fn(JSON.parse(me.data) as T);
-    });
-  on<object>("ping", () => {
-    if (state.conn !== "open") set({ conn: "open" });
-  });
-  on<Live[]>("live", (live) => {
-    if (state.snap) diffLive(state.snap.live, live);
-    patchSnap({ live });
-  });
-  on<SessionSummary>("session", (s) => state.snap && patchSnap({ sessions: upsertSession(state.snap.sessions, s) }));
-  on<Limits>("limits", (limits) => patchSnap({ limits }));
-  on<ProjectSummary[]>("projects", (projects) => patchSnap({ projects }));
-  on<Indexing>("index", (indexing) => patchSnap({ indexing }));
-  on<object>("reset", () => loadSnapshot());
-  on<RunView[]>("runs", (runs) => {
-    if (state.snap) {
-      const { projects, leads } = state.snap;
-      diffRuns(state.snap.runs, runs, leads).forEach(announce);
-      notifyAway(awayNews(state.snap.runs, runs, (id) => projects.find((p) => p.id === id)?.name ?? "проект", leads));
-    }
-    patchSnap({ runs });
-  });
-  on<LeadView[]>("leads", (leads) => patchSnap({ leads }));
-  on<AlarmView[]>("alarms", (alarms) => patchSnap({ alarms }));
-  on<MachineView>("machine", (machine) => patchSnap({ machine }));
-  on<{ runId: string; rev: number; item: RunItem }>("run-item", (p) => onRunItem(p));
-  on<TaskLine[]>("tasks", (tasks) => patchSnap({ tasks }));
-  // Набор программ приходит настройками, а кто на чём работает — ролями; порядок событий — дело ядра
-  const checkModels = () => modelsNews((models) => modelsBehind(state.snap?.roles ?? [], state.snap?.settings?.engineList ?? [], models));
-  on<Settings>("settings", (settings) => (patchSnap({ settings }), checkModels()));
-  on<RoleView[]>("roles", (roles) => (patchSnap({ roles }), checkModels()));
-  on<UpdatesView>("updates", (updates) => patchSnap({ updates }));
-  on<SystemInfo>("system", (system) => patchSnap({ system }));
-  on<object>("keys", () => set({ keysRev: state.keysRev + 1 }));
-  on<{ href: string }>("navigate", ({ href }) => go(href));
-  on<Omit<Announcement, "id">>("notice", (n) => announce(n));
+/** Что-то могло пройти мимо: и снимок, и открытые ленты — заново. */
+function reread() {
+  void loadSnapshot();
+  void loadRemote();
+  reloadThreads();
+  rereadModels();
+}
+
+function onStream(m: StreamMsg) {
+  if (m.k === "ev") return onEvent(m);
+  // Поток рвётся и от обрыва, и от отзыва: что из двух, скажет отдельный запрос
+  if (AWAY && m.k === "down") void checkSession();
+  if (m.k === "alive" || m.k === state.conn) return;
+  const back = m.k === "open" && state.conn === "down";
+  set({ conn: m.k });
+  if (back) reread();
+}
+
+function onEvent(f: Frame) {
+  const apply = STATE[f.type];
+  if (!apply) return OTHER[f.type]?.(JSON.parse(f.data));
+  if (during) {
+    // Состояние целиком — последнее своего вида; сессии приходят по одной
+    const key = f.type === "session" ? `session ${(JSON.parse(f.data) as SessionSummary).id}` : f.type;
+    during.delete(key);
+    during.set(key, f);
+  }
+  // Снимок уже новее этого события
+  if (state.snap && f.id && Number(f.id) <= state.snap.seq) return;
+  apply(JSON.parse(f.data), false);
 }
 
 /**

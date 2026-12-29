@@ -1,16 +1,32 @@
-// Инкрементальный индекс истории Claude Code: ~/.claude/projects/<ключ>/<sessionId>.jsonl.
-// Читает потоком по байтам, до JSON.parse отсеивает строки поиском подстроки, дочитывает выросшие файлы
-// с запомненного смещения. Субагентов только считает: их транскрипты (85% объёма) не разбирает.
+// Общий инкрементальный индекс JSONL. Формат строки и расположение файлов задаёт источник.
+import { createZstdDecompress } from "node:zlib";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
 import { paths } from "./paths.ts";
+
+import { claudeHistory } from "./history-claude.ts";
+import { sourceFiles, sourceFor, sources, type HistorySource, type SessionInfo } from "./history-sources.ts";
+export { promptText, contextOf } from "./history-claude.ts";
 
 export type Tokens = { input: number; output: number; cacheRead: number; cacheWrite: number };
 /** Точка кривой контекста: время и размер запроса в токенах (input + cache read + cache write). */
 export type CurvePoint = [number, number];
 
 export interface SessionRecord {
+  program?: string;
+  messagesOnly?: boolean;
+  /** В старом кэше cwd=null скрывает список папок, который ещё не проверяли на запуски консультанта. */
+  workspacesChecked?: true;
+  archived?: boolean;
+  /** Источник с явным родителем ветки и устойчивыми идентификаторами ходов. */
+  forkOf?: string;
+  forkAt?: number; // граница унаследованной истории в файле родителя
+  inherited?: Tokens | null;
+  turnIds?: string[];
+  window?: number;
+  turn?: { state: "working" | "waiting" | "done" | "aborted"; since: number; id?: string };
+  pulses?: import("./live.ts").Pulse[];
   id: string;
   file: string;
   projectKey: string; // имя папки в ~/.claude/projects
@@ -47,29 +63,33 @@ export interface SessionRecord {
   hours: Record<string, number>;
   costUSD: number | null;
   subagents: number;
+  /** Когда файл появился: из двух сессий с общими ответами исходная — та, чей файл старше. */
+  bornMs: number;
+  /** Хвосты message.id всех ответов подряд, по ID_TAIL знаков: по ним узнаётся копия сессии. */
+  ids: string;
+  /** Промптов после последнего ответа: чей это промпт — свой или скопированный, — видно только по ответу. */
+  asked: number;
+  /** Сессия — копия: из каких она сессий, сколько ответов в ней чужих и до какого времени они идут. В счёте записи их нет. */
+  copied: { of: string[]; replies: number; until: number } | null;
 }
 
-const INDEX_VERSION = 7;
+/**
+ * Поднимать, только когда прежняя запись неверна или без нового поля нельзя: каждый подъём перечитывает всю историю, а это
+ * гигабайты. Полю, которому хватает значения по умолчанию (emptyRecord), новая версия не нужна.
+ */
+export const INDEX_VERSION = 8;
+/** Случайных знаков в конце message.id: на сотни тысяч ответов совпадений не бывает. */
+export const ID_TAIL = 8;
 /** Не чаще раза в 5 минут: индекс — кэш транскриптов, потерянное при падении дочитается заново. */
 const SAVE_DELAY_MS = 5 * 60e3;
+/** Как часто пересборка сохраняет сделанное: погасили ядро посередине — следующее продолжит, а не начнёт сначала. */
+const KEEP_MS = 30e3;
+/** Сессии новее пересобираются без пауз. */
+const REST_AFTER_MS = 86400e3;
 const CURVE_MAX = 360;
-const HOURS_KEEP_DAYS = 3;
+export const HOURS_KEEP_DAYS = 3;
 const CHUNK = 1 << 20;
 const NL = 10;
-
-const M = {
-  assistant: Buffer.from('"type":"assistant"'),
-  user: Buffer.from('"type":"user"'),
-  toolUseId: Buffer.from('"tool_use_id"'),
-  isMeta: Buffer.from('"isMeta":true'),
-  sidechain: Buffer.from('"isSidechain":true'),
-  customTitle: Buffer.from('"type":"custom-title"'),
-  agentName: Buffer.from('"type":"agent-name"'),
-  aiTitle: Buffer.from('"type":"ai-title"'),
-  summary: Buffer.from('"type":"summary"'),
-  cost: Buffer.from('"type":"cost-state"'),
-  compact: Buffer.from('"subtype":"compact_boundary"'),
-};
 
 function emptyRecord(id: string, file: string, projectKey: string): SessionRecord {
   return {
@@ -80,6 +100,7 @@ function emptyRecord(id: string, file: string, projectKey: string): SessionRecor
     tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     model: null, models: {}, context: 0, contextPeak: 0, curve: [], compactions: 0,
     tools: {}, days: {}, hours: {}, costUSD: null, subagents: 0,
+    bornMs: 0, ids: "", asked: 0, copied: null,
   };
 }
 
@@ -97,43 +118,7 @@ export function dayKey(t: number): string {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 }
 
-/** Текст промпта пользователя без служебных обёрток. Пустая строка — не промпт. */
-export function promptText(content: unknown): string {
-  let s = "";
-  if (typeof content === "string") s = content;
-  else if (Array.isArray(content)) {
-    for (const c of content) if (c && typeof c === "object" && (c as { type?: string }).type === "text") s += (c as { text?: string }).text ?? "";
-  }
-  if (!s) return "";
-  const cmd = s.match(/<command-name>([^<]*)<\/command-name>/);
-  if (cmd) {
-    const args = s.match(/<command-args>([\s\S]*?)<\/command-args>/)?.[1]?.trim() ?? "";
-    return `${cmd[1]!.trim()} ${args}`.trim().slice(0, 400);
-  }
-  // Служебные блоки целиком (до своего закрывающего тега), затем — обёртки без содержимого.
-  // Вставленный текст (<pasted_content>) — часть промпта: снимаем только теги.
-  s = s
-    .replace(/<(system-reminder|local-command-[a-z-]+|bash-[a-z-]+|task-notification|side-sessions-event|ci-monitor-event)\b[^>]*>[\s\S]*?<\/\1>/g, "")
-    .replace(/<\/?[a-z_-]+[^>]*>/g, "")
-    .trim();
-  if (!s || s.startsWith("[Request interrupted") || s.startsWith("Caveat:")) return "";
-  return s.replace(/\s+/g, " ").slice(0, 400);
-}
-
-function touch(rec: SessionRecord, t: number) {
-  if (!Number.isFinite(t)) return;
-  if (rec.startedAt === null || t < rec.startedAt) rec.startedAt = t;
-  if (rec.lastAt === null || t > rec.lastAt) rec.lastAt = t;
-}
-
-function envelope(rec: SessionRecord, o: Record<string, unknown>) {
-  if (typeof o.cwd === "string") rec.cwd = o.cwd;
-  if (typeof o.gitBranch === "string" && o.gitBranch) rec.gitBranch = o.gitBranch;
-  if (typeof o.version === "string") rec.version = o.version;
-  if (typeof o.entrypoint === "string") rec.entrypoint = o.entrypoint;
-}
-
-function pushCurve(rec: SessionRecord, p: CurvePoint) {
+export function pushCurve(rec: SessionRecord, p: CurvePoint) {
   rec.curve.push(p);
   if (rec.curve.length > CURVE_MAX) {
     // Прореживание пар с сохранением пика: кривая не теряет максимумы перед сжатием.
@@ -146,162 +131,65 @@ function pushCurve(rec: SessionRecord, p: CurvePoint) {
   }
 }
 
-type Json = Record<string, any>;
-
 /**
- * Размер контекста по usage ответа. Если в ходе был вызов советника, верхний usage складывает
- * несколько запросов основной модели (проверено: 288K + 289K = «577K»). Реальный контекст —
- * последняя итерация типа message.
+ * Строки файла с байта start: поток кусками, пустые пропускаются. Неполную последнюю строку оставляет на следующий раз,
+ * ответ — байт, до которого файл разобран. Строка живёт до возврата из onLine: буфер переиспользуется. onLine вернул
+ * false — чтение кончено.
  */
-export function contextOf(u: Json | undefined): number {
-  if (!u) return 0;
-  const its = Array.isArray(u.iterations) ? (u.iterations as Json[]).filter((i) => i?.type === "message") : [];
-  const src = its.length > 1 ? its.at(-1)! : u;
-  return (src.input_tokens ?? 0) + (src.cache_read_input_tokens ?? 0) + (src.cache_creation_input_tokens ?? 0);
-}
-
-function onAssistant(rec: SessionRecord, o: Json) {
-  const m = o.message as Json | undefined;
-  if (!m) return;
-  const t = Date.parse(o.timestamp);
-  touch(rec, t);
-  envelope(rec, o);
-  if (Array.isArray(m.content)) {
-    for (const c of m.content) {
-      if (c?.type === "tool_use" && typeof c.name === "string") rec.tools[c.name] = (rec.tools[c.name] ?? 0) + 1;
-      else if (c?.type === "text" && typeof c.text === "string" && c.text.trim().length > 20) rec.lastReply = c.text.trim().slice(0, 1200);
+export async function eachLine(file: string, start: number, onLine: (line: Buffer, at: number) => boolean | void): Promise<number> {
+  let pos = start, lineAt = start;
+  let parts: Buffer[] = [];
+  function consume(chunk: Buffer) {
+    let ls = 0;
+    for (let nl = chunk.indexOf(NL); nl !== -1; nl = chunk.indexOf(NL, ls)) {
+      const end = chunk.subarray(ls, nl);
+      const line = parts.length ? Buffer.concat([...parts, end]) : end;
+      parts = [];
+      const at = lineAt;
+      ls = nl + 1;
+      lineAt = pos + ls;
+      if (line.length && onLine(line, at) === false) return false;
     }
+    if (ls < chunk.length) parts.push(Buffer.from(chunk.subarray(ls))); // буфер переиспользуется — копия обязательна
+    pos += chunk.length;
+    return true;
   }
-  // Каждый блок ответа пишется отдельной строкой с тем же message.id и тем же usage.
-  const id = (m.id as string | undefined) ?? (o.requestId as string | undefined) ?? null;
-  if (id !== null && id === rec.lastMsgId) return;
-  rec.lastMsgId = id;
-  if (o.isApiErrorMessage || m.model === "<synthetic>") return;
-  if (typeof m.model === "string") {
-    rec.model = m.model;
-    rec.models[m.model] = (rec.models[m.model] ?? 0) + 1;
+  if (file.endsWith(".zst")) {
+    if (start) throw new Error("Сжатый журнал читается с начала");
+    // Не pipeline: выход из чтения раньше конца он отдаёт как AbortError и прячет за ним ошибку самого onLine
+    const packed = fs.createReadStream(file);
+    const plain = createZstdDecompress();
+    packed.on("error", (e) => plain.destroy(e));
+    try {
+      for await (const chunk of packed.pipe(plain)) if (!consume(chunk)) break;
+    } finally {
+      packed.destroy();
+    }
+    return lineAt;
   }
-  const u = m.usage as Json | undefined;
-  if (u) {
-    const input = u.input_tokens ?? 0, cacheRead = u.cache_read_input_tokens ?? 0, cacheWrite = u.cache_creation_input_tokens ?? 0;
-    rec.tokens.input += input;
-    rec.tokens.output += u.output_tokens ?? 0;
-    rec.tokens.cacheRead += cacheRead;
-    rec.tokens.cacheWrite += cacheWrite;
-    const ctx = contextOf(u);
-    if (ctx > 0) {
-      rec.context = ctx;
-      if (ctx > rec.contextPeak) rec.contextPeak = ctx;
-      if (Number.isFinite(t)) pushCurve(rec, [t, ctx]);
-    }
-  }
-  rec.replies++;
-  if (Number.isFinite(t)) {
-    const k = dayKey(t);
-    rec.days[k] = (rec.days[k] ?? 0) + 1;
-    if (Date.now() - t < HOURS_KEEP_DAYS * 86400e3) {
-      const h = hourKey(t);
-      rec.hours[h] = (rec.hours[h] ?? 0) + 1;
-    }
-  }
-}
-
-function onUser(rec: SessionRecord, o: Json) {
-  const t = Date.parse(o.timestamp);
-  touch(rec, t);
-  envelope(rec, o);
-  const text = promptText(o.message?.content);
-  if (!text) return;
-  rec.prompts++;
-  if (!rec.firstPrompt) rec.firstPrompt = text;
-  rec.lastPrompt = text;
-}
-
-function handleLine(rec: SessionRecord, line: Buffer) {
-  if (line.includes(M.sidechain)) return;
-  try {
-    if (line.includes(M.assistant)) {
-      const o = JSON.parse(line.toString("utf8")) as Json;
-      if (o.type === "assistant") onAssistant(rec, o);
-      return;
-    }
-    if (line.includes(M.user)) {
-      if (line.includes(M.toolUseId) || line.includes(M.isMeta)) return;
-      const o = JSON.parse(line.toString("utf8")) as Json;
-      if (o.type === "user") onUser(rec, o);
-      return;
-    }
-    if (line.length > 65536) return;
-    if (line.includes(M.customTitle)) rec.customTitle = String(JSON.parse(line.toString("utf8")).customTitle ?? "") || rec.customTitle;
-    else if (line.includes(M.agentName)) {
-      const o = JSON.parse(line.toString("utf8")) as Json;
-      rec.agentName = String(o.agentName ?? o.name ?? "") || rec.agentName;
-    } else if (line.includes(M.aiTitle)) rec.aiTitle = String(JSON.parse(line.toString("utf8")).aiTitle ?? "") || rec.aiTitle;
-    else if (line.includes(M.summary)) rec.summary = String(JSON.parse(line.toString("utf8")).summary ?? "") || rec.summary;
-    else if (line.includes(M.cost)) {
-      const v = JSON.parse(line.toString("utf8")).totalCostUSD;
-      if (typeof v === "number") rec.costUSD = v;
-    } else if (line.includes(M.compact)) {
-      const o = JSON.parse(line.toString("utf8")) as Json;
-      if (o.subtype === "compact_boundary") {
-        rec.compactions++;
-        const t = Date.parse(o.timestamp);
-        if (Number.isFinite(t)) pushCurve(rec, [t, 0]);
-      }
-    }
-  } catch {
-    // Битая или обрезанная строка: пропускаем, формат меняется от версии к версии.
-  }
-}
-
-/** Разбирает файл с байта start до конца; неполную последнюю строку оставляет на следующий раз. */
-async function parseFrom(rec: SessionRecord, start: number): Promise<void> {
-  const fh = await fsp.open(rec.file, "r");
+  const fh = await fsp.open(file, "r");
   try {
     const buf = Buffer.allocUnsafe(CHUNK);
-    let pos = start;
-    let parts: Buffer[] = [];
-    let partsLen = 0;
     for (;;) {
       const { bytesRead } = await fh.read(buf, 0, CHUNK, pos);
-      if (bytesRead === 0) break;
-      pos += bytesRead;
-      const chunk = buf.subarray(0, bytesRead);
-      let ls = 0;
-      for (;;) {
-        const nl = chunk.indexOf(NL, ls);
-        if (nl === -1) break;
-        if (partsLen > 0) {
-          parts.push(chunk.subarray(ls, nl));
-          handleLine(rec, Buffer.concat(parts));
-          parts = [];
-          partsLen = 0;
-        } else if (nl > ls) handleLine(rec, chunk.subarray(ls, nl));
-        ls = nl + 1;
-      }
-      if (ls < chunk.length) {
-        const rest = Buffer.from(chunk.subarray(ls)); // буфер переиспользуется — копия обязательна
-        parts.push(rest);
-        partsLen += rest.length;
-      }
+      if (!bytesRead || !consume(buf.subarray(0, bytesRead))) return lineAt;
     }
-    rec.offset = pos - partsLen;
-    pruneHours(rec);
   } finally {
     await fh.close();
   }
 }
 
-async function countSubagents(rec: SessionRecord): Promise<number> {
-  try {
-    const dir = path.join(path.dirname(rec.file), rec.id, "subagents");
-    return (await fsp.readdir(dir)).filter((f) => f.startsWith("agent-") && f.endsWith(".jsonl")).length;
-  } catch {
-    return 0;
-  }
+async function parseFrom(rec: SessionRecord, start: number, source: HistorySource, alien?: ReadonlySet<string>): Promise<void> {
+  rec.offset = await eachLine(rec.file, start, (line) => source.index(rec, line, alien));
+  pruneHours(rec);
 }
 
-async function byteAt(file: string, pos: number): Promise<number> {
+/** Хвосты message.id по одному. */
+function* tails(ids: string): Generator<string> {
+  for (let i = 0; i < ids.length; i += ID_TAIL) yield ids.slice(i, i + ID_TAIL);
+}
+
+export async function byteAt(file: string, pos: number): Promise<number> {
   const fh = await fsp.open(file, "r");
   try {
     const b = Buffer.alloc(1);
@@ -313,33 +201,109 @@ async function byteAt(file: string, pos: number): Promise<number> {
 }
 
 export interface ScanResult {
+  /** Все найденные файлы, в том числе занятые. При ошибке обхода нельзя судить об удалении закреплений. */
+  present: ReadonlySet<string> | null;
   changed: SessionRecord[];
   removed: string[];
   ms: number;
 }
 
+const strings = (v: unknown): v is string[] => Array.isArray(v) && v.every((x) => typeof x === "string");
+const counters = (v: unknown) => !!v && typeof v === "object" && !Array.isArray(v) && Object.values(v).every(Number.isFinite);
+
+/** Проверяем весь снимок до показа. И список проектов, и первый ответ панели используют поля записи без подстраховки. */
+function validRecord(r: SessionRecord, list: HistorySource[]): boolean {
+  if (!r || typeof r.id !== "string" || !r.id || typeof r.file !== "string" || typeof r.projectKey !== "string") return false;
+  const source = sourceFor(r.file, list);
+  if (!source || source.id(path.relative(source.root, r.file)) !== r.id || (source.accept && !source.accept(r))) return false;
+  if (r.archived !== undefined && typeof r.archived !== "boolean") return false;
+  if (r.program !== undefined && typeof r.program !== "string") return false;
+  if (r.messagesOnly !== undefined && typeof r.messagesOnly !== "boolean") return false;
+  if (r.workspacesChecked !== undefined && r.workspacesChecked !== true) return false;
+  if (r.forkOf !== undefined && typeof r.forkOf !== "string") return false;
+  if (r.forkAt !== undefined && (!Number.isSafeInteger(r.forkAt) || r.forkAt <= 0)) return false;
+  if (r.inherited != null && ![r.inherited.input, r.inherited.output, r.inherited.cacheRead, r.inherited.cacheWrite].every(Number.isFinite)) return false;
+  if (r.turnIds !== undefined && !strings(r.turnIds)) return false;
+  if (r.window !== undefined && !Number.isFinite(r.window)) return false;
+  if (r.turn !== undefined && (!r.turn || !["working", "waiting", "done", "aborted"].includes(r.turn.state) ||
+    !Number.isFinite(r.turn.since) || (r.turn.id !== undefined && typeof r.turn.id !== "string"))) return false;
+  if (r.pulses !== undefined && (!Array.isArray(r.pulses) || !r.pulses.every((p) =>
+    p && Number.isFinite(p.t) && typeof p.label === "string" && ["tool", "reply", "prompt"].includes(p.k)))) return false;
+  return [r.lastMsgId, r.cwd, r.gitBranch, r.version, r.entrypoint, r.customTitle, r.agentName, r.aiTitle, r.summary,
+    r.firstPrompt, r.lastPrompt, r.lastReply, r.model].every((v) => v === null || typeof v === "string") &&
+    [r.startedAt, r.lastAt, r.costUSD].every((v) => v === null || Number.isFinite(v)) &&
+    [r.size, r.mtimeMs, r.offset, r.prompts, r.replies, r.context, r.contextPeak, r.compactions, r.subagents, r.bornMs, r.asked,
+      r.tokens?.input, r.tokens?.output, r.tokens?.cacheRead, r.tokens?.cacheWrite].every(Number.isFinite) &&
+    Number.isSafeInteger(r.offset) && r.offset >= 0 && typeof r.ids === "string" &&
+    [r.days, r.hours, r.models, r.tools].every(counters) &&
+    Array.isArray(r.curve) && r.curve.every((p) => Array.isArray(p) && p.length === 2 && p.every(Number.isFinite)) &&
+    (r.copied === null || (strings(r.copied?.of) && Number.isFinite(r.copied.replies) && Number.isFinite(r.copied.until)));
+}
+
 export class HistoryIndex {
   records = new Map<string, SessionRecord>(); // ключ — id сессии
+  private skipped = new Map<string, string>();
   private dirty = false;
+  /** Кэша этой версии не было, и полный проход ещё не прошёл: сверять копии не с чем. */
+  private partial = false;
+  /** Полный проход сверяет копии: точечное обновление в это время их не трогает. */
+  private scans = 0;
+  /** Сессии, про которые ещё не решено, копия ли это: разобраны с начала файла и не сверены с остальными. */
+  private unsure = new Set<string>();
+  /** Ответы исходных сессий у копий, найденных в этой жизни ядра: начало копии может дописываться не за один раз. */
+  private alien = new Map<string, ReadonlySet<string>>();
   private chain: Promise<unknown> = Promise.resolve();
   private saveTimer: NodeJS.Timeout | null = null;
 
+  private saving: Promise<void> = Promise.resolve();
   private cacheFile: string;
-  private root: string;
+  readonly sources: HistorySource[];
 
-  /** cacheFile, root — подмена в проверках; ядро пишет кэш в %LOCALAPPDATA%\Jarvis и читает ~/.claude/projects. */
-  constructor(cacheFile = path.join(paths.data, `index-v${INDEX_VERSION}.json`), root = paths.projects) {
+  /** Для проверок можно подменить набор источников или передать каталог Claude. */
+  constructor(cacheFile = path.join(paths.data, `index-v${INDEX_VERSION}.json`), root: string | HistorySource[] = sources) {
     this.cacheFile = cacheFile;
-    this.root = root;
+    this.sources = typeof root === "string" ? [claudeHistory(root)] : root;
   }
 
   async load(): Promise<void> {
-    try {
-      const raw = JSON.parse(await fsp.readFile(this.cacheFile, "utf8")) as { records: SessionRecord[] };
-      for (const r of raw.records) this.records.set(r.id, r);
-    } catch {
-      // Кэша нет или он старой версии — соберём заново.
+    this.partial = true;
+    for (const version of [INDEX_VERSION, INDEX_VERSION - 1]) {
+      const current = version === INDEX_VERSION;
+      const file = this.cacheFile.replace(`-v${INDEX_VERSION}.`, `-v${version}.`);
+      if (!current && file === this.cacheFile) break;
+      try {
+        const raw = JSON.parse(await fsp.readFile(file, "utf8")) as { version: number; records: SessionRecord[]; partial?: boolean; unsure?: string[] };
+        if (raw?.version !== version || !Array.isArray(raw.records) ||
+          (raw.partial !== undefined && typeof raw.partial !== "boolean") ||
+          (raw.unsure !== undefined && !strings(raw.unsure))) continue;
+        // Прежний формат без полей сверки: показываем до фонового прохода, mtimeMs 0 заставит прочитать заново.
+        const records = current ? raw.records : raw.records.map((r) => ({ ...r, bornMs: 0, ids: "", asked: 0, copied: null, mtimeMs: 0, offset: 0 }));
+        if (!records.every((r) => validRecord(r, this.sources))) continue;
+        const ids = new Set(records.map((r) => r.id));
+        if (ids.size !== records.length) continue;
+        const restore = new Map(this.sources.map((s) => [s, s.restore?.()]));
+        for (const r of records) {
+          const source = sourceFor(r.file, this.sources)!;
+          if (restore.get(source)?.(r) === false) {
+            this.dirty = true;
+            continue;
+          }
+          if (source.stale?.(r)) r.mtimeMs = r.offset = 0;
+          this.records.set(r.id, r);
+        }
+        this.unsure = new Set(raw.unsure ?? ids);
+        this.partial = !current || !!raw.partial || records.some((r) => !r.mtimeMs);
+        return;
+      } catch {
+        // Нет файла или не JSON. Если прошлой версии тоже нет, начнём с пустого индекса.
+      }
     }
+  }
+
+  /** Что досчитывает первый проход: first — истории ещё не видно, renew — видна прежняя, пока считается новая; null — всё на месте. */
+  get building(): "first" | "renew" | null {
+    if (!this.partial) return null;
+    return [...this.records.values()].some((r) => !r.mtimeMs) ? "renew" : "first";
   }
 
   /**
@@ -357,16 +321,25 @@ export class HistoryIndex {
     this.saveTimer.unref();
   }
 
-  /** Записать сейчас, если есть изменения; отложенная запись при этом снимается. */
-  async save(): Promise<void> {
+  /**
+   * Записать сейчас, если есть изменения; отложенная запись при этом снимается. Записи идут по одной: у них общий
+   * временный файл, а остановка ядра посреди отложенной записи обязана её дождаться.
+   */
+  save(): Promise<void> {
     if (this.saveTimer) clearTimeout(this.saveTimer);
     this.saveTimer = null;
+    const next = this.saving.then(() => this.write());
+    this.saving = next.catch(() => undefined);
+    return next;
+  }
+
+  private async write(): Promise<void> {
     if (!this.dirty) return;
     this.dirty = false;
     try {
       await fsp.mkdir(path.dirname(this.cacheFile), { recursive: true });
       const tmp = this.cacheFile + ".tmp";
-      await fsp.writeFile(tmp, JSON.stringify({ version: INDEX_VERSION, records: [...this.records.values()] }));
+      await fsp.writeFile(tmp, JSON.stringify({ version: INDEX_VERSION, partial: this.partial, unsure: [...this.unsure], records: [...this.records.values()] }));
       await fsp.rename(tmp, this.cacheFile);
     } catch (e) {
       this.dirty = true; // не записалось — изменения остаются за следующей записью
@@ -382,108 +355,264 @@ export class HistoryIndex {
   }
 
   /** Обновить одну сессию по файлу. Возвращает запись, если она изменилась. */
-  updateFile(file: string): Promise<SessionRecord | null> {
-    return this.serial(() => this.refresh(file));
+  updateFile(file: string, source = sourceFor(file, this.sources) ?? this.sources[0]!): Promise<SessionRecord | null> {
+    return this.serial(async () => {
+      const rec = await this.refresh(file, source);
+      // Идёт полный проход — копии сверит он сам: иначе живая сессия ждала бы чтения всех остальных
+      if (!this.partial && !this.scans) for (const c of this.copies()) await this.recount(c.id, c.from);
+      return rec && (this.records.get(rec.id) ?? rec);
+    });
+  }
+
+  /**
+   * Копия сессии (продолжение из панели, ветка, копия в десктопе) начинается с тех же ответов, что исходная: message.id и
+   * время те же, пометки о копии Claude Code не ставит (сверено на истории 2026-12-25). Без отсева они шли бы в счёт
+   * дважды. Копия — та, чей файл моложе; её запись собирается заново без чужих ответов. Исходную удалили (removed) —
+   * её ответы снова считает копия. Сверяются только новые записи: чужое начало у копии есть с первых строк. Ответ — кого
+   * пересчитать (recount).
+   */
+  private copies(): { id: string; from: string[] }[] {
+    // У явных веток порядок создания файлов не важен: сравниваем с названным родителем.
+    // Он может появиться в следующем проходе, а сама ветка — дописаться после шапки.
+    const redo: { id: string; from: string[] }[] = [];
+    for (const r of this.records.values()) {
+      if (!r.forkOf) continue;
+      if (r.forkAt) {
+        if (!r.inherited && this.records.has(r.forkOf)) redo.push({ id: r.id, from: [r.forkOf] });
+        continue;
+      }
+      if (!r.turnIds?.length) continue;
+      const parent = this.records.get(r.forkOf);
+      const shared = parent?.turnIds?.includes(r.turnIds[0]!);
+      if (!!shared !== !!r.copied) redo.push({ id: r.id, from: shared ? [r.forkOf] : [] });
+    }
+    const list = [...this.unsure].map((id) => this.records.get(id)).filter((r): r is SessionRecord => !!r?.ids);
+    if (!list.length) return redo;
+    // Копию выдают её первые ответы. Не один: первый из них у исходной мог не записаться
+    const heads = new Map<string, SessionRecord[]>();
+    for (const r of list) for (const t of tails(r.ids.slice(0, 3 * ID_TAIL))) heads.set(t, [...(heads.get(t) ?? []), r]);
+    const elders = new Map<SessionRecord, Set<string>>();
+    for (const other of this.records.values())
+      for (const t of tails(other.ids))
+        for (const r of heads.get(t) ?? [])
+          if (other.bornMs < r.bornMs || (other.bornMs === r.bornMs && other.id < r.id)) elders.set(r, (elders.get(r) ?? new Set()).add(other.id));
+    for (const r of list) {
+      const from = [...(elders.get(r) ?? [])];
+      // Без чужих ответов или уже собрана без них — перечитывать нечего
+      if (new Set([...from, ...(r.copied?.of ?? [])]).size === from.length && from.length === (r.copied?.of.length ?? 0)) this.unsure.delete(r.id);
+      else redo.push({ id: r.id, from });
+    }
+    return redo;
+  }
+
+  /** Собрать запись копии заново без ответов сессий from; пустой from — исходных больше нет, все ответы её. */
+  private async recount(id: string, sources: readonly string[]): Promise<void> {
+    const r = this.records.get(id);
+    if (!r) return;
+    const from = sources.filter((e) => this.records.has(e)); // исходную могли удалить, пока очередь дошла
+    const source = sourceFor(r.file, this.sources) ?? this.sources[0]!;
+    if (source.safe && !(await source.safe(r.file))) return;
+    if (r.forkAt && r.forkOf && source.inherit) {
+      const parent = this.records.get(r.forkOf);
+      const origin = parent && sourceFor(parent.file, this.sources);
+      if (parent && origin?.safe && await origin.safe(parent.file)) {
+        await source.inherit(r, parent.file).catch(() => undefined); // занят — повторим при следующей сверке
+        if (r.inherited) this.dirty = true;
+      }
+      return;
+    }
+    const alien = new Set(from.flatMap((e) => this.records.get(e)!.turnIds ?? [...tails(this.records.get(e)!.ids)]));
+    const rec = emptyRecord(r.id, r.file, r.projectKey);
+    if (from.length) rec.copied = { of: from, replies: 0, until: 0 };
+    try {
+      await parseFrom(rec, 0, source, alien);
+    } catch (e) {
+      // Файл занят: сверит следующий проход
+      console.warn(`[index] ${path.basename(r.file)}: ${(e as Error).message}`);
+      return;
+    }
+    Object.assign(rec, { size: r.size, mtimeMs: r.mtimeMs, bornMs: r.bornMs, subagents: r.subagents });
+    if (from.length) this.alien.set(id, alien);
+    else this.alien.delete(id);
+    this.unsure.delete(id);
+    this.records.set(id, rec);
+    this.dirty = true;
+  }
+
+  /** Сессии удалены: их копии снова под вопросом. Зовётся вместе с удалением записи: сохранись индекс между ними, ответы исходной пропали бы из счёта копии насовсем. */
+  private forget(removed: readonly string[]): void {
+    if (!removed.length) return;
+    const gone = new Set(removed);
+    for (const id of gone) {
+      this.unsure.delete(id);
+      this.alien.delete(id);
+    }
+    for (const r of this.records.values()) if (r.copied?.of.some((id) => gone.has(id))) this.unsure.add(r.id);
   }
 
   /**
    * Одна сессия бывает в двух папках: её продолжили из другой папки, и Claude Code завёл там файл с тем же id. Запись
    * ведёт более свежий файл — иначе два файла на каждом проходе вытесняли бы друг друга.
    */
-  private async refresh(file: string, st?: fs.Stats): Promise<SessionRecord | null> {
-    const id = path.basename(file, ".jsonl");
+  private async refresh(file: string, source: HistorySource, id = source.id(path.relative(source.root, file)) ?? path.basename(file, ".jsonl"), info?: SessionInfo): Promise<SessionRecord | null> {
     const known = this.records.get(id);
     const prev = known?.file === file ? known : undefined;
-    let stat = st;
+    if (source.catalog && !info) {
+      // Наблюдателю для знакомого журнала достаточно данных индекса, даже если база сейчас занята.
+      info = prev ? { cwd: prev.cwd, aiTitle: prev.aiTitle } : (await source.catalog()).get(file);
+      if (!info) return null;
+    }
+    const stat = source.safe && !(await source.safe(file)) ? null : await fsp.stat(file).catch(() => null);
     if (!stat) {
-      try {
-        stat = await fsp.stat(file);
-      } catch {
+      if (prev && this.records.delete(id)) {
+        this.forget([id]);
+        this.dirty = true;
+      }
+      return null;
+    }
+
+    if (known && !prev && fs.existsSync(known.file)) {
+      if (file === known.file + ".zst" || (known.file !== file + ".zst" && known.mtimeMs >= stat.mtimeMs)) return null;
+    }
+    if (prev && prev.size === stat.size && prev.mtimeMs === stat.mtimeMs) {
+      if (!info || (info.cwd === prev.cwd && info.aiTitle === prev.aiTitle)) return null;
+      this.dirty = true;
+      return Object.assign(prev, info);
+    }
+    let rec: SessionRecord;
+    if (prev && !file.endsWith(".zst") && stat.size > prev.size && prev.offset > 0 && (await byteAt(file, prev.offset - 1)) === NL) {
+      // Дописали в конец — дочитываем. На копии: запись индекса посреди чтения не должна застать счёт впереди места
+      rec = structuredClone(prev);
+      if (info) Object.assign(rec, info);
+      const parent = rec.forkOf && rec.copied ? this.records.get(rec.forkOf) : undefined;
+      await parseFrom(rec, rec.offset, source, parent ? new Set(parent.turnIds) : this.alien.get(id));
+    } else {
+      rec = emptyRecord(id, file, path.basename(path.dirname(file)));
+      if (info) Object.assign(rec, info);
+      await parseFrom(rec, 0, source);
+      if (source.accept && !source.accept(rec)) {
+        this.skipped.set(file, stat.size + ":" + stat.mtimeMs);
         if (prev && this.records.delete(id)) this.dirty = true;
         return null;
       }
-    }
-    if (known && !prev && known.mtimeMs >= stat.mtimeMs && fs.existsSync(known.file)) return null;
-    if (prev && prev.size === stat.size && prev.mtimeMs === stat.mtimeMs) return null;
-    let rec: SessionRecord;
-    if (prev && stat.size > prev.size && prev.offset > 0 && (await byteAt(file, prev.offset - 1)) === NL) {
-      rec = prev; // дописали в конец — дочитываем
-      await parseFrom(rec, rec.offset);
-    } else {
-      rec = emptyRecord(id, file, path.basename(path.dirname(file)));
-      await parseFrom(rec, 0);
+      this.skipped.delete(file);
+      if (source.countSubagents) this.unsure.add(id);
+      rec.bornMs = stat.birthtimeMs;
     }
     rec.size = stat.size;
     rec.mtimeMs = stat.mtimeMs;
-    rec.subagents = await countSubagents(rec);
+    rec.subagents = await source.countSubagents?.(rec) ?? 0;
     this.records.set(id, rec);
     this.dirty = true;
     return rec;
   }
 
-  /** Полный проход: stat всех основных транскриптов, разбор новых и изменившихся. */
-  scan(onProgress?: (done: number, total: number) => void): Promise<ScanResult> {
-    return this.serial(async () => {
-      const t0 = performance.now();
-      let files: { file: string; st: fs.Stats }[] = [];
-      let dirs: fs.Dirent[] = [];
+  /** Транскрипты на диске, свежие первыми; записи пропавших уходят. */
+  private async list() {
+    // Если один каталог недоступен, сохраняем его записи до успешного обхода.
+    const unavailable = new Set<HistorySource>();
+    let files = (await Promise.all(this.sources.map(async (source) => {
       try {
-        dirs = await fsp.readdir(this.root, { withFileTypes: true });
+        return await sourceFiles(source);
       } catch (e) {
-        // Папки нет, пока Claude Code не открывали: история пуста. Любой другой сбой — не повод забыть её
-        if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
+        unavailable.add(source);
+        console.warn("[index] каталог истории недоступен:", (e as NodeJS.ErrnoException).code ?? (e as Error).name);
+        return [];
       }
-      for (const d of dirs) {
-        if (!d.isDirectory()) continue;
-        const dir = path.join(this.root, d.name);
-        let entries: fs.Dirent[];
-        try {
-          entries = await fsp.readdir(dir, { withFileTypes: true });
-        } catch {
-          continue;
-        }
-        for (const f of entries) {
-          if (!f.isFile() || !f.name.endsWith(".jsonl")) continue;
-          const file = path.join(dir, f.name);
-          try {
-            files.push({ file, st: await fsp.stat(file) });
-          } catch {
-            // файл исчез между readdir и stat
-          }
-        }
+    }))).flat();
+    // Свежие файлы первыми: панель быстрее показывает то, что важно сейчас, а из двух файлов сессии остаётся свежий
+    files.sort((a, b) => b.st.mtimeMs - a.st.mtimeMs);
+    // При сжатии и восстановлении на диске ненадолго есть обе формы. Как Codex, предпочитаем обычную.
+    const plain = new Set(files.map((f) => f.file));
+    const seen = new Set<string>();
+    files = files.filter((f) => {
+      if (f.file.endsWith(".zst") && plain.has(f.file.slice(0, -4))) return false;
+      const id = f.id;
+      return !seen.has(id) && !!seen.add(id);
+    });
+    if (unavailable.size) {
+      for (const r of this.records.values()) {
+        const source = sourceFor(r.file, this.sources);
+        if (source && unavailable.has(source)) seen.add(r.id);
       }
-      // Свежие файлы первыми: панель быстрее показывает то, что важно сейчас, а из двух файлов сессии остаётся свежий
-      files.sort((a, b) => b.st.mtimeMs - a.st.mtimeMs);
-      const seen = new Set<string>();
-      files = files.filter((f) => {
-        const id = path.basename(f.file, ".jsonl");
-        return !seen.has(id) && !!seen.add(id);
-      });
-      const removed = [...this.records.keys()].filter((id) => !seen.has(id));
-      for (const id of removed) this.records.delete(id);
-      if (removed.length) this.dirty = true;
+    }
+    const removed = [...this.records.keys()].filter((id) => !seen.has(id));
+    for (const id of removed) this.records.delete(id);
+    this.forget(removed);
+    if (removed.length) this.dirty = true;
+    return { files, removed, present: unavailable.size ? null : seen };
+  }
 
-      const changed: SessionRecord[] = [];
-      let done = 0;
-      for (const { file, st } of files) {
+  /**
+   * Полный проход: stat всех основных транскриптов, разбор новых и изменившихся. Очередь держит по одному файлу, поэтому
+   * живые сессии обновляются и посреди долгой пересборки.
+   */
+  async scan(onProgress?: (done: number, total: number) => void): Promise<ScanResult> {
+    this.scans++;
+    try {
+      return await this.scanFiles(onProgress);
+    } finally {
+      this.scans--;
+    }
+  }
+
+  private async scanFiles(onProgress?: (done: number, total: number) => void): Promise<ScanResult> {
+    const t0 = performance.now();
+    const { files, removed, present } = await this.serial(() => this.list());
+    onProgress?.(0, files.length);
+    const changed = new Set<string>();
+    const stale = new Set(files.filter(({ id }) => this.records.get(id)?.mtimeMs === 0).map((f) => f.file));
+    const rebuild = this.partial || files.some(({ id, file }) => !this.records.has(id) && !this.skipped.has(file));
+    let keptAt = t0;
+    // Прежняя запись старой сессии уже на экране, спешить некуда: половина времени — остальной машине
+    const rest = async (since: number, mtimeMs: number) => {
+      if (Date.now() - mtimeMs > REST_AFTER_MS) await new Promise((r) => setTimeout(r, Math.min(2000, performance.now() - since)));
+    };
+    const keep = async () => {
+      if (!rebuild || performance.now() - keptAt < KEEP_MS) return;
+      await this.save().catch((e) => console.error("[index] save:", (e as Error).message));
+      keptAt = performance.now();
+    };
+    let done = 0;
+    for (const { file, st, source, id, info } of files) {
+      const was = this.records.get(id);
+      if (this.skipped.get(file) !== st.size + ":" + st.mtimeMs && (was?.file !== file || was.size !== st.size || was.mtimeMs !== st.mtimeMs ||
+          (info && (info.cwd !== was.cwd || info.aiTitle !== was.aiTitle)))) {
+        const at = performance.now();
         try {
-          const r = await this.refresh(file, st);
-          if (r) changed.push(r);
+          if (await this.serial(() => this.refresh(file, source, id, info))) changed.add(id);
+          else if (was && !this.records.has(id)) removed.push(id);
         } catch (e) {
           // Занятый файл дочитает следующий проход; прерванный проход потерял бы события об остальных
           console.warn(`[index] ${path.basename(file)}: ${(e as Error).message}`);
         }
-        done++;
-        if (onProgress && done % 25 === 0) onProgress(done, files.length);
+        if (stale.has(file)) await rest(at, st.mtimeMs);
+        await keep();
       }
-      onProgress?.(files.length, files.length);
-      return { changed, removed, ms: Math.round(performance.now() - t0) };
+      done++;
+      if (onProgress && done % 25 === 0) onProgress(done, files.length);
+    }
+    const redo = await this.serial(async () => {
+      this.dirty ||= this.partial;
+      this.partial = false;
+      return this.copies();
     });
+    for (const { id, from } of redo) {
+      const at = performance.now();
+      await this.serial(() => this.recount(id, from));
+      changed.add(id);
+      if (stale.size) await rest(at, this.records.get(id)?.mtimeMs ?? 0);
+      await keep();
+    }
+    onProgress?.(files.length, files.length);
+    return { present, changed: [...changed].flatMap((id) => this.records.get(id) ?? []), removed, ms: Math.round(performance.now() - t0) };
   }
 }
 
 /** Заголовок сессии: имя, данное человеком, затем имя из десктопа, затем сгенерированное, затем первый промпт. */
 export function sessionTitle(r: SessionRecord): { title: string; source: "custom" | "agent" | "ai" | "summary" | "prompt" | "none" } {
+  if (r.program && r.aiTitle) return { title: r.program + " · " + r.aiTitle, source: "ai" };
+  if (r.program) return { title: r.program + (r.archived ? " · в архиве · " : " · ") + (r.firstPrompt?.slice(0, 120) || "Без названия"), source: r.firstPrompt ? "prompt" : "none" };
   if (r.customTitle) return { title: r.customTitle, source: "custom" };
   if (r.agentName) return { title: r.agentName, source: "agent" };
   if (r.aiTitle) return { title: r.aiTitle, source: "ai" };

@@ -2,10 +2,12 @@
 // каждая умеет. Отвечает по реестру движков (core/engines) и настройкам владельца, а не по именам программ: какая из них
 // основная, каталог не знает — программу называет тот, кто спрашивает. Ведущие, запуски и лимиты — не его дело.
 import type { EngineInfo, ModelOption } from "./contract.ts";
-import { validEffort, type Effort } from "./effort.ts";
+import { EFFORTS, validEffort, withFloor, type Effort } from "./effort.ts";
+import { levelModes, type EngineMode, type TurnSettings } from "./engines/modes.ts";
 import { TIERS, TIER_HINTS, TIER_WORDS, parseTier, tierRef, type Tier } from "./engines/tiers.ts";
 import type { Engine, EngineStatus, EngineTraits, Engines } from "./engines/types.ts";
 import { fail, failCode } from "./errors.ts";
+import { modeRight, modeView, modeWhy, type ModePlace } from "./mode-rights.ts";
 import { FALLBACKS_MAX, mainEngine, type RoleEngines } from "./roles.ts";
 import type { RunView, WorkerRole } from "./run-types.ts";
 import type { Settings } from "./schedule.ts";
@@ -37,7 +39,13 @@ export class ModelCatalog implements RoleEngines {
   lineup: { model: string; title: string; program: string; roles: string; tier: Tier | null }[] = [];
   /** Названия моделей по последнему списку: для подписей в ленте. */
   private modelTitles = new Map<string, string>();
-  /** Последний собранный список одной строкой: по ней видно, сменился ли он. */
+  private versions = new Map<string, string>();
+
+  version(model: string) {
+    return this.versions.get(model);
+  }
+  /** Последний собранный список и он же одной строкой: по ней видно, сменился ли он. */
+  list: ModelOption[] = [];
   stamp = "";
   /** Почему включённая программа не готова (не найдена, не вошла в подписку): её слова. Нет записи — готова. */
   private readonly unready = new Map<string, string>();
@@ -136,11 +144,23 @@ export class ModelCatalog implements RoleEngines {
       };
     };
     // plan у панели — свой режим плана с утверждением: по нему окно новой сессии прячет режим plan
+    // Режимы — с ценой и причинами по местам, готовыми словами; efforts — уровни, которые включить можно
+    const modes = (engine: Engine, list: EngineMode[]) => {
+      const levels = list.filter(m => m.group === "level" && !m.off).map(m => m.id);
+      const minEffort = withFloor(null, engine.minEffort, levels);
+      const visible = list.filter(m => m.group !== "level" || withFloor(m.id, engine.minEffort, levels) === m.id);
+      return { efforts: visible.filter(m => m.group === "level" && !m.off).map(m => m.id), modes: visible.map(modeView), ...(minEffort ? { minEffort } : {}) };
+    };
     const list: ModelOption[] = all.map((m) => ({
-      value: m.id, label: m.title, hint: m.hint, efforts: m.efforts, ...caps(m.engine, m.id, m.ownLimit),
+      value: m.id, label: m.title, hint: m.hint, ...modes(m.engine, this.engines.modes(m.id) ?? levelModes(m.efforts)), ...caps(m.engine, m.id, m.ownLimit),
       ...(m.tier !== undefined ? { tier: m.tier } : {}), ...(m.ownLimit ? { ownLimit: m.ownLimit } : {}),
     }));
     this.modelTitles = new Map(list.map((m) => [m.value, m.label]));
+    // У псевдонима с обновлением программы меняется реальная модель. Без версии не даём оценку.
+    this.versions = new Map(all.flatMap(m => {
+      const version = m.resolved || m.title;
+      return /\d/.test(version) ? [[m.id, version] as const] : [];
+    }));
     // Ссылки на уровни каждой включённой программы: выбор «рабочая» переживает новую версию модели. Подпись — модель уровня
     // сейчас. Порядок — от рабочей к старшей: дорогая не стоит первой в меню. Программы — в порядке реестра; ссылка
     // пишется полным именем («antigravity/tier:mid», у Claude Code — «tier:mid»).
@@ -149,15 +169,13 @@ export class ModelCatalog implements RoleEngines {
       (["mid", "low", "top"] as const).flatMap((t) => {
         const model = this.engines.pick(t, engine.id);
         if (!model) return [];
-        // Строка списка для уровней мышления: та же модель, а нет её — той же семьи (псевдонима в списке может не быть). Имя —
+        // Режимы ссылки — тем же поиском, которым сервер проверяет выбор (modesOf): видно ровно то, что можно включить. Имя —
         // из modelLabel: им же подписана роль, и по расхождению двух имён панель узнаёт, что её список отстал
-        const fam = this.engines.family(model);
-        const base = list.find((x) => x.value === model) ?? (fam ? list.find((x) => this.engines.family(x.value) === fam) : undefined) ?? null;
         const words = TIER_WORDS[t];
         const own = this.engines.ownLimit(model);
         return [{
           value: this.engines.fullName(engine.id, tierRef(t)), label: `${words[0]!.toUpperCase()}${words.slice(1)} — сейчас ${this.modelLabel(model)}`, hint: TIER_HINTS[t],
-          efforts: base?.efforts ?? [...this.engines.efforts(model)], ...caps(engine, model, own), tier: t, ref: true, ...(own ? { ownLimit: own } : {}),
+          ...modes(engine, this.modesOf(model)), ...caps(engine, model, own), tier: t, ref: true, ...(own ? { ownLimit: own } : {}),
         }];
       }),
     );
@@ -166,6 +184,7 @@ export class ModelCatalog implements RoleEngines {
       ...all.map((m) => ({ model: m.id, title: m.title, program: m.engine.title, roles: rolesOf(m.engine.traits), tier: m.tier ?? null })),
     ];
     const out = [...refs, ...list];
+    this.list = out;
     this.stamp = JSON.stringify(out);
     await this.h.onListed();
     return out;
@@ -185,6 +204,15 @@ export class ModelCatalog implements RoleEngines {
     const fam = this.engines.family(model);
     const kin = fam === model ? [...this.modelTitles].find(([id]) => !/(^|\/)default$/.test(id) && this.engines.family(id) === fam)?.[1] : undefined;
     return kin ?? this.engines.modelTitle(model) ?? bareName(model);
+  }
+
+  /**
+   * Строка ленты, когда запуск идёт не на той модели, которую просили; null — на той же. Ссылка на уровень, ставшая своей
+   * моделью, и псевдоним семьи — не замена: о них владельцу говорить нечего.
+   */
+  swapWords(asked: string, got: string): string | null {
+    const [a, b] = [this.modelLabel(asked), this.modelLabel(got)];
+    return a === b ? null : `Просили модель ${a}, работает ${b}`;
   }
 
   /** Модель рабочего уровня программы словами: «Opus 5.5» — для карточек и отказов «можно запустить на …». */
@@ -386,32 +414,87 @@ export class ModelCatalog implements RoleEngines {
       : null;
   }
 
-  /** Уровни мышления модели — как их назвал её движок. */
-  effortsOf(model: string): readonly string[] {
-    return this.engines.efforts(model);
+  /**
+   * Режимы модели или ссылки на уровень. Пока программа списка не прислала, известны только пять обычных уровней: остальные
+   * (Ultra, Persistent, новые) не запускаются, пока список не подтвердит их для этой модели.
+   */
+  modesOf(model: string): EngineMode[] {
+    return this.engines.modes(model) ?? levelModes(EFFORTS);
   }
 
-  effortAllowed(model: string, effort: string): effort is Effort {
-    return validEffort(effort) && this.effortsOf(model).includes(effort);
+  /** Уровни мышления, которые на этой модели можно включить в этом месте (modeWhy в core/mode-rights.ts). */
+  effortsOf(model: string, place: ModePlace | null = "manual"): string[] {
+    return this.modesOf(model).filter((m) => m.group === "level" && !modeWhy(m, place)).map((m) => m.id);
   }
 
-  /** Уровень из настроек для этой модели. Тот, которого у модели нет, молча становится «по умолчанию». */
-  effortOr(model: string, fromSettings: string): Effort | null {
-    return this.effortAllowed(model, fromSettings) ? fromSettings : null;
+  effectiveEffort(model: string, value: string | null): string | null {
+    const floor = this.engines.program(model)?.minEffort;
+    return floor ? withFloor(value, floor, this.effortsOf(model)) : value;
+  }
+
+  /** Почему этот уровень на этой модели и в этом месте не включить; null — можно. */
+  effortProblem(model: string, effort: string, place: ModePlace | null): string | null {
+    if (effort && EFFORTS.some(id => id === effort)) effort = this.effectiveEffort(model, effort) ?? effort;
+    const mode = this.modesOf(model).find((m) => m.group === "level" && m.id === effort);
+    const why = mode ? modeWhy(mode, place) : this.engines.modes(model) === null ? "программа ещё не прислала список своих уровней" : null;
+    if (mode && !why) return null;
+    const have = this.effortsOf(model, place);
+    return `Уровень мышления «${effort.slice(0, 20)}» недоступен для модели ${model}${why ? ` (${why})` : ""}: ${have.length ? `есть ${have.join(", ")}` : "у неё уровней нет, только «по умолчанию»"}`;
   }
 
   /**
-   * Уровень запуска. Не назван — берётся из настроек; пустая строка или default — явное «по умолчанию»: SDK уровень
-   * не передаётся. Названный уровень, которого у модели нет, — отказ со словами, а не тихая замена.
+   * Почему переключатель запуска на этой модели и в этом месте не включить; null — можно. Пока программа списка не
+   * прислала, ответ — тоже отказ: включать вслепую нечего.
    */
-  pickEffort(model: string, requested: string | null | undefined, fromSettings: string): Effort | null {
-    if (requested === undefined || requested === null) return this.effortOr(model, fromSettings);
-    if (requested === "" || requested === "default") return null;
-    if (!this.effortAllowed(model, requested)) {
-      const have = this.effortsOf(model);
-      throw fail(`Уровень мышления «${requested.slice(0, 20)}» недоступен для модели ${model}: ${have.length ? `есть ${have.join(", ")}` : "у неё уровней нет, только «по умолчанию»"}`, 400);
-    }
-    return requested;
+  switchProblem(model: string, id: string, place: ModePlace | null): string | null {
+    const mode = this.modesOf(model).find((m) => m.group === "switch" && m.scope === "run" && m.id === id);
+    if (mode) return modeWhy(mode, place);
+    return this.engines.modes(model) === null ? "программа ещё не прислала список своих режимов" : `у модели ${this.modelLabel(model)} его нет`;
+  }
+
+  /** Почему настройки одного хода здесь не подходят; null — подходят. Уровень на ход открывает «Подумать глубже». */
+  turnRefusal(model: string, turn: TurnSettings, place: ModePlace): string | null {
+    if (this.engines.modes(model) === null) return "программа ещё не прислала список своих режимов";
+    const modes = this.modesOf(model);
+    const need = (m: EngineMode | undefined, title: string) => {
+      if (!m) return `«${title}» у модели ${this.modelLabel(model)} нет`;
+      const why = modeWhy(m, place);
+      return why && `«${m.title}» сейчас не включить: ${why}`;
+    };
+    return (turn.speed ? need(modes.find((m) => m.group === "speed" && m.id === turn.speed), turn.speed) : null)
+      ?? (turn.effort ? need(modes.find((m) => m.id === "deep"), "Подумать глубже") ?? this.effortProblem(model, turn.effort, place) : null);
+  }
+
+  /**
+   * Почему ведущий берёт эти уровень, скорость и переключатели только карточкой владельцу: на любом допуске, даже если на
+   * обычных запустил бы исполнителя сам. own — выбор владельца у роли: режим, который он поставил ей сам, карточки не просит.
+   */
+  modeApproval(model: string, want: { effort?: string | null; speed?: string; on?: readonly string[] }, own?: { effort?: string; on?: readonly string[] }): string | null {
+    if (!want.speed && !want.effort && !want.on?.length) return null;
+    const notes = this.modesOf(model).flatMap((m) => {
+      if (!(m.group === "level" ? m.id === want.effort : m.group === "speed" ? m.id === want.speed : want.on?.includes(m.id))) return [];
+      const given = m.group === "level" ? own?.effort === m.id : m.group === "switch" && !!own?.on?.includes(m.id);
+      if (modeRight(m.id).agent === "card") return given ? [] : [`«${m.title}»${m.scope === "turn" ? " на один ход" : ""}: ${[m.hint, modeView(m).price].filter(Boolean).join("; ")}.`];
+      return m.usage === "unknown" ? [`Уровень мышления «${m.title}» новый: сколько лимита он тратит, неизвестно.`] : [];
+    });
+    return notes.join(" ") || null;
+  }
+
+  /** Уровень из настроек для этой модели и места. Тот, которого там нет, молча становится «по умолчанию». */
+  effortOr(model: string, fromSettings: string, place: ModePlace | null): Effort | null {
+    return this.effectiveEffort(model, validEffort(fromSettings) && !this.effortProblem(model, fromSettings, place) ? fromSettings : null);
+  }
+
+  /**
+   * Уровень запуска. Не назван — берётся из настроек. Пустая строка или default — умолчание программы.
+   * Минимум программы применяется в обоих случаях.
+   */
+  pickEffort(model: string, requested: string | null | undefined, fromSettings: string, place: ModePlace | null): Effort | null {
+    if (requested === undefined || requested === null) return this.effortOr(model, fromSettings, place);
+    if (requested === "" || requested === "default") return this.effectiveEffort(model, null);
+    const why = this.effortProblem(model, requested, place);
+    if (why) throw fail(why, 400);
+    return this.effectiveEffort(model, requested);
   }
 
   // ---------- программы ----------
@@ -427,6 +510,7 @@ export class ModelCatalog implements RoleEngines {
       on,
       lead: engine.traits.lead,
       limited: !!engine.limits,
+      ...(engine.minEffort ? { minEffort: engine.minEffort } : {}),
       card: !!engine.status,
       ...(engine.guardPct !== undefined ? { guardPct: this.h.guardPctOf(engine.id) } : {}),
       ...(engine.tierChoice ? { tiers: { picks: { ...engine.tierChoice.defaults, ...(s.engineTiers?.[engine.id] ?? {}) }, families: engine.tierChoice.families() } } : {}),

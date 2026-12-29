@@ -2,15 +2,43 @@
 // родительской сессии; сторонняя программа командной строки — только белый список.
 import fs from "node:fs";
 import path from "node:path";
+import { paths } from "./paths.ts";
 
-/** Окружение Claude Code: без переменных родительской сессии и без ключей API — только вход подпиской. */
+/**
+ * Сколько агентов одного Workflow работает разом. У программы потолок — до 16, и опасны не они сами, а их команды: столько
+ * сборок рядом съедают всю память. Четыре — правило владельца после аварии 11.12: тяжёлых не больше трёх-четырёх.
+ */
+export const WORKFLOW_AGENTS = 4;
+const WORKFLOW_VAR = "CLAUDE_CODE_WORKFLOW_MAX_CONCURRENT_AGENTS";
+
+/** Окружение Claude Code: без переменных родительской сессии и без ключей API — только вход подпиской. Потолок Workflow — свой, меньший потолок владельца сильнее. */
 export function cleanEnv(): Record<string, string> {
   const env: Record<string, string> = {};
   for (const [k, v] of Object.entries(process.env)) {
     if (v === undefined || k.startsWith("CLAUDE") || k.startsWith("JARVIS_") || k === "ANTHROPIC_API_KEY" || k === "ANTHROPIC_AUTH_TOKEN") continue;
     env[k] = v;
   }
+  env[WORKFLOW_VAR] = String(lowest([process.env[WORKFLOW_VAR]]));
   return env;
+}
+
+/** Меньшее из своего потолка и названных владельцем; негодные значения не в счёт. */
+const lowest = (own: unknown[]) => Math.min(WORKFLOW_AGENTS, ...own.map(Number).filter((n) => Number.isInteger(n) && n > 0));
+
+/**
+ * Потолок Workflow слоем настроек запуска (options.settings.env). Одного окружения процесса мало: блок env в settings.json
+ * владельца или проекта программа накладывает поверх него, и 16 оттуда победило бы. Слой запуска сильнее этих файлов, а
+ * остальные переменные из них остаются: программа сливает env по ключам (документация SDK; живьём сверено только 16 в окружении процесса, не в файле).
+ */
+export function workflowEnv(cwd: string, home = paths.home): Record<string, string> {
+  const own = [path.join(home, ".claude", "settings.json"), path.join(cwd, ".claude", "settings.json"), path.join(cwd, ".claude", "settings.local.json")].map((f) => {
+    try {
+      return (JSON.parse(fs.readFileSync(f, "utf8")) as { env?: Record<string, unknown> } | null)?.env?.[WORKFLOW_VAR];
+    } catch {
+      return undefined; // файла нет или он битый: о нём скажет сама программа
+    }
+  });
+  return { [WORKFLOW_VAR]: String(lowest([process.env[WORKFLOW_VAR], ...own])) };
 }
 
 /** Переменные окружения, с которыми запускается сторонняя программа. Белый список, а не вычитание. */

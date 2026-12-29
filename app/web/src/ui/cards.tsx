@@ -1,4 +1,4 @@
-// Оболочка карточки решения владельца и её закрытый вид. Общие для карточек ленты (RunThread) и карточки черновика.
+// Оболочка карточки решения владельца и её закрытый вид. Общие для карточек ленты (RunThread, feed/Decisions) и карточки черновика.
 import { Check, PauseCircle, X } from "lucide-react";
 import type { ReactNode } from "react";
 import type { RunView } from "../lib/types.ts";

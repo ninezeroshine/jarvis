@@ -78,6 +78,23 @@ function SecretInput({ value, onChange, autoFocus }: { value: string; onChange: 
 const msg = (e: unknown) => (e as Error).message;
 const resultsText = (r: LineResult[]) => r.map((x) => `${x.project} (${x.file}): ${x.result}`).join("; ");
 
+/** Издалека: ядро ключей не отдаёт, и страница говорит, где их искать. */
+export function KeysAtHome() {
+  return (
+    <div className="page">
+      <Reveal className="page-head">
+        <div>
+          <h1 className="page-title">Ключи</h1>
+        </div>
+      </Reveal>
+      <div className="card empty">
+        <b>Ключи открываются только дома</b>
+        Издалека их нельзя ни посмотреть, ни добавить, ни выдать проекту. Открой Jarvis на домашнем компьютере.
+      </div>
+    </div>
+  );
+}
+
 export function KeysPage() {
   const rev = useStore((s) => s.keysRev);
   const [data, setData] = useState<KeysPayload | null>(null);

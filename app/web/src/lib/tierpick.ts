@@ -1,8 +1,9 @@
 // Быстрый выбор модели по уровню и программе (ui/ModelPick.tsx) и с чего начинает окно запуска или помощника: чистые
-// функции над списком моделей и ролями ядра, без React — их проверяет core/checks/fallbacks.ts. Уровень и программа —
+// функции над списком моделей и ролями ядра, без React. Уровень и программа —
 // поля ref, tier и group ссылок из /api/models.
 import type { LeadView, Mode, ModelOption, RolePick, RoleView, Settings } from "./types.ts";
 import { modelName } from "./format.ts";
+import { displayedLevel, longLevel } from "./modes.ts";
 
 const ORDER = ["mid", "low", "top"] as const;
 export const progOf = (m: ModelOption) => m.group ?? "";
@@ -137,10 +138,10 @@ export interface OwnPick {
 export function pickNow(models: readonly ModelOption[], start: RoleStart, own: OwnPick): Required<OwnPick> {
   const find = (v: string) => models.find((m) => m.value === v);
   const model = own.model && find(own.model) ? own.model : start.model;
-  const effort = own.effort ?? start.effort;
+  const effort = displayedLevel(find(model), own.effort ?? start.effort);
   return {
     model,
-    effort: effort && (find(model)?.efforts?.includes(effort) ?? true) ? effort : "",
+    effort: longLevel(find(model), effort) ? effort : effort && (find(model)?.efforts?.includes(effort) ?? true) ? effort : "",
     fallbacks: (own.fallbacks ?? start.fallbacks.filter(find)).filter((f) => f !== model),
   };
 }

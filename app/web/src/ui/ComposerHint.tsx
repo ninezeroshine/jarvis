@@ -1,6 +1,8 @@
 // Подпись под полем ввода. В покое — подсказка экрана; когда отправке что-то мешает — причина; во время диктовки —
 // что нажать, что мешает записи и что делать с ошибкой.
 import type { ReactNode } from "react";
+import { AWAY } from "../lib/away.ts";
+import { atDesk } from "../lib/phone.ts";
 import { VOICE_MAX_SEC, VOICE_WARN_SEC, clock, type Dictation } from "../lib/voice.ts";
 import { VOICE_KEY } from "./Dictation.tsx";
 
@@ -16,17 +18,18 @@ function voiceLine(voice: Dictation): Line | null {
   if (phase === "recording") {
     const left = VOICE_MAX_SEC - voice.seconds;
     if (left <= VOICE_WARN_SEC) return { tone: "amber", body: `Осталось ${clock(Math.max(0, left))} — потом запись остановится сама и уйдёт на распознавание` };
-    if (voice.quiet) return { tone: "amber", body: "Микрофон молчит: проверь, что он не выключен и выбран в параметрах звука Windows" };
-    return { tone: "faint", body: `${VOICE_KEY} или Enter — готово · Esc — отмена` };
+    if (voice.quiet) return { tone: "amber", body: "Микрофон молчит: проверь, что он не выключен" + atDesk(" и выбран в параметрах звука Windows") };
+    return { tone: "faint", body: atDesk(`${VOICE_KEY} или Enter — готово · Esc — отмена`, "Говори: текст появится в поле, когда закончишь") };
   }
-  if (phase === "transcribing") return { tone: "faint", body: "Esc — отменить распознавание" };
+  if (phase === "transcribing") return { tone: "faint", body: atDesk("Esc — отменить распознавание", "Распознаю запись") };
   if (!note) return null;
   return {
     tone: note.tone,
     body: (
       <>
         <span>{note.text}</span>
-        {note.keys && (
+        {note.keys && AWAY && <span>Ключ добавляют на домашнем компьютере.</span>}
+        {note.keys && !AWAY && (
           // пока запись в памяти страницы, «Ключи» открываются рядом: уход со страницы её бы стёр
           <a className="voice-link" href="#/keys" {...(phase === "failed" ? { target: "_blank", rel: "noreferrer" } : {})}>
             Открыть «Ключи»

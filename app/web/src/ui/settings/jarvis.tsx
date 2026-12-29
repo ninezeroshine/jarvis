@@ -8,8 +8,11 @@ import type { AutonomyMode, LeadView, ModelOption, RolePick, Settings } from "..
 import { SENIOR, updateLead, useLeadRun } from "../../lib/leads.ts";
 import { leadTalkMenu, movesTalk } from "../../lib/settings.ts";
 import { goneOption } from "../../lib/tierpick.ts";
-import { AUTONOMY_OPTIONS, EFFORT_COST, effortMenu, modelBadge, refreshModels, updateSettings, useModels } from "../../lib/control.ts";
+import { leadLevel, useLeadModel, type Turn } from "../../lib/turn.ts";
+import { AUTONOMY_OPTIONS, EFFORT_COST, effortLabel, modelBadge, refreshModels, updateSettings, useModels } from "../../lib/control.ts";
 import { announce, useStore } from "../../lib/store.ts";
+import { levelTitle } from "../../../../core/engines/modes.ts";
+import { ModeMenu } from "../ModeMenu.tsx";
 import type { MenuOption } from "../primitives.tsx";
 import { useNames } from "./names.ts";
 
@@ -39,11 +42,6 @@ export function leadModelOptions(models: readonly ModelOption[], current: string
   return list.map((m) => ({ value: m.value, label: m.label, hint: m.hint, badge: modelBadge(m) }));
 }
 
-/** Пункты меню уровня мышления с подписью, чей это уровень: «мышление: high», «разведка: по умолчанию». */
-export function effortOptions(who: string, model: string, models: readonly ModelOption[], current: string, applied?: string): MenuOption[] {
-  return effortMenu(model, models, current, applied).map((o) => ({ ...o, label: `${who}: ${o.label}` }));
-}
-
 /** Помощник: его модель и уровень мышления живут в профиле ведущего, а не в общих настройках. */
 type HelperLead = Pick<LeadView, "id" | "name" | "senior"> | null | undefined;
 const isHelper = (l: HelperLead): l is Pick<LeadView, "id" | "name" | "senior"> => !!l && !l.senior;
@@ -71,12 +69,14 @@ async function changeLeadModel(model: string, label: string, moves: boolean, onS
 }
 
 /** Сменить уровень мышления Джарвиса или помощника и сказать об этом; пустая строка — «по умолчанию». */
-export async function changeLeadEffort(effort: string, onSaved?: Saved, lead?: HelperLead): Promise<void> {
+async function changeLeadEffort(effort: string, onSaved?: Saved, lead?: HelperLead): Promise<void> {
+  const said = { tone: "lime" as const, detail: effort ? EFFORT_COST : "Действует уровень самой модели" };
+  const name = effort ? levelTitle(effort) : "по умолчанию";
   if (isHelper(lead)) {
     if (!(await updateLead(lead.id, { effort }))) return;
-    return void announce({ tone: "lime", title: `Мышление помощника ${lead.name}: ${effort || "по умолчанию"}`, detail: effort ? EFFORT_COST : "Действует уровень самой модели" });
+    return void announce({ ...said, title: `Мышление помощника ${lead.name}: ${name}` });
   }
-  if (await saveLeadRole({ effort }, onSaved)) announce({ tone: "lime", title: `Мышление Джарвиса: ${effort || "по умолчанию"}`, detail: effort ? EFFORT_COST : "Действует уровень самой модели" });
+  if (await saveLeadRole({ effort }, onSaved)) announce({ ...said, title: `Мышление Джарвиса: ${name}` });
 }
 
 /**
@@ -131,16 +131,22 @@ export function useModelMenu(current: string, onSaved?: Saved, lead?: HelperLead
   return { options, change, footer: <RefreshModelsButton /> };
 }
 
-/**
- * Меню уровня мышления ведущего: уровни — у выбранной модели, смена применяется сразу, программа и разговор прежние.
- * applied — уровень, на котором разговор ведущего работает при «по умолчанию» (appliedEffort его запуска).
- */
-export function useEffortMenu(model: string, current: string, onSaved?: Saved, lead?: HelperLead, applied?: string) {
-  const models = useModels();
-  // Модель «Авто» — пустая строка: уровни берутся у той, на которой роль работает сейчас
-  const now = useStore((s) => s.snap?.roles?.find((r) => r.id === "lead")?.now?.model);
-  const real = model || (!isHelper(lead) && now) || "default";
-  const options = useMemo(() => effortOptions("мышление", real, models, current, applied), [real, models, current, applied]);
-  const change = (effort: string) => changeLeadEffort(effort, onSaved, lead);
-  return { options, change };
+/** Режимы ведущего: уровни — у выбранной модели, смена применяется сразу, программа и разговор прежние. */
+export function LeadModes({ model, effort, lead, turn, onSaved, side }: { model: string; effort: string; lead?: HelperLead; turn?: Turn; onSaved?: Saved; side?: "up" }) {
+  const helper = isHelper(lead) ? lead : null;
+  const id = helper?.id ?? SENIOR;
+  const run = useLeadRun(id);
+  return (
+    <ModeMenu
+      model={useLeadModel(id, model)}
+      place="lead"
+      value={leadLevel(effort, run)}
+      applied={run?.appliedEffort}
+      turn={turn}
+      label={run?.turnEffort ? `мышление: ${effortLabel(run, [])}` : undefined}
+      onChange={(level) => void changeLeadEffort(level, onSaved, lead)}
+      ariaLabel={helper ? `Уровень мышления помощника ${helper.name}` : "Уровень мышления Джарвиса"}
+      side={side}
+    />
+  );
 }

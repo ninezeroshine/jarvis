@@ -16,33 +16,37 @@ type Records = ReadonlyMap<string, SessionRecord>;
 
 const newestFirst = (a: SessionRecord, b: SessionRecord) => (b.lastAt ?? 0) - (a.lastAt ?? 0);
 
+/**
+ * Строка списка сессий — в снимке и в событии. Только то, что видно в списках: их тысячи, и текст промптов делал снимок
+ * вдесятеро тяжелее. Полная запись — sessionDetail, поиск по промптам — findSessions.
+ */
 export function sessionSummary(r: SessionRecord) {
-  const { title, source } = sessionTitle(r);
   return {
     id: r.id,
+    ...(r.program ? { program: r.program, window: r.window, turn: r.turn?.state, messagesOnly: r.messagesOnly } : {}),
     project: projectIdFor(r.cwd),
-    title,
-    titleSource: source,
-    firstPrompt: r.firstPrompt,
-    lastPrompt: r.lastPrompt,
-    startedAt: r.startedAt,
+    title: sessionTitle(r).title,
     lastAt: r.lastAt,
     prompts: r.prompts,
     replies: r.replies,
     model: r.model,
     context: r.context,
-    contextPeak: r.contextPeak,
-    outputTokens: r.tokens.output,
-    compactions: r.compactions,
     subagents: r.subagents,
-    entrypoint: r.entrypoint,
-    sizeMB: Math.round(r.size / 1e5) / 10,
   };
 }
 
 export function sessionDetail(r: SessionRecord) {
   return {
     ...sessionSummary(r),
+    titleSource: sessionTitle(r).source,
+    firstPrompt: r.firstPrompt,
+    lastPrompt: r.lastPrompt,
+    startedAt: r.startedAt,
+    contextPeak: r.contextPeak,
+    outputTokens: r.tokens.output,
+    compactions: r.compactions,
+    entrypoint: r.entrypoint,
+    sizeMB: Math.round(r.size / 1e5) / 10,
     cwd: r.cwd,
     gitBranch: r.gitBranch,
     version: r.version,
@@ -53,6 +57,8 @@ export function sessionDetail(r: SessionRecord) {
     days: r.days,
     costUSD: r.costUSD,
     lastReply: r.lastReply,
+    // Копия другой сессии: сколько ответов пришло вместе с ней. В replies, tokens и days их нет
+    copied: r.copied?.replies ?? 0,
   };
 }
 
@@ -117,6 +123,23 @@ export function searchSessions(records: Records, projects: readonly Project[], q
   return hits
     .map((r) => `- ${r.lastAt ? dayKey(r.lastAt) : "—"} · ${projects.find((p) => p.id === projectIdFor(r.cwd))?.name ?? "—"} · ${sessionTitle(r).title} · ${r.prompts} промпт. · #/s/${r.id}`)
     .join("\n");
+}
+
+/**
+ * Поиск панели (Ctrl K, страница сессий): id сессий, у которых все слова запроса есть в названии, первом или последнем
+ * промпте или имени проекта. Свежие первыми.
+ */
+export function findSessions(records: Records, projects: readonly Project[], q: string): string[] {
+  const words = q.toLowerCase().split(/\s+/).filter(Boolean);
+  if (!words.length) return [];
+  const names = new Map(projects.map((p) => [p.id, p.name]));
+  return [...records.values()]
+    .filter((r) => {
+      const hay = `${sessionTitle(r).title} ${r.firstPrompt ?? ""} ${r.lastPrompt ?? ""} ${names.get(projectIdFor(r.cwd)) ?? ""}`.toLowerCase();
+      return words.every((w) => hay.includes(w));
+    })
+    .sort(newestFirst)
+    .map((r) => r.id);
 }
 
 export interface MachineFacts {
@@ -196,7 +219,7 @@ export async function liveState({ machine, resources, control, settings, project
     // Уровни моделей основной программы: какая модель сейчас стоит на каждом уровне, свой лимит старшей, порог и счётчик консультаций
     modelTiers: control.tiersView(),
     liveSessions: live.map((l) => ({
-      name: l.name ?? l.title, project: pname(l.project), state: l.state === "working" ? "работает" : "ждёт ответа владельца",
+      name: l.name ?? l.title, project: pname(l.project), state: l.state === "working" ? "работает" : l.state === "waiting" ? "ждёт ответа владельца" : "ход завершён",
       lastActivity: l.lastAt ? new Date(l.lastAt).toISOString() : null, doing: l.doing, contextTokens: l.context, page: `#/s/${l.sessionId}`,
     })),
     panelRuns: control.list().filter((r) => r.kind === "worker").slice(0, 10).map((r) => ({

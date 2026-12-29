@@ -2,6 +2,9 @@
 // передача файлов между полями ввода и признак «над окном тащат файл».
 import { useSyncExternalStore } from "react";
 import type { AttachmentMeta, FileRef } from "./types.ts";
+import { AWAY, checkSession, refused } from "./away.ts";
+import type { EntryState } from "./entry.ts";
+import { isLocked, unlocked } from "./lock.ts";
 
 const MB = 1024 * 1024;
 /** Зеркало лимитов ядра (core/attachments.ts): панель отказывает сразу, ядро проверяет ещё раз. */
@@ -47,18 +50,19 @@ async function signature(file: File): Promise<Sig> {
   return null;
 }
 
-const renamed = (name: string, type: string) => `${name.replace(/\.[^.\\/]+$/, "")}.${type === "image/jpeg" ? "jpg" : "webp"}`;
+const renamed = (name: string, type: string) => `${name.replace(/\.[^.\\/]+$/, "")}.${type === "image/jpeg" ? "jpg" : type === "image/png" ? "png" : "webp"}`;
 
 /**
  * Файл в том виде, в каком он уйдёт ядру. Изображения готовятся здесь, без зависимостей:
  * JPEG всегда проходит через канвас (поворот из EXIF запекается в пиксели, геометки уходят);
  * PNG, WebP и GIF в пределах лимитов идут как есть, чтобы текст на скриншоте остался резким;
  * всё, что больше 2576 px или 5 МБ, уменьшается. Не изображения возвращаются без изменений.
+ * HEIC с iPhone открывает только Safari: там он становится JPEG, в остальных браузерах — отказ словами. WebP Safari писать
+ * не умеет и молча отдаёт PNG, поэтому фотографии остаются в JPEG и при ужатии.
  */
 export async function prepare(file: File): Promise<File> {
   if (file.size === 0) throw new Error("Файл пустой (0 байт) — прикладывать нечего.");
   const sig = await signature(file);
-  if (sig === "heic" || sig === "tiff") throw new Error(`Это ${sig.toUpperCase()}: сохрани как JPEG или PNG и приложи снова.`);
   // SVG — текст: исходник читает модель, как картинка он нигде не отрисовывается
   const isSvg = file.type === "image/svg+xml" || /\.svg$/i.test(file.name);
   if (isSvg || (!sig && !file.type.startsWith("image/"))) {
@@ -69,6 +73,7 @@ export async function prepare(file: File): Promise<File> {
   try {
     bmp = await createImageBitmap(file, { imageOrientation: "from-image" });
   } catch {
+    if (sig === "heic" || sig === "tiff") throw new Error(`Это ${sig.toUpperCase()}: сохрани как JPEG или PNG и приложи снова.`);
     throw new Error("Браузер не смог открыть это изображение: сохрани его как PNG или JPEG и приложи снова.");
   }
   const long = Math.max(bmp.width, bmp.height);
@@ -80,8 +85,9 @@ export async function prepare(file: File): Promise<File> {
   const canvas = new OffscreenCanvas(Math.max(1, Math.round(bmp.width * scale)), Math.max(1, Math.round(bmp.height * scale)));
   canvas.getContext("2d")!.drawImage(bmp, 0, 0, canvas.width, canvas.height);
   bmp.close();
-  let blob = await canvas.convertToBlob({ type: sig === "jpeg" ? "image/jpeg" : "image/webp", quality: 0.92 });
-  if (blob.size > LIMITS.image) blob = await canvas.convertToBlob({ type: "image/webp", quality: 0.8 });
+  const photo = sig === "jpeg" || sig === "heic";
+  let blob = await canvas.convertToBlob({ type: photo ? "image/jpeg" : "image/webp", quality: 0.92 });
+  if (blob.size > LIMITS.image) blob = await canvas.convertToBlob({ type: photo ? "image/jpeg" : "image/webp", quality: photo ? 0.75 : 0.8 });
   if (blob.size > LIMITS.image) throw new Error(`Изображение не удалось ужать до ${sizeText(LIMITS.image)}: уменьши его и приложи снова.`);
   return new File([blob], renamed(file.name, blob.type), { type: blob.type });
 }
@@ -102,26 +108,41 @@ const release = () => (active--, waiting.shift()?.());
 export function upload(file: File, onProgress: (pct: number) => void): { done: Promise<AttachmentMeta>; abort: () => void } {
   let xhr: XMLHttpRequest | null = null;
   let cancelled = false;
+  const stopped = () => new DOMException("Загрузка отменена", "AbortError");
+  /** Одна отправка. null — вход был заперт, файл ядро не взяло; его уже отперли, и отправить надо ещё раз. */
+  const send = () =>
+    new Promise<AttachmentMeta | null>((resolve, reject) => {
+      const x = (xhr = new XMLHttpRequest());
+      x.open("POST", `/api/attachments?name=${encodeURIComponent(file.name)}`);
+      x.setRequestHeader("x-jarvis", "1");
+      x.setRequestHeader("content-type", "application/octet-stream");
+      x.responseType = "json";
+      x.upload.onprogress = (e) => e.lengthComputable && onProgress(Math.min(99, Math.round((e.loaded / e.total) * 100)));
+      x.onload = async () => {
+        const r = x.response as (AttachmentMeta & { error?: string; state?: EntryState }) | null;
+        if (x.status === 200 && r?.id) return resolve(r);
+        if (await refused(x.status, r?.state)) return resolve(null);
+        reject(new Error(r?.error ?? (AWAY ? "Связь с домом прервалась: файл не загружен. Нажми «Повторить»." : `Ядро ответило ошибкой ${x.status}: файл не загружен.`)));
+      };
+      x.onerror = async () => {
+        // Замок рвёт отправку на полуслове, и причины в ответе нет: где вход, спрашивает отдельный запрос
+        if (AWAY) await checkSession();
+        if (isLocked()) return void unlocked().then(() => resolve(null));
+        reject(new Error(AWAY ? "Нет связи с домом: файл не загружен. Нажми «Повторить», когда связь вернётся." : "Ядро не ответило — файл не загружен. Проверь, что Jarvis запущен, и нажми «Повторить»."));
+      };
+      x.onabort = () => reject(stopped());
+      x.send(file);
+    });
   const done = (async () => {
     await acquire();
     try {
-      if (cancelled) throw new DOMException("Загрузка отменена", "AbortError");
-      return await new Promise<AttachmentMeta>((resolve, reject) => {
-        xhr = new XMLHttpRequest();
-        xhr.open("POST", `/api/attachments?name=${encodeURIComponent(file.name)}`);
-        xhr.setRequestHeader("x-jarvis", "1");
-        xhr.setRequestHeader("content-type", "application/octet-stream");
-        xhr.responseType = "json";
-        xhr.upload.onprogress = (e) => e.lengthComputable && onProgress(Math.min(99, Math.round((e.loaded / e.total) * 100)));
-        xhr.onload = () => {
-          const r = xhr!.response as (AttachmentMeta & { error?: string }) | null;
-          if (xhr!.status === 200 && r?.id) resolve(r);
-          else reject(new Error(r?.error ?? `Ядро ответило ошибкой ${xhr!.status}: файл не загружен.`));
-        };
-        xhr.onerror = () => reject(new Error("Ядро не ответило — файл не загружен. Проверь, что Jarvis запущен, и нажми «Повторить»."));
-        xhr.onabort = () => reject(new DOMException("Загрузка отменена", "AbortError"));
-        xhr.send(file);
-      });
+      for (;;) {
+        // Час мог выйти, пока снимок сжимался: ждать замка дешевле, чем гнать файл в отказ
+        if (AWAY) await unlocked();
+        if (cancelled) throw stopped();
+        const meta = await send();
+        if (meta) return meta;
+      }
     } finally {
       release();
     }

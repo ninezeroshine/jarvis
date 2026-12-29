@@ -9,6 +9,7 @@
 // - итог хода — turn/completed со статусом completed, interrupted или failed; причина сбоя — turn.error.codexErrorInfo;
 // - запрос одобрения правки (item/fileChange/requestApproval) самих правок не несёт: они в элементе fileChange.
 import path from "node:path";
+import { projectCommand } from "../../commands.ts";
 import type { QuotaSignal } from "../../quota.ts";
 import type { EngineFailure, EngineLimit, EngineStatus } from "../types.ts";
 import type { CodexLimits } from "./limits.ts";
@@ -49,7 +50,6 @@ const FAILURES: Record<string, EngineFailure["kind"]> = {
   flexUnavailable: "network",
   policyCapacityUnavailable: "network",
   modelNotFound: "model",
-  bioPolicy: "model",
   internalServerError: "network",
   httpConnectionFailed: "network",
   responseStreamConnectionFailed: "network",
@@ -57,15 +57,22 @@ const FAILURES: Record<string, EngineFailure["kind"]> = {
   responseTooManyFailedAttempts: "network",
   contextWindowExceeded: "model",
   badRequest: "model",
-  cyberPolicy: "model",
-  misalignmentPolicyViolation: "model",
+  cyberPolicy: "policy",
+  bioPolicy: "policy",
+  misalignmentPolicyViolation: "policy",
 };
 
-/** Имя причины: строка или ключ единственного поля объекта ({ httpConnectionFailed: { httpStatusCode } }). */
+/** Тема правил, по которым OpenAI отклонил запрос. */
+const TOPICS: Record<string, string> = { cyberPolicy: "cyber", bioPolicy: "bio" };
+
+/**
+ * Имя причины: строка или ключ единственного поля объекта ({ httpConnectionFailed: { httpStatusCode } }). Протокол пишет
+ * cyberPolicy, журнал той же программы — cyber_policy: имя одно.
+ */
 function errorCode(info: unknown): string {
-  if (typeof info === "string") return info;
   const o = obj(info);
-  return o ? (Object.keys(o)[0] ?? "") : "";
+  const name = typeof info === "string" ? info : o ? (Object.keys(o)[0] ?? "") : "";
+  return name.replace(/_([a-z])/g, (_, c: string) => c.toUpperCase());
 }
 
 /** Причина сбоя хода из TurnError. Текст — сообщение программы и её код, без хвоста подробностей. */
@@ -73,10 +80,10 @@ export function failureOf(error: unknown): EngineFailure & { code: string } {
   const e = obj(error);
   const code = errorCode(e?.codexErrorInfo);
   const kind = FAILURES[code] ?? "other";
-  const said = str(e?.message, 400).replace(/\s+/g, " ").trim() || "ход не удался";
+  const said = str(e?.message, 800).replace(/\s+/g, " ").trim() || "ход не удался";
   // «overloaded» в тексте Run читает как перегрузку сервера и повторяет ход один раз (apiTrouble в core/runner.ts)
   const text = `Codex: ${said}${code ? ` (${code}${code === "serverOverloaded" ? ", overloaded" : ""})` : ""}`;
-  return { type: "failure", kind, text, code };
+  return { type: "failure", kind, text, code, ...(TOPICS[code] ? { category: TOPICS[code] } : {}) };
 }
 
 /**
@@ -216,17 +223,19 @@ export function unwrapCommand(command: string | readonly string[]): string {
  * то есть карточка владельцу. Обёртку powershell.exe -Command, в которой Codex присылает команду на Windows, ядро
  * снимает (unwrapCommand): политика судит саму команду.
  */
-export function commandAsk(p: Raw, cwd: string): Ask | null {
+export function commandAsk(p: Raw, cwd: string, reads = false): Ask | null {
   if (p.kind !== undefined && p.kind !== null && p.kind !== "command") return null;
+  if (reads && (typeof p.command !== "string" || p.command.length > 20000 ||
+    (p.cwd != null && (typeof p.cwd !== "string" || p.cwd.length > 1000)))) return null;
   const command = unwrapCommand(str(p.command, 20000).trim()).trim();
   if (!command) return null;
   const reason = str(p.reason, 400);
   const net = p.networkApprovalContext ?? null;
   const amend = Array.isArray(p.proposedNetworkPolicyAmendments) && p.proposedNetworkPolicyAmendments.length ? p.proposedNetworkPolicyAmendments : null;
   const dir = str(p.cwd, 1000);
-  if (net || amend || (dir && !same(dir, cwd)))
+  if (net || amend || (reads ? !projectCommand(command, cwd, dir).safe : dir && !same(dir, cwd)))
     return { name: "CodexCommand", input: { command, cwd: dir || cwd, ...(reason ? { reason } : {}), ...(net ? { network: net } : {}), ...(amend ? { networkAmendments: amend } : {}) } };
-  return { name: "PowerShell", input: { command, ...(reason ? { description: reason } : {}) } };
+  return { name: "PowerShell", input: { command, ...(reads ? { readCwd: dir } : {}), ...(reason ? { description: reason } : {}) } };
 }
 
 /** Строки правки из единого диффа: что убрано и что добавлено. */
@@ -333,14 +342,26 @@ function mcpName(name: string, servers: readonly string[]): string {
  * программа выполняет команды в нём); apply_patch — по вызову на файл (patchCalls); MCP — под именем, которое знает
  * запуск (servers — серверы, отданные программе); остальное — под своим именем со всем входом. null — вход не разобран.
  */
-export function hookCalls(e: Raw, cwd: string, servers: readonly string[]): Ask[] | null {
+export function hookCalls(e: Raw, cwd: string, servers: readonly string[], reads = false, refusal?: (why: string) => void): Ask[] | null {
   const name = str(e.tool_name, 200);
   const input = obj(e.tool_input) ?? {};
   const dir = str(e.cwd, 1000) || cwd;
   if (!name) return null;
   if (SHELL_HOOK.has(name)) {
+    if (reads && (typeof (input.command ?? input.cmd) === "string" && String(input.command ?? input.cmd).length > 20000 ||
+        typeof e.cwd === "string" && e.cwd.length > 1000)) return null;
     const raw = Array.isArray(input.command) ? input.command.map((x) => String(x)) : str(input.command ?? input.cmd, 20000).trim();
     const command = unwrapCommand(raw).trim();
+    if (reads) {
+      // preToolUse у Bash передаёт фактическую папку в событии, внутри tool_input только command.
+      const actual = str(e.cwd, 1000);
+      const v = projectCommand(command, cwd, actual);
+      if (!v.safe) {
+        refusal?.(v.reason);
+        return null;
+      }
+      return [{ name: "PowerShell", input: { command, readCwd: actual } }];
+    }
     return command ? [{ name: "PowerShell", input: { command } }] : null;
   }
   if (name === "apply_patch") return patchCalls(str(input.command ?? input.input ?? input.patch, 400000), dir);
@@ -357,11 +378,14 @@ export function stepOf(item: Raw): Ask | null {
   const t = str(item.type, 40);
   if (t === "commandExecution") return { name: "PowerShell", input: { command: unwrapCommand(str(item.command, 4000)) } };
   if (t === "fileChange") {
-    const files = (Array.isArray(item.changes) ? (item.changes as unknown[]) : []).map((c) => str(obj(c)?.path, 300)).filter(Boolean);
-    return { name: "Edit", input: { file_path: files.join(", ") } };
+    const files = (Array.isArray(item.changes) ? (item.changes as unknown[]) : [])
+      .flatMap(c => [str(obj(c)?.path, 32767), str(obj(obj(c)?.kind)?.move_path, 32767)]).filter(Boolean);
+    return { name: "Edit", input: { file_path: files.join(", "), ...(files.length > 1 ? { file_paths: files } : {}) } };
   }
   if (t === "mcpToolCall") return { name: `mcp__${str(item.server, 60)}__${str(item.tool, 60)}`, input: obj(item.arguments) ?? {} };
   if (t === "webSearch") return { name: "WebSearch", input: { query: str(item.query, 400) } };
+  // Картинку с диска модель открыла инструментом view_image: байтов программа не отдаёт, только путь — панель покажет файл
+  if (t === "imageView") return { name: "Read", input: { file_path: str(item.path, 1000) } };
   if (["userMessage", "hookPrompt", "agentMessage", "reasoning", "plan", "contextCompaction", "enteredReviewMode", "exitedReviewMode", "functionCallOutput", "subAgentActivity"].includes(t)) return null;
   return t ? { name: t, input: {} } : null;
 }
@@ -389,6 +413,25 @@ function stepText(item: Raw): string {
   return "";
 }
 
+/** Ответ шага для ленты: текст, а с картинками из ответа MCP (скриншот браузера) — блоками, как у Claude Code. */
+function stepResult(item: Raw): string | Raw[] {
+  const text = stepText(item);
+  const content = item.type === "mcpToolCall" ? obj(item.result)?.content : null;
+  const images = (Array.isArray(content) ? content : []).map(obj).filter((c): c is Raw => c?.type === "image");
+  return images.length ? [...(text ? [{ type: "text", text }] : []), ...images] : text;
+}
+
+/** Правка файлов структурно, как tool_use_result у Claude Code: из неё ядро строит «было — стало» (core/step-diff.ts). */
+function changesOf(item: Raw): Raw {
+  if (item.type !== "fileChange" || !Array.isArray(item.changes)) return {};
+  const files = item.changes.map(obj).filter((c): c is Raw => !!c).map((c) => ({
+    path: str(c.path, 32767), kind: str(obj(c.kind)?.type, 20), diff: str(c.diff, 400_000),
+    ...(obj(c.kind)?.move_path ? { moved: str(obj(c.kind)?.move_path, 32767) } : {}),
+    ...(typeof c.diff === "string" && c.diff.length > 400_000 ? { cut: true } : {}),
+  }));
+  return { tool_use_result: { files } };
+}
+
 /** Шаг закончился ошибкой: отклонён, не удался, команда вышла с ошибкой. */
 function stepFailed(item: Raw): boolean {
   if (item.status === "failed" || item.status === "declined") return true;
@@ -404,6 +447,23 @@ export class Feed {
   private text: { id: string; said: string } | null = null;
   /** Элементы-реплики, которые уже ушли целиком: их поздний item/completed — не новая реплика. */
   private said = new Set<string>();
+  private startedText?: string;
+  private steers: { uuid: string; prior?: string }[] = [];
+
+  /** Подтверждение turn/steer само по себе не доказывает чтение. Хвост прежней реплики тоже. */
+  acceptedSteer(attempts: string[]) {
+    for (const uuid of attempts) this.steers.push({ uuid, prior: this.startedText ?? this.text?.id });
+  }
+
+  private reply(id: string) {
+    this.startedText = id;
+    const ids = this.steers.filter(s => s.prior !== id).map(s => s.uuid);
+    if (!ids.length) return {};
+    this.steers = this.steers.filter(s => s.prior === id);
+    return { user_message_uuids: ids };
+  }
+  /** Рассуждение, чья сводка идёт кусками; summary — часть сводки, на которой остановились. */
+  private thought: { id: string; part: number } | null = null;
   private calls = new Map<string, { done: boolean }>();
   private used = 0;
   /** Токены вывода: накопленный итог разговора по последнему уведомлению, итог идущего хода, ещё не отданные репликой. */
@@ -447,18 +507,52 @@ export class Feed {
   /** Кусок текста элемента item: первый кусок открывает реплику, кусок другого элемента закрывает прежнюю. */
   delta(item: string, text: string) {
     if (!text || this.said.has(item)) return;
+    this.closeThought();
     if (this.text && this.text.id !== item) this.closeText();
     if (!this.text) {
       this.text = { id: item, said: "" };
-      this.emit({ type: "stream_event", event: { type: "message_start", message: { id: `codex-${item}` } } });
+      this.emit({ type: "stream_event", ...this.reply(item), event: { type: "message_start", message: { id: `codex-${item}` } } });
       this.emit({ type: "stream_event", event: { type: "content_block_start", content_block: { type: "text" } } });
     }
     this.text.said += text;
     this.emit({ type: "stream_event", event: { type: "content_block_delta", delta: { type: "text_delta", text } } });
   }
 
+  /**
+   * Кусок сводки рассуждения (item/reasoning/summaryTextDelta): само рассуждение программа не отдаёт. Готовой реплики у
+   * него нет — Run принял бы её за ход; сводки нет — ничего и не показывается.
+   */
+  think(item: string, text: string, part: unknown = 0) {
+    if (!text || this.said.has(item)) return;
+    const n = typeof part === "number" ? part : 0;
+    if (this.thought?.id !== item) {
+      this.closeText();
+      this.closeThought();
+      this.thought = { id: item, part: n };
+      this.emit({ type: "stream_event", event: { type: "message_start", message: { id: `codex-${item}` } } });
+      this.emit({ type: "stream_event", event: { type: "content_block_start", content_block: { type: "thinking" } } });
+    }
+    const gap = n !== this.thought!.part ? "\n\n" : "";
+    this.thought!.part = n;
+    this.emit({ type: "stream_event", event: { type: "content_block_delta", delta: { type: "thinking_delta", thinking: gap + text } } });
+  }
+
+  private closeThought() {
+    if (!this.thought) return;
+    this.said.add(this.thought.id);
+    this.thought = null;
+    this.emit({ type: "stream_event", event: { type: "content_block_stop" } });
+  }
+
+  /** План хода (turn/plan/updated) — тем же TodoWrite, что у Claude Code. Без id и расхода: это не ответ модели. */
+  plan(steps: unknown) {
+    const todos = (Array.isArray(steps) ? steps : []).map(obj).filter((s): s is Raw => !!s).map((s) => ({ content: str(s.step, 300), status: s.status }));
+    if (todos.length) this.emit({ type: "assistant", message: { content: [{ type: "tool_use", name: "TodoWrite", input: { todos } }] } });
+  }
+
   /** Реплика кончилась: готовое сообщение с тем текстом, что уже показан кусками. */
   closeText() {
+    this.closeThought();
     const t = this.text;
     if (!t) return;
     this.text = null;
@@ -478,6 +572,7 @@ export class Feed {
 
   /** item/started. Возвращает true, если открыт новый шаг (для счёта шагов). */
   started(item: Raw): boolean {
+    if (item.type === "agentMessage" && typeof item.id === "string") this.startedText = item.id;
     const step = stepOf(item);
     return step ? this.start(str(item.id, 200), step) : false;
   }
@@ -492,11 +587,17 @@ export class Feed {
       // Реплика без кусков: целиком, один раз
       this.closeText();
       this.said.add(id);
-      this.emit({ type: "assistant", message: { id: `codex-${id}`, content: [{ type: "text", text: full }], usage: this.usage() } });
+      this.emit({ type: "assistant", ...this.reply(id), message: { id: `codex-${id}`, content: [{ type: "text", text: full }], usage: this.usage() } });
       return false;
     }
     if (item.type === "contextCompaction") {
       this.emit({ type: "system", subtype: "compact_boundary" });
+      return false;
+    }
+    if (item.type === "reasoning") {
+      // Сводка пришла целиком, без кусков
+      if (this.thought?.id !== id) this.think(id, (Array.isArray(item.summary) ? item.summary : []).map((s) => str(s, 20000)).filter(Boolean).join("\n\n"));
+      if (this.thought?.id === id) this.closeThought();
       return false;
     }
     const step = stepOf(item);
@@ -505,17 +606,19 @@ export class Feed {
     const c = this.calls.get(id);
     if (!c || c.done) return fresh;
     c.done = true;
-    this.emit({ type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: id, content: stepText(item), is_error: stepFailed(item), ...(item.type === "commandExecution" && typeof item.exitCode === "number" ? { exitCode: item.exitCode } : {}) }] } });
+    this.emit({ type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: id, content: stepResult(item), is_error: stepFailed(item), ...(item.type === "commandExecution" && typeof item.exitCode === "number" ? { exitCode: item.exitCode } : {}) }] }, ...changesOf(item) });
     return fresh;
   }
 
   /** Ход кончился, а часть шагов осталась без ответа (отменённый ход): закрыть их в ленте. */
   settle(note: string) {
+    this.steers = [];
+    this.startedText = undefined;
     this.closeText();
     for (const [id, c] of this.calls) {
       if (c.done) continue;
       c.done = true;
-      this.emit({ type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: id, content: note, is_error: true }] } });
+      this.emit({ type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: id, content: note, is_error: true, unanswered: true }] } });
     }
   }
 }
