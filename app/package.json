@@ -52,6 +52,6 @@
     "@types/three": "^0.188.0",
     "@vitejs/plugin-react": "^6.4.0",
     "typescript": "^7.1.2",
-    "vite": "^8.4.5"
+    "vite": "^8.4.6"
   }
 }
